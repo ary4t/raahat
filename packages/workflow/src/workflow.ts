@@ -1,4 +1,12 @@
-export type Item = 'BLANKET' | `JACKET:${'CHILD' | 'ADULT'}:${'S' | 'M' | 'L'}`
+export type SupplyCategory = 'Warmth & Bedding' | 'Food & Water' | 'Winter Apparel' | 'Medical & Aid'
+export type Item =
+  | 'BLANKET'
+  | 'SLEEPING_MAT'
+  | 'HOT_MEALS'
+  | 'RATION_KIT'
+  | 'WARM_DRINK'
+  | `JACKET:${'CHILD' | 'ADULT'}:${'S' | 'M' | 'L'}`
+  | 'MEDICAL_KIT'
 type StockState = 'available' | 'reserved' | 'in transit' | 'delivered'
 type Actor = 'Coordinator' | 'Shelter manager' | 'Volunteer'
 

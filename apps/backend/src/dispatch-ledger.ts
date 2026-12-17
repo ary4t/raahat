@@ -289,7 +289,7 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
     [destinationId, plan.destinationShelterId, plan.destinationQuantity],
   ] as const).map(([bundleId, shelterId, quantity]) => ({
     bundleId, shelterId,
-    event: { actor: 'Volunteer' as const, label: `Split accepted: ${quantity} blankets allocated`, at },
+    event: { actor: 'Volunteer' as const, label: `Split accepted: ${quantity} units allocated`, at },
   }))
   return {
     ok: true,

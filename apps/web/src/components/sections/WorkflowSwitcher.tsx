@@ -11,6 +11,7 @@ type ColumnId = 'available' | 'reserved' | 'transit' | 'delivered'
 
 interface BundleCard {
   id: string
+  category: string
   item: string
   units: number
   shelter: string
@@ -18,9 +19,10 @@ interface BundleCard {
 }
 
 const INITIAL_CARDS: BundleCard[] = [
-  { id: 'BR-001', item: 'Woolen Blankets', units: 20, shelter: 'Community night shelter (A)', col: 'available' },
-  { id: 'BR-002', item: 'Woolen Blankets', units: 20, shelter: 'Neighbourhood shelter (B)', col: 'reserved' },
-  { id: 'JK-012', item: 'Adult Jackets (M)', units: 20, shelter: 'Community night shelter (A)', col: 'transit' },
+  { id: 'BR-001', category: 'Warmth', item: 'Woolen Blankets', units: 20, shelter: 'Community night shelter (A)', col: 'available' },
+  { id: 'FD-008', category: 'Food', item: 'Hot Meal Packs', units: 30, shelter: 'Neighbourhood shelter (B)', col: 'reserved' },
+  { id: 'JK-012', category: 'Apparel', item: 'Adult Jackets (M)', units: 20, shelter: 'Community night shelter (A)', col: 'transit' },
+  { id: 'MD-004', category: 'Medical', item: 'First-Aid Kits', units: 15, shelter: 'East relief post (C)', col: 'delivered' },
 ]
 
 const COLUMNS: Array<{ id: ColumnId; label: string; tint: string }> = [
@@ -189,8 +191,11 @@ export function WorkflowSwitcher() {
                                 transition={SMOOTH_MORPH}
                                 className="w-full min-h-[44px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3 text-left shadow-[var(--rim-light),0_1px_2px_rgba(28,25,23,0.04)] cursor-pointer"
                               >
-                                <div className="flex items-center justify-between">
+                                <div className="flex items-center justify-between gap-1.5">
                                   <span className="font-mono text-[12px] font-bold text-[var(--primary)]">{card.id}</span>
+                                  <span className="rounded-full bg-[var(--surface-container-low)] px-2 py-0.5 font-mono text-[10.5px] font-semibold text-[var(--ink-secondary)]">
+                                    {card.category}
+                                  </span>
                                   <span className="font-mono text-[12px] tabular-nums text-[var(--ink-secondary)]">
                                     {card.units}u
                                   </span>
@@ -249,7 +254,8 @@ export function WorkflowSwitcher() {
                       <thead className="bg-[var(--surface-container-low)] font-mono text-[12px] uppercase tracking-[0.06em] text-[var(--ink-tertiary)]">
                         <tr>
                           <th className="p-3.5">Bundle</th>
-                          <th className="p-3.5">Item</th>
+                          <th className="p-3.5">Category</th>
+                          <th className="p-3.5">Supply item</th>
                           <th className="p-3.5">Units</th>
                           <th className="p-3.5">Shelter</th>
                           <th className="p-3.5">Status</th>
@@ -258,7 +264,8 @@ export function WorkflowSwitcher() {
                       <tbody>
                         {visibleRows.map(row => (
                           <tr key={row.id} className="border-t border-[var(--border-subtle)] hover:bg-[var(--surface-container-low)]">
-                            <td className="p-3.5 font-mono font-semibold text-[var(--primary)]">{row.id}</td>
+                            <td className="whitespace-nowrap p-3.5 font-mono font-semibold text-[var(--primary)]">{row.id}</td>
+                            <td className="p-3.5 font-mono text-[12px] text-[var(--ink-secondary)]">{row.category}</td>
                             <td className="p-3.5 font-medium text-[var(--ink-primary)]">{row.item}</td>
                             <td className="p-3.5 font-mono tabular-nums text-[var(--ink-primary)]">{row.units}</td>
                             <td className="p-3.5 text-[var(--ink-secondary)]">{row.shelter}</td>

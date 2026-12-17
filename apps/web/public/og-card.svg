@@ -5,7 +5,7 @@
   <path d="M113 148V122C113 119.8 114.8 118 117 118H129C135.6 118 141 123.4 141 130C141 136.6 135.6 142 129 142H122L137 151" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
   <circle cx="140" cy="120" r="5" fill="#FFD447" />
   <text x="180" y="146" fill="#1C1B19" font-family="system-ui, -apple-system, sans-serif" font-size="34" font-weight="700">Raahat</text>
-  <text x="96" y="256" fill="#1C1B19" font-family="system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="-2">Coordinate every blanket,</text>
+  <text x="96" y="256" fill="#1C1B19" font-family="system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="-2">Coordinate relief supplies,</text>
   <text x="96" y="336" fill="#005DA9" font-family="system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="-2">verified with zero loss.</text>
   <text x="96" y="408" fill="#52514D" font-family="system-ui, -apple-system, sans-serif" font-size="28">Collection point · Volunteer courier · Night shelter ledger</text>
   <rect x="96" y="472" width="230" height="56" rx="12" fill="#EFF5FC" stroke="#005DA9" stroke-opacity="0.25" />

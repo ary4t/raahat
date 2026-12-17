@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { Authenticator } from '@aws-amplify/ui-react'
 import { MotionConfig } from 'motion/react'
 import { applyAction, initialState, type Action, type DemoState } from '@raahat/workflow'
-import { cloud, type CloudCommand, type Snapshot } from './cloud.ts'
+import { cloud, type CloudCommand, type CloudIntent, type DispatchRoute, type Snapshot, type SplitPlan } from './cloud.ts'
 import { BackToTop } from './components/ui/BackToTop.tsx'
 import { CommandPalette } from './components/ui/CommandPalette.tsx'
 import { ToastBanner, type ToastMessage } from './components/ui/ToastBanner.tsx'
@@ -59,13 +59,15 @@ function useTheme(): [Theme, () => void] {
   return [theme, toggle]
 }
 
-const ACTION_TOAST: Record<Action['type'], string> = {
+const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   register: 'Checked stock registered at collection point',
   request: 'Night shelter request opened',
   claim: 'Bundle pickup claimed',
   release: 'Claim released back to available stock',
   pickup: 'Pickup confirmed · Bundle is now in transit',
-  receive: 'Delivery complete · Shelter receipt confirmed',
+  receive: 'Shelter receipt confirmed',
+  reviseRequest: 'Shelter request updated',
+  acceptSplit: 'Split accepted · Both deliveries are in transit',
 }
 
 function App({ signOut }: { signOut?: () => void }) {
@@ -75,12 +77,23 @@ function App({ signOut }: { signOut?: () => void }) {
   const toastTimer = useRef<number | null>(null)
   const [{ state: localState, error }, dispatch] = useReducer(reducer, { state: initialState, error: '' })
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
+  const [selectedRoute, setSelectedRoute] = useState<Pick<DispatchRoute, 'bundleId' | 'shelterId'> | null>(null)
   const [busy, setBusy] = useState(false)
   const [retrying, setRetrying] = useState(false)
   const pending = useRef<CloudCommand | null>(null)
   const sending = useRef(false)
 
-  const state = snapshot?.state ?? localState
+  const route = snapshot?.routes.find(item =>
+    item.bundleId === selectedRoute?.bundleId && item.shelterId === selectedRoute?.shelterId
+  ) ?? snapshot?.routes.find(item => item.assignedToMe
+    && (item.state.bundle?.status === 'reserved' || item.state.bundle?.status === 'in transit'))
+    ?? snapshot?.routes[0]
+  const state = route?.state ?? localState
+  const bundleId = route?.bundleId ?? 'BR-001'
+
+  const updateSnapshot = useCallback((latest: Snapshot) => {
+    setSnapshot(previous => !previous || latest.version >= previous.version ? latest : previous)
+  }, [])
 
   const notify = useCallback((text: string, tone: 'success' | 'info' = 'info') => {
     setToast({ id: Date.now(), text, tone })
@@ -91,8 +104,8 @@ function App({ signOut }: { signOut?: () => void }) {
   // Dynamic browser tab title reflecting live run status
   useEffect(() => {
     const status = state.bundle?.status
-    document.title = status ? `Raahat · BR-001 (${status})` : 'Raahat · Blanket run'
-  }, [state.bundle?.status])
+    document.title = status ? `Raahat · ${bundleId} (${status})` : 'Raahat · Winter relief dispatch'
+  }, [bundleId, state.bundle?.status])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -118,7 +131,7 @@ function App({ signOut }: { signOut?: () => void }) {
     const refresh = async () => {
       try {
         const latest = await service.read()
-        if (active) setSnapshot(previous => (!previous || latest.version >= previous.version ? latest : previous))
+        if (active) updateSnapshot(latest)
       } catch {
         if (active) dispatch({ error: 'Could not refresh the AWS run. Check your connection and demo role.' })
       }
@@ -129,7 +142,7 @@ function App({ signOut }: { signOut?: () => void }) {
       active = false
       window.clearInterval(timer)
     }
-  }, [])
+  }, [updateSnapshot])
 
   const send = async (command: CloudCommand) => {
     if (!cloud || sending.current) return
@@ -137,10 +150,12 @@ function App({ signOut }: { signOut?: () => void }) {
     setBusy(true)
     try {
       const result = await cloud.send(command)
-      setSnapshot(previous => (!previous || result.snapshot.version >= previous.version ? result.snapshot : previous))
+      updateSnapshot(result.snapshot)
       if (result.code !== 'RETRY') pending.current = null
       setRetrying(result.code === 'RETRY')
-      dispatch({ error: result.message })
+      dispatch({ error: command.action === 'acceptSplit' && result.code === 'CONFLICT'
+        ? 'The plan changed. Refresh the split plan before accepting.'
+        : result.message })
       if (result.ok) notify(ACTION_TOAST[command.action], 'success')
     } catch {
       setRetrying(true)
@@ -151,6 +166,13 @@ function App({ signOut }: { signOut?: () => void }) {
     }
   }
 
+  const submitCloud = (intent: CloudIntent) => {
+    if (!cloud || pending.current || sending.current) return
+    const command = { ...intent, operationId: crypto.randomUUID() }
+    pending.current = command
+    void send(command)
+  }
+
   const act = (action: Action) => {
     if (!cloud) {
       const at = new Date().toISOString()
@@ -159,16 +181,43 @@ function App({ signOut }: { signOut?: () => void }) {
       if (preview.ok) notify(ACTION_TOAST[action.type], 'success')
       return
     }
-    if (!snapshot || pending.current) return
-    const command: CloudCommand = {
+    if (!snapshot || !route) return
+    const targetBundleId = action.type === 'receive' ? route.deliveryBundleId : route.bundleId
+    if (!targetBundleId) return
+    submitCloud({
       action: action.type,
       version: snapshot.version,
-      operationId: crypto.randomUUID(),
-      bundleId: 'BR-001',
-      shelterId: 'A',
-    }
-    pending.current = command
-    void send(command)
+      bundleId: targetBundleId,
+      shelterId: route.shelterId,
+    })
+  }
+
+  const reviseRequest = (requestedTotal: number) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'reviseRequest',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      requestedTotal,
+    })
+  }
+
+  const previewSplit = async (bundle: string, shelter: string) => {
+    if (!cloud) throw new Error('Split previews require the AWS sandbox.')
+    const result = await cloud.previewSplit(bundle, shelter)
+    updateSnapshot(result.snapshot)
+    return result
+  }
+
+  const acceptSplit = (plan: SplitPlan) => {
+    submitCloud({
+      action: 'acceptSplit',
+      version: plan.version,
+      bundleId: plan.bundleId,
+      shelterId: plan.sourceShelterId,
+      destinationShelterId: plan.destinationShelterId,
+    })
   }
 
   const retry = () => {
@@ -203,9 +252,17 @@ function App({ signOut }: { signOut?: () => void }) {
             error={error}
             cloudMode={Boolean(cloud)}
             snapshot={snapshot}
+            route={route}
             busy={busy}
             retrying={retrying}
             onAct={act}
+            onSelectRoute={(nextBundleId, nextShelterId) => {
+              setSelectedRoute({ bundleId: nextBundleId, shelterId: nextShelterId })
+              if (!pending.current) dispatch({ error: '' })
+            }}
+            onReviseRequest={reviseRequest}
+            onPreviewSplit={previewSplit}
+            onAcceptSplit={acceptSplit}
             onRetry={retry}
             onReset={reset}
             onOpenCommand={() => setCommandOpen(true)}

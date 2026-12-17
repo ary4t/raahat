@@ -7,24 +7,54 @@ const config = outputs['../amplify_outputs.json'] as Parameters<typeof Amplify.c
 
 export interface Snapshot {
   version: number
-  state: DemoState
-  assignedToMe: boolean
+  canRegister: boolean
+  canVolunteer: boolean
+  shelters: Array<{ id: string; name: string; canManage: boolean }>
+  routes: DispatchRoute[]
 }
 
-export interface CloudCommand {
-  action: Action['type']
+export interface DispatchRoute {
+  bundleId: string
+  shelterId: string
+  deliveryBundleId: string | null
+  state: DemoState
+  demand: { requested: number; incoming: number; received: number; needed: number }
+  overcommitted: number
+  surplusInTransit: number
+  assignedToMe: boolean
+  bundleAtAnotherShelter: boolean
+}
+
+export interface SplitPlan {
+  version: number
+  bundleId: string
+  sourceShelterId: string
+  sourceQuantity: number
+  destinationShelterId: string
+  destinationQuantity: number
+}
+
+export type CloudIntent = {
   bundleId: string
   shelterId: string
   version: number
-  operationId: string
-}
+} & (
+  | { action: Action['type'] }
+  | { action: 'reviseRequest'; requestedTotal: number }
+  | { action: 'acceptSplit'; destinationShelterId: string }
+)
+
+export type CloudCommand = CloudIntent & { operationId: string }
 
 type WireResult = { ok: boolean; code: string; message: string; snapshot: string }
+type WirePreview = WireResult & { plan: SplitPlan | null }
+export type SplitPreviewResult = Omit<WirePreview, 'snapshot'> & { snapshot: Snapshot }
 const fields = 'ok code message snapshot'
 
 function parseSnapshot(snapshot: string): Snapshot {
   const value = JSON.parse(snapshot) as Partial<Snapshot> | null
-  if (!value || typeof value.version !== 'number' || !value.state || typeof value.assignedToMe !== 'boolean') {
+  if (!value || typeof value.version !== 'number' || typeof value.canRegister !== 'boolean'
+    || typeof value.canVolunteer !== 'boolean' || !Array.isArray(value.shelters) || !Array.isArray(value.routes)) {
     throw new Error('The sandbox does not expose the current dispatch API.')
   }
   return value as Snapshot
@@ -43,10 +73,27 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
       if (!('data' in result) || !result.data.getRun?.ok) throw new Error('Run unavailable')
       return parseSnapshot(result.data.getRun.snapshot)
     },
+    async previewSplit(bundleId: string, shelterId: string): Promise<SplitPreviewResult> {
+      const result = await client.graphql<{ previewSplit: WirePreview }>({
+        query: `query PreviewSplit($bundleId: String!, $shelterId: String!) {
+          previewSplit(bundleId: $bundleId, shelterId: $shelterId) {
+            ${fields}
+            plan { version bundleId sourceShelterId sourceQuantity destinationShelterId destinationQuantity }
+          }
+        }`,
+        variables: { bundleId, shelterId },
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.previewSplit) throw new Error('Split preview unavailable')
+      const { snapshot, ...outcome } = result.data.previewSplit
+      return { ...outcome, snapshot: parseSnapshot(snapshot) }
+    },
     async send(command: CloudCommand) {
       const result = await client.graphql<{ runCommand: WireResult }>({
-        query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $bundleId: String!, $shelterId: String!) {
-          runCommand(operationId: $operationId, version: $version, action: $action, bundleId: $bundleId, shelterId: $shelterId) { ${fields} }
+        query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $bundleId: String!,
+          $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String) {
+          runCommand(operationId: $operationId, version: $version, action: $action, bundleId: $bundleId,
+            shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

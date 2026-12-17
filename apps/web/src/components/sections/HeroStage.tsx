@@ -12,14 +12,15 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react'
-import { counts, type Action, type DemoState, type Item } from '@raahat/workflow'
-import type { Snapshot } from '../../cloud.ts'
+import { counts, type Action, type DemoState, type Item, type SupplyCategory } from '@raahat/workflow'
+import type { DispatchRoute, Snapshot, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
 import { BOUNCY_POP, GENTLE_REVEAL, MICRO_SPRING, SMOOTH_MORPH, SNAP_SPRING } from '../../lib/motion.ts'
 import { CopyBadge } from '../ui/CopyBadge.tsx'
 import { InlineStickerBadge, MaskedWord, RotatingPowerWord } from '../ui/KineticText.tsx'
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 import { MicroBurst } from '../ui/MicroBurst.tsx'
 import { SvgUnderline } from '../ui/SvgUnderline.tsx'
+import { ReviseRequestForm, SplitControls } from './DispatchPlanControls.tsx'
 
 type StageTab = 'Live Dispatch' | 'Field Ledger' | 'Custody Rules'
 type WorkspaceRole = 'Collection point' | 'Shelter' | 'Volunteer'
@@ -36,16 +37,33 @@ const WORKSPACE_ROLES: Array<{ role: WorkspaceRole; step: string; hint: string }
   { role: 'Volunteer', step: '03', hint: 'Claim & carry' },
 ]
 
-const ITEM_OPTIONS: Array<{ value: Item; label: string; shortLabel: string }> = [
-  { value: 'BLANKET', label: 'Woolen blankets', shortLabel: 'blankets' },
-  { value: 'JACKET:ADULT:M', label: 'Adult jackets (M)', shortLabel: 'adult jackets (M)' },
-  { value: 'JACKET:CHILD:S', label: 'Child jackets (S)', shortLabel: 'child jackets (S)' },
+const SUPPLY_CATEGORIES: Array<{ id: 'All' | SupplyCategory; label: string }> = [
+  { id: 'All', label: 'All supplies' },
+  { id: 'Warmth & Bedding', label: 'Warmth' },
+  { id: 'Food & Water', label: 'Food' },
+  { id: 'Winter Apparel', label: 'Apparel' },
+  { id: 'Medical & Aid', label: 'Medical' },
+]
+
+const ITEM_OPTIONS: Array<{ value: Item; category: SupplyCategory; label: string; shortLabel: string }> = [
+  { value: 'BLANKET', category: 'Warmth & Bedding', label: 'Woolen blankets', shortLabel: 'blankets' },
+  { value: 'SLEEPING_MAT', category: 'Warmth & Bedding', label: 'Thermal mats', shortLabel: 'thermal mats' },
+  { value: 'HOT_MEALS', category: 'Food & Water', label: 'Hot meal packs', shortLabel: 'meal packs' },
+  { value: 'RATION_KIT', category: 'Food & Water', label: 'Dry ration kits', shortLabel: 'ration kits' },
+  { value: 'WARM_DRINK', category: 'Food & Water', label: 'Warm soup flasks', shortLabel: 'warm flasks' },
+  { value: 'JACKET:ADULT:M', category: 'Winter Apparel', label: 'Adult jackets (M)', shortLabel: 'adult jackets (M)' },
+  { value: 'JACKET:CHILD:S', category: 'Winter Apparel', label: 'Child jackets (S)', shortLabel: 'child jackets (S)' },
+  { value: 'MEDICAL_KIT', category: 'Medical & Aid', label: 'First-aid kits', shortLabel: 'first-aid kits' },
 ]
 
 const QUANTITY_OPTIONS = [10, 20, 30] as const
 
 function itemShortName(item: Item | undefined) {
   return ITEM_OPTIONS.find(opt => opt.value === item)?.shortLabel ?? 'units'
+}
+
+function itemCategoryName(item: Item | undefined) {
+  return ITEM_OPTIONS.find(opt => opt.value === item)?.category ?? 'Relief Supplies'
 }
 
 const INVARIANTS = [
@@ -79,9 +97,14 @@ interface HeroStageProps {
   error: string
   cloudMode: boolean
   snapshot: Snapshot | null
+  route?: DispatchRoute
   busy: boolean
   retrying: boolean
   onAct: (action: Action) => void
+  onSelectRoute: (bundleId: string, shelterId: string) => void
+  onReviseRequest: (quantity: number) => void
+  onPreviewSplit: (bundleId: string, shelterId: string) => Promise<SplitPreviewResult>
+  onAcceptSplit: (plan: SplitPlan) => void
   onRetry: () => void
   onReset: () => void
   onOpenCommand: () => void
@@ -93,18 +116,25 @@ export function HeroStage({
   error,
   cloudMode,
   snapshot,
+  route,
   busy,
   retrying,
   onAct,
+  onSelectRoute,
+  onReviseRequest,
+  onPreviewSplit,
+  onAcceptSplit,
   onRetry,
   onReset,
   onOpenCommand,
   onNotify,
 }: HeroStageProps) {
   const [activeTab, setActiveTab] = useState<StageTab>('Live Dispatch')
-  const [role, setRole] = useState<WorkspaceRole>('Collection point')
+  const [selectedRole, setRole] = useState<WorkspaceRole>('Collection point')
+  const [selectedCategory, setSelectedCategory] = useState<'All' | SupplyCategory>('All')
   const [selectedItem, setSelectedItem] = useState<Item>('BLANKET')
   const [selectedQty, setSelectedQty] = useState<number>(20)
+  const [reqCategory, setReqCategory] = useState<'All' | SupplyCategory>('All')
   const [reqItem, setReqItem] = useState<Item>('BLANKET')
   const [reqQty, setReqQty] = useState<number>(20)
   const [burstKey, setBurstKey] = useState(0)
@@ -112,6 +142,18 @@ export function HeroStage({
 
   const { bundle, request, events } = state
   const totals = counts(state)
+  const demand = route?.demand ?? totals
+  const bundleId = route?.bundleId ?? 'BR-001'
+  const shelter = snapshot?.shelters.find(item => item.id === route?.shelterId)
+  const shelterName = shelter?.name ?? 'Community night shelter'
+  const assignedElsewhere = Boolean(route?.bundleAtAnotherShelter)
+  const surplus = route?.surplusInTransit ?? 0
+  const isSplitDelivery = route?.deliveryBundleId != null && route.deliveryBundleId !== bundleId
+  const allowedRoles = WORKSPACE_ROLES.filter(({ role: workspace }) =>
+    !cloudMode || (workspace === 'Collection point' ? snapshot?.canRegister
+      : workspace === 'Volunteer' ? snapshot?.canVolunteer : shelter?.canManage))
+  const canOpen = (workspace: WorkspaceRole) => allowedRoles.some(item => item.role === workspace)
+  const role = canOpen(selectedRole) ? selectedRole : allowedRoles[0]?.role
 
   useEffect(() => {
     if (bundle && !request) {
@@ -128,8 +170,10 @@ export function HeroStage({
   const handleReset = () => {
     onReset()
     setRole('Collection point')
+    setSelectedCategory('All')
     setSelectedItem('BLANKET')
     setSelectedQty(20)
+    setReqCategory('All')
     setReqItem('BLANKET')
     setReqQty(20)
   }
@@ -194,7 +238,7 @@ export function HeroStage({
     bundle?.status === 'available' &&
       request &&
       bundle.item === request.item &&
-      bundle.quantity <= totals.needed,
+      bundle.quantity <= demand.needed,
   )
 
   return (
@@ -231,7 +275,7 @@ export function HeroStage({
             </InlineStickerBadge>
             <span className="relative inline-block">
               <MaskedWord delay={0.1} className="font-serif-italic font-normal text-[var(--primary)]">
-                every blanket,
+                every supply,
               </MaskedWord>
               <SvgUnderline color="var(--accent-coral)" delay={0.35} />
             </span>{' '}
@@ -262,7 +306,7 @@ export function HeroStage({
             className="mt-8 flex flex-wrap items-center justify-center gap-3.5"
           >
             <MagneticButton href="#dispatch" variant="primary" className="!min-h-[46px] !px-5 !py-3 !text-[15px] !font-semibold">
-              <span>Start blanket dispatch</span>
+              <span>Start relief dispatch</span>
               <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
             </MagneticButton>
             <MagneticButton href="#sandbox" variant="secondary" className="!min-h-[46px] !px-5 !py-3 !text-[15px]">
@@ -285,7 +329,7 @@ export function HeroStage({
                 <span className="h-2.5 w-2.5 rounded-full bg-[#FF5F56]" />
                 <span className="h-2.5 w-2.5 rounded-full bg-[#FFBD2E]" />
                 <span className="h-2.5 w-2.5 rounded-full bg-[#27C93F]" />
-                <CopyBadge value="BR-001" label="BR-001" className="ml-1.5 hidden sm:inline-flex" />
+                <CopyBadge value={bundleId} label={bundleId} className="ml-1.5 hidden sm:inline-flex" />
               </div>
 
               <div
@@ -362,12 +406,42 @@ export function HeroStage({
                     transition={SNAP_SPRING}
                     className="space-y-5"
                   >
+                    {route && snapshot && (
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="grid gap-1 text-sm font-semibold">
+                          Pickup bundle
+                          <select
+                            id="dispatch-bundle-select"
+                            name="bundleId"
+                            value={bundleId}
+                            onChange={event => onSelectRoute(event.target.value, route.shelterId)}
+                            className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-sm"
+                          >
+                            {[...new Set(snapshot.routes.filter(item => item.shelterId === route.shelterId)
+                              .map(item => item.bundleId))].map(id => <option key={id} value={id}>{id}</option>)}
+                          </select>
+                        </label>
+                        <label className="grid gap-1 text-sm font-semibold">
+                          Shelter
+                          <select
+                            id="dispatch-shelter-select"
+                            name="shelterId"
+                            value={route.shelterId}
+                            onChange={event => onSelectRoute(bundleId, event.target.value)}
+                            className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-sm"
+                          >
+                            {snapshot.shelters.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                          </select>
+                        </label>
+                      </div>
+                    )}
                     {/* Guided 4-Step Flow Bar */}
                     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                       {flowSteps.map(step => (
                         <button
                           key={step.id}
                           type="button"
+                          disabled={!canOpen(step.targetRole)}
                           onClick={() => setRole(step.targetRole)}
                           className={`flex min-h-[44px] items-center gap-2.5 rounded-[10px] border px-3 py-2 text-left transition-colors duration-150 cursor-pointer ${
                             step.active
@@ -439,7 +513,7 @@ export function HeroStage({
                       <nav aria-label="Workspaces" className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-2.5">
                         <div className="type-eyebrow px-2.5 py-1 text-[var(--ink-tertiary)]">1. Choose role</div>
                         <div className="mt-1 grid grid-cols-1 gap-1.5 sm:grid-cols-3 lg:grid-cols-1">
-                          {WORKSPACE_ROLES.map(item => {
+                          {allowedRoles.map(item => {
                             const selected = role === item.role
                             const hasNext = nextWorkspace === item.role
                             return (
@@ -485,14 +559,24 @@ export function HeroStage({
 
                       <div className="relative rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-5 sm:p-6 text-left">
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
-                          <span className="type-eyebrow text-[var(--ink-tertiary)]">{role}</span>
+                          <span className="type-eyebrow text-[var(--ink-tertiary)]">{role ?? 'Dispatch'}</span>
                           <span className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-2.5 py-0.5 font-mono text-[12px] font-semibold text-[var(--primary)]">
-                            {stageLabel}
+                            {cloudMode && !snapshot ? 'Connecting to AWS'
+                              : assignedElsewhere ? 'Assigned to another shelter'
+                              : surplus > 0 ? 'Split review needed'
+                              : isSplitDelivery && bundle?.status === 'in transit' ? 'Split delivery in transit'
+                              : stageLabel}
                           </span>
                         </div>
 
+                        {route && (route.overcommitted > 0 || surplus > 0) && (
+                          <div role="status" className="mt-3 space-y-1 rounded-[8px] bg-[var(--tint-amber)] p-3 text-sm">
+                            {route.overcommitted > 0 && <p>{route.overcommitted} {itemShortName(bundle?.item)} committed beyond shelter demand.</p>}
+                            {surplus > 0 && <p>{surplus} surplus {itemShortName(bundle?.item)} are still with the volunteer.</p>}
+                          </div>
+                        )}
                         <fieldset
-                          disabled={Boolean(cloudMode && (!snapshot || busy || retrying))}
+                          disabled={Boolean(cloudMode && (!route || busy || retrying))}
                           className="mt-4 border-0 p-0 min-w-0"
                         >
                           <AnimatePresence mode="wait">
@@ -507,7 +591,9 @@ export function HeroStage({
                               >
                                 <h2 className="type-h3 text-[var(--ink-primary)]">Community collection point</h2>
 
-                                {!bundle ? (
+                                {assignedElsewhere ? (
+                                  <p className="text-sm">This bundle already has a delivery at another shelter.</p>
+                                ) : !bundle ? (
                                   <>
                                     <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
                                       Pick the relief item and bundle size ready at the yard, then register it to start the run.
@@ -516,11 +602,40 @@ export function HeroStage({
                                     {!cloudMode && (
                                       <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
                                         <div>
-                                          <div className="mb-1.5 text-[12px] font-semibold text-[var(--ink-secondary)]">
-                                            Item type
+                                          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                                            <span className="text-[12px] font-semibold text-[var(--ink-secondary)]">
+                                              Supply category &amp; item
+                                            </span>
+                                            <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
+                                              {itemCategoryName(selectedItem)}
+                                            </span>
+                                          </div>
+                                          <div className="mb-2 flex flex-wrap gap-1">
+                                            {SUPPLY_CATEGORIES.map(cat => (
+                                              <button
+                                                key={cat.id}
+                                                type="button"
+                                                onClick={() => {
+                                                  setSelectedCategory(cat.id)
+                                                  if (cat.id !== 'All') {
+                                                    const firstMatch = ITEM_OPTIONS.find(opt => opt.category === cat.id)
+                                                    if (firstMatch && firstMatch.category !== itemCategoryName(selectedItem)) {
+                                                      setSelectedItem(firstMatch.value)
+                                                    }
+                                                  }
+                                                }}
+                                                className={`min-h-[30px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
+                                                  selectedCategory === cat.id
+                                                    ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--on-primary)]'
+                                                    : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
+                                                }`}
+                                              >
+                                                {cat.label}
+                                              </button>
+                                            ))}
                                           </div>
                                           <div className="flex flex-wrap gap-1.5">
-                                            {ITEM_OPTIONS.map(opt => (
+                                            {ITEM_OPTIONS.filter(opt => selectedCategory === 'All' || opt.category === selectedCategory).map(opt => (
                                               <button
                                                 key={opt.value}
                                                 type="button"
@@ -593,22 +708,22 @@ export function HeroStage({
                                       </div>
                                     )}
                                     <div className="flex flex-wrap gap-2">
-                                      {!request && (
+                                      {!request && canOpen('Shelter') && (
                                         <MagneticButton onClick={() => setRole('Shelter')} variant="primary" className="!min-h-[44px]">
                                           Next: Open shelter request →
                                         </MagneticButton>
                                       )}
-                                      {bundle.status === 'available' && request && (
+                                      {bundle.status === 'available' && request && canOpen('Volunteer') && (
                                         <MagneticButton onClick={() => setRole('Volunteer')} variant="primary" className="!min-h-[44px]">
                                           Next: Claim as volunteer →
                                         </MagneticButton>
                                       )}
-                                      {bundle.status === 'reserved' && (
+                                      {bundle.status === 'reserved' && canOpen('Volunteer') && (
                                         <MagneticButton onClick={() => setRole('Volunteer')} variant="secondary" className="!min-h-[44px]">
                                           Go to volunteer pickup →
                                         </MagneticButton>
                                       )}
-                                      {bundle.status === 'in transit' && (
+                                      {bundle.status === 'in transit' && canOpen('Shelter') && (
                                         <MagneticButton onClick={() => setRole('Shelter')} variant="secondary" className="!min-h-[44px]">
                                           Go to shelter receipt →
                                         </MagneticButton>
@@ -633,14 +748,14 @@ export function HeroStage({
                                 transition={SNAP_SPRING}
                                 className="space-y-4"
                               >
-                                <h2 className="type-h3 text-[var(--ink-primary)]">Community night shelter</h2>
+                                <h2 className="type-h3 text-[var(--ink-primary)]">{shelterName}</h2>
                                 {request ? (
                                   <dl className="grid grid-cols-2 gap-2.5">
                                     {[
-                                      ['Requested', totals.requested],
-                                      ['Incoming', totals.incoming],
-                                      ['Received', totals.received],
-                                      ['Still needed', totals.needed],
+                                      ['Requested', demand.requested],
+                                      ['Incoming', demand.incoming],
+                                      ['Received', demand.received],
+                                      ['Still needed', demand.needed],
                                     ].map(([k, v]) => (
                                       <div
                                         key={String(k)}
@@ -678,8 +793,32 @@ export function HeroStage({
                                             </button>
                                           )}
                                         </div>
+                                        <div className="flex flex-wrap gap-1">
+                                          {SUPPLY_CATEGORIES.map(cat => (
+                                            <button
+                                              key={cat.id}
+                                              type="button"
+                                              onClick={() => {
+                                                setReqCategory(cat.id)
+                                                if (cat.id !== 'All') {
+                                                  const firstMatch = ITEM_OPTIONS.find(opt => opt.category === cat.id)
+                                                  if (firstMatch && firstMatch.category !== itemCategoryName(reqItem)) {
+                                                    setReqItem(firstMatch.value)
+                                                  }
+                                                }
+                                              }}
+                                              className={`min-h-[30px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
+                                                reqCategory === cat.id
+                                                  ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--on-primary)]'
+                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
+                                              }`}
+                                            >
+                                              {cat.label}
+                                            </button>
+                                          ))}
+                                        </div>
                                         <div className="flex flex-wrap gap-1.5">
-                                          {ITEM_OPTIONS.map(opt => (
+                                          {ITEM_OPTIONS.filter(opt => reqCategory === 'All' || opt.category === reqCategory).map(opt => (
                                             <button
                                               key={opt.value}
                                               type="button"
@@ -715,6 +854,16 @@ export function HeroStage({
                                   </>
                                 )}
 
+                                {cloudMode && shelter?.canManage && request && (
+                                  <ReviseRequestForm
+                                    key={`${shelter.id}-${demand.requested}`}
+                                    current={demand.requested}
+                                    received={demand.received}
+                                    blocked={busy || retrying}
+                                    itemLabel={itemShortName(bundle?.item ?? request?.item)}
+                                    onRevise={onReviseRequest}
+                                  />
+                                )}
                                 <div className="relative flex flex-wrap gap-2">
                                   <MicroBurst triggerKey={burstKey} />
                                   {!request && (
@@ -732,12 +881,12 @@ export function HeroStage({
                                       Request {cloudMode ? 20 : reqQty} {itemShortName(cloudMode ? 'BLANKET' : reqItem)}
                                     </MagneticButton>
                                   )}
-                                  {request && !bundle && (
+                                  {request && !bundle && canOpen('Collection point') && (
                                     <MagneticButton onClick={() => setRole('Collection point')} variant="primary" className="!min-h-[44px]">
                                       Next: Register yard stock →
                                     </MagneticButton>
                                   )}
-                                  {request && bundle?.status === 'available' && (
+                                  {request && bundle?.status === 'available' && canOpen('Volunteer') && (
                                     <MagneticButton onClick={() => setRole('Volunteer')} variant="primary" className="!min-h-[44px]">
                                       Next: Open volunteer claim →
                                     </MagneticButton>
@@ -747,12 +896,14 @@ export function HeroStage({
                                       <p className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
                                         Pickup is reserved. Receipt unlocks after the volunteer confirms pickup.
                                       </p>
-                                      <MagneticButton onClick={() => setRole('Volunteer')} variant="secondary" className="!min-h-[44px]">
-                                        Go to volunteer pickup →
-                                      </MagneticButton>
+                                      {canOpen('Volunteer') && (
+                                        <MagneticButton onClick={() => setRole('Volunteer')} variant="secondary" className="!min-h-[44px]">
+                                          Go to volunteer pickup →
+                                        </MagneticButton>
+                                      )}
                                     </div>
                                   )}
-                                  {bundle?.status === 'in transit' && (
+                                  {bundle?.status === 'in transit' && surplus === 0 && (!cloudMode || route?.deliveryBundleId) && (
                                     <MagneticButton onClick={() => triggerAct({ type: 'receive' })} variant="primary" className="!min-h-[44px]">
                                       Confirm receipt of {bundle.quantity} {itemShortName(bundle.item)}
                                     </MagneticButton>
@@ -790,7 +941,8 @@ export function HeroStage({
                                   {cloudMode ? 'Volunteer courier run' : 'Arya’s courier run'}
                                 </h2>
 
-                                {(!bundle || !request) && (
+                                {assignedElsewhere && <p className="text-sm">Choose the shelter assigned to this bundle.</p>}
+                                {!assignedElsewhere && (!bundle || !request) && (
                                   <div className="space-y-3">
                                     <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
                                       Complete both prerequisites below before claiming a pickup:
@@ -805,7 +957,7 @@ export function HeroStage({
                                           )}
                                           1. Stock registered at collection point
                                         </span>
-                                        {!bundle && (
+                                        {!bundle && canOpen('Collection point') && (
                                           <button
                                             type="button"
                                             onClick={() => setRole('Collection point')}
@@ -825,7 +977,7 @@ export function HeroStage({
                                           )}
                                           2. Night shelter request opened
                                         </span>
-                                        {!request && (
+                                        {!request && canOpen('Shelter') && (
                                           <button
                                             type="button"
                                             onClick={() => setRole('Shelter')}
@@ -843,11 +995,11 @@ export function HeroStage({
                                   <div className="space-y-4">
                                     <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5 text-[14px]">
                                       <div className="font-semibold text-[var(--ink-primary)]">
-                                        Route: Community collection point → Community night shelter
+                                        Route: {cloudMode ? bundleId : 'Community collection point'} → {shelterName}
                                       </div>
                                       <div className="mt-1 text-[13px] text-[var(--ink-secondary)]">
                                         Yard bundle: <strong>{bundle.quantity} {itemShortName(bundle.item)}</strong> · Shelter need:{' '}
-                                        <strong>{totals.needed} {itemShortName(request.item)}</strong>
+                                        <strong>{demand.needed} {itemShortName(request.item)}</strong>
                                       </div>
                                     </div>
 
@@ -861,9 +1013,11 @@ export function HeroStage({
 
                                     <div className="relative flex flex-wrap gap-2">
                                       <MicroBurst triggerKey={burstKey} />
-                                      <MagneticButton onClick={() => triggerAct({ type: 'claim' })} variant="primary" className="!min-h-[44px]">
-                                        Claim {bundle.quantity} {itemShortName(bundle.item)}
-                                      </MagneticButton>
+                                      {(!cloudMode || canClaimMatch) && (
+                                        <MagneticButton onClick={() => triggerAct({ type: 'claim' })} variant="primary" className="!min-h-[44px]">
+                                          Claim {bundle.quantity} {itemShortName(bundle.item)}
+                                        </MagneticButton>
+                                      )}
                                       {!canClaimMatch && !cloudMode && (
                                         <MagneticButton onClick={handleReset} variant="secondary" className="!min-h-[44px]">
                                           Reset &amp; match
@@ -873,7 +1027,7 @@ export function HeroStage({
                                   </div>
                                 )}
 
-                                {bundle?.status === 'reserved' && (!cloudMode || snapshot?.assignedToMe) && (
+                                {bundle?.status === 'reserved' && (!cloudMode || route?.assignedToMe) && (
                                   <div className="space-y-4">
                                     <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
                                       Bundle claimed. Confirm pickup once all {bundle.quantity} {itemShortName(bundle.item)} are in your custody, or release if delayed.
@@ -890,7 +1044,7 @@ export function HeroStage({
                                   </div>
                                 )}
 
-                                {bundle?.status === 'reserved' && cloudMode && !snapshot?.assignedToMe && (
+                                {bundle?.status === 'reserved' && cloudMode && !route?.assignedToMe && (
                                   <p className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
                                     Another volunteer holds this assignment.
                                   </p>
@@ -899,11 +1053,26 @@ export function HeroStage({
                                 {bundle?.status === 'in transit' && (
                                   <div className="space-y-3">
                                     <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
-                                      Carrying {bundle.quantity} {itemShortName(bundle.item)}. Hand them over at the shelter to confirm receipt.
+                                      {cloudMode && !route?.assignedToMe
+                                        ? 'Another volunteer is carrying this bundle.'
+                                        : `Carrying ${bundle.quantity} ${itemShortName(bundle.item)}.`}
                                     </p>
-                                    <MagneticButton onClick={() => setRole('Shelter')} variant="primary" className="!min-h-[44px]">
-                                      Next: Confirm receipt at shelter →
-                                    </MagneticButton>
+                                    {route?.assignedToMe && surplus > 0 && !isSplitDelivery && snapshot && (
+                                      <SplitControls
+                                        key={`${route.bundleId}-${route.shelterId}`}
+                                        version={snapshot.version}
+                                        blocked={busy || retrying}
+                                        itemLabel={itemShortName(bundle?.item)}
+                                        shelterName={id => snapshot.shelters.find(item => item.id === id)?.name ?? id}
+                                        onPreview={() => onPreviewSplit(route.bundleId, route.shelterId)}
+                                        onAccept={onAcceptSplit}
+                                      />
+                                    )}
+                                    {canOpen('Shelter') && surplus === 0 && (
+                                      <MagneticButton onClick={() => setRole('Shelter')} variant="primary" className="!min-h-[44px]">
+                                        Next: Confirm receipt at shelter →
+                                      </MagneticButton>
+                                    )}
                                   </div>
                                 )}
 
@@ -1003,10 +1172,10 @@ export function HeroStage({
                     const url = URL.createObjectURL(blob)
                     const a = document.createElement('a')
                     a.href = url
-                    a.download = 'raahat-run-BR-001.json'
+                    a.download = `raahat-run-${route?.deliveryBundleId ?? bundleId}.json`
                     a.click()
                     URL.revokeObjectURL(url)
-                    onNotify?.('Exported raahat-run-BR-001.json', 'success')
+                    onNotify?.(`Exported ${a.download}`, 'success')
                   }
                   return (
                     <motion.div

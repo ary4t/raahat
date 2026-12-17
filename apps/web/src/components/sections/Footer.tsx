@@ -13,7 +13,7 @@ interface FooterProps {
 
 export function Footer({ theme, onToggleTheme, onOpenCommand, cloudMode, canReset, onReset }: FooterProps) {
   return (
-    <footer className="bg-[var(--surface-container-lowest)] py-12 text-[14px]">
+    <footer className="bg-[var(--surface-container-lowest)] pt-12 pb-32 text-[14px] sm:pb-28">
       <div className="container-grid flex flex-col gap-6 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex flex-wrap items-center gap-4">
           <a href="#top" className="no-underline">

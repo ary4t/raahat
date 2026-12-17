@@ -6,15 +6,24 @@ import { MaskedWord } from '../ui/KineticText.tsx'
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 import { MicroBurst } from '../ui/MicroBurst.tsx'
 
+const SUPPLY_CATEGORIES = [
+  { id: 'warmth', label: 'Warmth · Blankets', unitLabel: 'blanket' },
+  { id: 'food', label: 'Food · Hot meals', unitLabel: 'meal' },
+  { id: 'apparel', label: 'Apparel · Jackets', unitLabel: 'jacket' },
+  { id: 'medical', label: 'Medical · First-aid', unitLabel: 'medical' },
+] as const
+
 export function InteractiveSandbox() {
-  const [blanketsNeeded, setBlanketsNeeded] = useState(60)
+  const [categoryIdx, setCategoryIdx] = useState(0)
+  const [supplyNeeded, setSupplyNeeded] = useState(60)
   const [volunteers, setVolunteers] = useState(3)
   const [bundleUnit, setBundleUnit] = useState<20 | 10>(20)
   const [committed, setCommitted] = useState(false)
   const [burstKey, setBurstKey] = useState(0)
   const reduced = useReducedMotion()
 
-  const bundles = Math.ceil(blanketsNeeded / bundleUnit)
+  const activeCategory = SUPPLY_CATEGORIES[categoryIdx]
+  const bundles = Math.ceil(supplyNeeded / bundleUnit)
   const tripsPerVolunteer = Math.ceil(bundles / volunteers)
   const estimatedMinutes = tripsPerVolunteer * 14
 
@@ -53,18 +62,43 @@ export function InteractiveSandbox() {
           >
             <div className="space-y-5">
               <div>
+                <div className="mb-2 text-[14px] font-semibold text-[var(--ink-primary)]">Supply category</div>
+                <div className="flex flex-wrap gap-2">
+                  {SUPPLY_CATEGORIES.map((cat, idx) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => {
+                        setCategoryIdx(idx)
+                        setCommitted(false)
+                      }}
+                      className={`min-h-[38px] rounded-[8px] border px-3 py-1.5 text-[13px] font-medium cursor-pointer transition-colors ${
+                        categoryIdx === idx
+                          ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-container-low)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
                 <div className="flex items-center justify-between text-[14px] font-semibold">
                   <span className="text-[var(--ink-primary)]">Night shelter demand</span>
-                  <span className="font-mono tabular-nums text-[var(--primary)]">{blanketsNeeded} units</span>
+                  <span className="font-mono tabular-nums text-[var(--primary)]">{supplyNeeded} units</span>
                 </div>
                 <input
+                  id="sandbox-supply-units"
+                  name="supplyUnits"
                   type="range"
                   min={20}
                   max={140}
                   step={10}
-                  value={blanketsNeeded}
+                  value={supplyNeeded}
                   onChange={e => {
-                    setBlanketsNeeded(Number(e.target.value))
+                    setSupplyNeeded(Number(e.target.value))
                     setCommitted(false)
                   }}
                   aria-label="Night shelter demand in units"
@@ -78,6 +112,8 @@ export function InteractiveSandbox() {
                   <span className="font-mono tabular-nums text-[var(--tertiary)]">{volunteers} riders</span>
                 </div>
                 <input
+                  id="sandbox-volunteers-available"
+                  name="volunteersAvailable"
                   type="range"
                   min={1}
                   max={8}
@@ -154,7 +190,7 @@ export function InteractiveSandbox() {
                     transition={SNAP_SPRING}
                     className="rounded-full border border-[var(--border-subtle)] bg-[var(--tint-mint)] px-3.5 py-1.5 font-mono text-[12px] font-semibold tabular-nums text-[var(--accent-mint)]"
                   >
-                    ✓ {bundles} bundles · {tripsPerVolunteer} trip(s) per rider
+                    ✓ {bundles} {activeCategory.unitLabel} bundles · {tripsPerVolunteer} trip(s) per rider
                   </motion.span>
                 )}
               </div>

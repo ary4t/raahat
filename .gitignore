@@ -6,12 +6,16 @@
 # Local configuration and credentials
 .env
 .env.*
+!.env.example
 .aws/
+*.pem
 
 # Generated AWS and Vite files
 .amplify/
 amplify_outputs.json
 amplify_outputs.*.json
+amplifyconfiguration.json
+amplifyconfiguration.*.json
 raahat-run-*.json
 cdk.out/
 .vite/
@@ -23,3 +27,4 @@ coverage/
 *.tsbuildinfo
 *.log
 .DS_Store
+Thumbs.db

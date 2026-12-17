@@ -240,6 +240,17 @@ export function HeroStage({
       bundle.item === request.item &&
       bundle.quantity <= demand.needed,
   )
+  const alternativeMatch = cloudMode && !canClaimMatch
+    ? snapshot?.routes.find(item =>
+      (item.bundleId !== bundleId || item.shelterId !== route?.shelterId)
+      && item.state.bundle?.status === 'available'
+      && item.state.request
+      && item.state.bundle.item === item.state.request.item
+      && item.state.bundle.quantity <= item.demand.needed)
+    : undefined
+  const alternativeShelterName = alternativeMatch
+    ? snapshot?.shelters.find(item => item.id === alternativeMatch.shelterId)?.name ?? alternativeMatch.shelterId
+    : ''
 
   return (
     <section
@@ -1004,10 +1015,17 @@ export function HeroStage({
                                     </div>
 
                                     {!canClaimMatch && (
-                                      <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
-                                        {bundle.item !== request.item
-                                          ? 'Item mismatch: the yard bundle and shelter request are for different items.'
-                                          : 'Quantity mismatch: the whole bundle must fit inside the shelter’s remaining need.'}
+                                      <div className="space-y-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                        <p>
+                                          {bundle.item !== request.item
+                                            ? 'Item mismatch: the yard bundle and shelter request are for different items.'
+                                            : 'Quantity mismatch: the whole bundle must fit inside the shelter’s remaining need.'}
+                                        </p>
+                                        {cloudMode && !alternativeMatch && (
+                                          <p className="text-[13px] text-[var(--ink-secondary)]">
+                                            Ask a shelter manager to update their requested total to at least {bundle.quantity}, or choose a route whose remaining need fits this full bundle.
+                                          </p>
+                                        )}
                                       </div>
                                     )}
 
@@ -1016,6 +1034,15 @@ export function HeroStage({
                                       {(!cloudMode || canClaimMatch) && (
                                         <MagneticButton onClick={() => triggerAct({ type: 'claim' })} variant="primary" className="!min-h-[44px]">
                                           Claim {bundle.quantity} {itemShortName(bundle.item)}
+                                        </MagneticButton>
+                                      )}
+                                      {alternativeMatch && (
+                                        <MagneticButton
+                                          onClick={() => onSelectRoute(alternativeMatch.bundleId, alternativeMatch.shelterId)}
+                                          variant="primary"
+                                          className="!min-h-[44px]"
+                                        >
+                                          Switch to {alternativeMatch.bundleId} → {alternativeShelterName} (needs {alternativeMatch.demand.needed})
                                         </MagneticButton>
                                       )}
                                       {!canClaimMatch && !cloudMode && (

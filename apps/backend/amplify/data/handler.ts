@@ -57,8 +57,8 @@ export const previewSplit = (async (event: PreviewEvent) => {
     return response(emptyLedger, null, 'FORBIDDEN', 'Only the assigned volunteer can preview a split.')
   }
   const { bundleId, shelterId } = event.arguments
-  const target = findTarget(bundleId, shelterId)
   const ledger = await readLedger()
+  const target = findTarget(bundleId, shelterId, ledger)
   if (!target) return response(ledger, caller, 'INVALID_INPUT', 'Choose a valid bundle and shelter.')
   const result = proposeSplit(ledger, caller, target)
   return result.ok
@@ -68,33 +68,48 @@ export const previewSplit = (async (event: PreviewEvent) => {
 
 export const runCommand = (async (event: CommandEvent) => {
   const caller = identityOf(event.identity)
-  const { operationId, action, version, bundleId, shelterId, requestedTotal, destinationShelterId, returnReason, returnedQuantity } = event.arguments
+  const {
+    operationId, action, version, bundleId, shelterId, requestedTotal, destinationShelterId,
+    returnReason, returnedQuantity, item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity,
+  } = event.arguments
   const name = action as CommandName
-  const target = findTarget(bundleId ?? 'BR-001', shelterId ?? 'A')
   if (!caller || !caller.groups.some(group => dispatchGroups.includes(group))) {
     return response(emptyLedger, null, 'FORBIDDEN', 'Sign in with an assigned demo role.')
   }
+  const current = await readLedger()
+  const target = findTarget(bundleId ?? 'BR-001', shelterId ?? 'A', current)
   if (!target || !/^[a-zA-Z0-9-]{16,64}$/.test(operationId) || !Number.isSafeInteger(version) || version < 0
     || (name !== 'reviseRequest' && requestedTotal != null)
     || (name !== 'reportFailedHandoff' && returnReason != null)
-    || (name !== 'verifyReturn' && returnedQuantity != null)) {
-    return response(await readLedger(), caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
+    || (name !== 'verifyReturn' && returnedQuantity != null)
+    || (name !== 'register' && name !== 'request' && (item != null || quantity != null))
+    || (name !== 'request' && name !== 'reviseRequest' && urgency != null)
+    || (name !== 'addPoint' && name !== 'addShelter' && hubName != null)
+    || (name !== 'addShelter' && (distanceKm != null || managerGroup != null))
+    || (name !== 'repackBundle' && splitQuantity != null)) {
+    return response(current, caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
-  const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId)
+  const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId, current)
   if (name === 'acceptSplit' ? !destination : destinationShelterId != null) {
-    return response(await readLedger(), caller, 'INVALID_INPUT', 'Use a valid destination when accepting a split.')
+    return response(current, caller, 'INVALID_INPUT', 'Use a valid destination when accepting a split.')
   }
-  if (!canCommand(caller, name, target.shelterId)) {
-    return response(await readLedger(), caller, 'FORBIDDEN', 'This action requires the assigned demo role.')
+  if (!canCommand(caller, name, target.shelterId, current)) {
+    return response(current, caller, 'FORBIDDEN', 'This action requires the assigned demo role.')
   }
 
   const receiptKey = `COMMAND#${caller.sub}#${operationId}`
   const baseFingerprint = `${name}:${version}`
   const routeFingerprint = `${baseFingerprint}:${target.bundleId}:${target.shelterId}`
-  const fingerprint = name === 'reviseRequest' ? `${routeFingerprint}:${requestedTotal}`
+  const fingerprint = name === 'reviseRequest'
+    ? `${routeFingerprint}:${requestedTotal}${urgency != null ? `:${urgency}` : ''}`
     : name === 'acceptSplit' ? `${routeFingerprint}:${destination}`
     : name === 'reportFailedHandoff' ? `${routeFingerprint}:${(returnReason ?? '').trim()}`
     : name === 'verifyReturn' ? `${routeFingerprint}:${returnedQuantity}`
+    : name === 'register' ? `${routeFingerprint}:${item ?? 'BLANKET'}:${quantity ?? 20}`
+    : name === 'request' ? `${routeFingerprint}:${item ?? 'BLANKET'}:${quantity ?? 20}:${urgency ?? 'NORMAL'}`
+    : name === 'addPoint' ? `${routeFingerprint}:${(hubName ?? '').trim()}`
+    : name === 'addShelter' ? `${routeFingerprint}:${(hubName ?? '').trim()}:${distanceKm ?? 1.8}:${managerGroup ?? 'ShelterManager'}`
+    : name === 'repackBundle' ? `${routeFingerprint}:${splitQuantity}`
     : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)
@@ -108,12 +123,14 @@ export const runCommand = (async (event: CommandEvent) => {
   const prior = await replay()
   if (prior) return prior
 
-  const current = await readLedger()
   if (current.version !== version) {
     return await replay() ?? response(current, caller, 'CONFLICT', 'The run changed. Review the latest stock and try again.')
   }
   const result = applyCommand(current, caller, name, target, new Date().toISOString(),
-    requestedTotal, destination, returnReason, returnedQuantity)
+    requestedTotal, destination, returnReason, returnedQuantity, {
+      requestedTotal, destinationShelterId: destination, returnReason, returnedQuantity,
+      item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity,
+    })
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger
 

@@ -1,16 +1,29 @@
 import { Amplify } from 'aws-amplify'
 import { generateClient } from 'aws-amplify/api'
-import type { Action, DemoState } from '@raahat/workflow'
+import type { Action, DemoState, Item, Urgency } from '@raahat/workflow'
 
 const outputs = import.meta.glob('../amplify_outputs.json', { eager: true, import: 'default' })
 const config = outputs['../amplify_outputs.json'] as Parameters<typeof Amplify.configure>[0] | undefined
+
+export interface MatchRanking {
+  shelterId: string
+  shelterName: string
+  eligible: boolean
+  rank: number | null
+  urgency: Urgency
+  distanceKm: number
+  needed: number
+  overridden: boolean
+  reason: string
+}
 
 export interface Snapshot {
   version: number
   damagedTotal?: number
   canRegister: boolean
   canVolunteer: boolean
-  shelters: Array<{ id: string; name: string; canManage: boolean }>
+  points?: Array<{ id: string; name: string }>
+  shelters: Array<{ id: string; name: string; distanceKm?: number; canManage: boolean }>
   routes: DispatchRoute[]
 }
 
@@ -22,12 +35,16 @@ export interface DispatchRoute {
   demand: { requested: number; incoming: number; received: number; needed: number }
   overcommitted: number
   surplusInTransit: number
+  orphanSurplus?: number
   assignedToMe: boolean
   bundleAtAnotherShelter: boolean
   heldAtShelterId?: string | null
   relayStatus?: 'requested' | 'refused' | 'stored' | null
   relayHeldQuantity?: number
   returnReason?: string | null
+  bufferPool?: boolean
+  priorityShelterId?: string | null
+  matchRankings?: MatchRanking[]
 }
 
 export interface SplitPlan {
@@ -44,12 +61,17 @@ export type CloudIntent = {
   shelterId: string
   version: number
 } & (
-  | { action: Action['type'] }
-  | { action: 'reviseRequest'; requestedTotal: number }
+  | { action: 'register'; item?: Item; quantity?: number }
+  | { action: 'request'; item?: Item; quantity?: number; urgency?: Urgency }
+  | { action: Exclude<Action['type'], 'register' | 'request'> }
+  | { action: 'reviseRequest'; requestedTotal: number; urgency?: Urgency }
   | { action: 'acceptSplit'; destinationShelterId: string }
-  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' }
+  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'overridePriority' | 'routeToBuffer' }
   | { action: 'reportFailedHandoff'; returnReason: string }
   | { action: 'verifyReturn'; returnedQuantity: number }
+  | { action: 'addPoint'; hubName: string }
+  | { action: 'addShelter'; hubName: string; distanceKm: number; managerGroup: 'ShelterManager' | 'ShelterManagerB' }
+  | { action: 'repackBundle'; splitQuantity: number }
 )
 
 export type CloudCommand = CloudIntent & { operationId: string }
@@ -99,10 +121,14 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
     async send(command: CloudCommand) {
       const result = await client.graphql<{ runCommand: WireResult }>({
         query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $bundleId: String!,
-          $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String, $returnReason: String, $returnedQuantity: Int) {
+          $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String, $returnReason: String,
+          $returnedQuantity: Int, $item: String, $quantity: Int, $urgency: String, $hubName: String,
+          $distanceKm: Float, $managerGroup: String, $splitQuantity: Int) {
           runCommand(operationId: $operationId, version: $version, action: $action, bundleId: $bundleId,
             shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
-            returnReason: $returnReason, returnedQuantity: $returnedQuantity) { ${fields} }
+            returnReason: $returnReason, returnedQuantity: $returnedQuantity, item: $item, quantity: $quantity,
+            urgency: $urgency, hubName: $hubName, distanceKm: $distanceKm, managerGroup: $managerGroup,
+            splitQuantity: $splitQuantity) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

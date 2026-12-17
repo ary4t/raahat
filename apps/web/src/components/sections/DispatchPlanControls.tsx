@@ -1,15 +1,24 @@
 import { useId, useRef, useState, type FormEvent } from 'react'
-import type { SplitPlan, SplitPreviewResult } from '../../cloud.ts'
+import type { Urgency } from '@raahat/workflow'
+import type { MatchRanking, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 
-export function ReviseRequestForm({ current, received, blocked, itemLabel = 'supplies', onRevise }: {
+const URGENCY_OPTIONS: Array<{ value: Urgency; label: string }> = [
+  { value: 'NORMAL', label: 'Normal' },
+  { value: 'HIGH', label: 'High' },
+  { value: 'CRITICAL', label: 'Critical' },
+]
+
+export function ReviseRequestForm({ current, currentUrgency = 'NORMAL', received, blocked, itemLabel = 'supplies', onRevise }: {
   current: number
+  currentUrgency?: Urgency
   received: number
   blocked: boolean
   itemLabel?: string
-  onRevise: (total: number) => void
+  onRevise: (total: number, urgency?: Urgency) => void
 }) {
   const [draft, setDraft] = useState<string | null>(null)
+  const [urgency, setUrgency] = useState<Urgency>(currentUrgency)
   const [error, setError] = useState('')
   const input = useRef<HTMLInputElement>(null)
   const id = useId()
@@ -19,7 +28,7 @@ export function ReviseRequestForm({ current, received, blocked, itemLabel = 'sup
     if (value.trim() === '' || !Number.isSafeInteger(quantity) || quantity < received || quantity > 2_147_483_647) {
       return `Enter a whole number from ${received} to 2,147,483,647.`
     }
-    return quantity === current ? 'Enter a different requested total.' : ''
+    return quantity === current && urgency === currentUrgency ? 'Change the requested total or urgency level.' : ''
   }
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -31,16 +40,40 @@ export function ReviseRequestForm({ current, received, blocked, itemLabel = 'sup
       input.current?.focus()
       return
     }
-    onRevise(Number(value))
+    onRevise(Number(value), urgency)
   }
 
   return (
-    <form noValidate onSubmit={submit} className="space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
-      <label htmlFor={id} className="block text-[14px] font-semibold">Requested total</label>
+    <form noValidate onSubmit={submit} className="space-y-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <label htmlFor={id} className="block text-[14px] font-semibold">Requested total</label>
+        <div className="flex items-center gap-1" role="group" aria-label="Request urgency">
+          {URGENCY_OPTIONS.map(opt => (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => {
+                setUrgency(opt.value)
+                setError('')
+              }}
+              className={`min-h-[28px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
+                urgency === opt.value
+                  ? opt.value === 'CRITICAL'
+                    ? 'border-[var(--accent-coral)] bg-[var(--tint-peach)] text-[var(--accent-coral)]'
+                    : 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
       <div className="flex flex-wrap items-start gap-2">
         <input
           ref={input}
           id={id}
+          name="requestedTotal"
           type="number"
           required
           min={received}
@@ -53,7 +86,7 @@ export function ReviseRequestForm({ current, received, blocked, itemLabel = 'sup
             setDraft(event.target.value)
             setError('')
           }}
-          onBlur={() => setError(draft === null || value === String(current) ? '' : validate())}
+          onBlur={() => setError(draft === null || (value === String(current) && urgency === currentUrgency) ? '' : validate())}
           className="w-32 min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-2 tabular-nums text-[var(--ink-primary)]"
         />
         <button type="submit" aria-disabled={blocked} className="min-h-[44px] rounded-[8px] bg-[var(--primary)] px-4 py-2 text-sm font-semibold text-[var(--on-primary)]">
@@ -333,5 +366,334 @@ export function VerifyReturnForm({
         {error || `Damaged / written off: ${valid ? total - usable : 0} ${itemLabel}`}
       </p>
     </form>
+  )
+}
+
+export function NetworkExpansionControls({
+  blocked,
+  pointsCount,
+  sheltersCount,
+  onAddPoint,
+  onAddShelter,
+}: {
+  blocked: boolean
+  pointsCount: number
+  sheltersCount: number
+  onAddPoint: (hubName: string) => void
+  onAddShelter: (hubName: string, distanceKm: number, managerGroup: 'ShelterManager' | 'ShelterManagerB') => void
+}) {
+  const [mode, setMode] = useState<'closed' | 'point' | 'shelter'>('closed')
+  const [hubName, setHubName] = useState('')
+  const [distance, setDistance] = useState('1.8')
+  const [group, setGroup] = useState<'ShelterManager' | 'ShelterManagerB'>('ShelterManager')
+  const [error, setError] = useState('')
+
+  const submitPoint = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    if (blocked) return
+    const trimmed = hubName.trim()
+    if (trimmed.length < 2 || trimmed.length > 60) {
+      setError('Enter a hub name between 2 and 60 characters.')
+      return
+    }
+    setError('')
+    onAddPoint(trimmed)
+    setHubName('')
+    setMode('closed')
+  }
+
+  const submitShelter = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    if (blocked) return
+    const trimmed = hubName.trim()
+    const dist = Number(distance)
+    if (trimmed.length < 2 || trimmed.length > 60) {
+      setError('Enter a shelter name between 2 and 60 characters.')
+      return
+    }
+    if (!Number.isFinite(dist) || dist < 0.1 || dist > 100) {
+      setError('Enter distance between 0.1 and 100 km.')
+      return
+    }
+    setError('')
+    onAddShelter(trimmed, dist, group)
+    setHubName('')
+    setMode('closed')
+  }
+
+  return (
+    <div className="space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-mono text-[12px] font-semibold text-[var(--ink-secondary)]">
+          Network: {pointsCount} hubs · {sheltersCount} shelters
+        </span>
+        <div className="flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            disabled={blocked || pointsCount >= 8}
+            onClick={() => {
+              setMode(m => (m === 'point' ? 'closed' : 'point'))
+              setHubName('')
+              setError('')
+            }}
+            className="min-h-[34px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 font-mono text-[11.5px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+          >
+            + Add hub
+          </button>
+          <button
+            type="button"
+            disabled={blocked || sheltersCount >= 8}
+            onClick={() => {
+              setMode(m => (m === 'shelter' ? 'closed' : 'shelter'))
+              setHubName('')
+              setError('')
+            }}
+            className="min-h-[34px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 font-mono text-[11.5px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+          >
+            + Add shelter
+          </button>
+        </div>
+      </div>
+
+      {mode === 'point' && (
+        <form onSubmit={submitPoint} className="space-y-2 pt-1">
+          <div className="flex flex-wrap gap-2">
+            <input
+              id="network-hub-name"
+              name="hubName"
+              type="text"
+              value={hubName}
+              onChange={e => { setHubName(e.target.value); setError('') }}
+              placeholder="e.g. Railway Station Relief Yard"
+              aria-label="New collection hub name"
+              className="min-h-[40px] min-w-[200px] flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm"
+            />
+            <button type="submit" disabled={blocked} className="min-h-[40px] rounded-[8px] bg-[var(--primary)] px-3.5 py-1.5 text-sm font-semibold text-[var(--on-primary)] cursor-pointer">
+              Add hub
+            </button>
+          </div>
+          {error && <p role="alert" className="text-sm text-[var(--error-ink)]">{error}</p>}
+        </form>
+      )}
+
+      {mode === 'shelter' && (
+        <form onSubmit={submitShelter} className="space-y-2 pt-1">
+          <div className="flex flex-wrap gap-2">
+            <input
+              id="network-shelter-name"
+              name="shelterName"
+              type="text"
+              value={hubName}
+              onChange={e => { setHubName(e.target.value); setError('') }}
+              placeholder="e.g. Metro Overpass Shelter"
+              aria-label="New shelter name"
+              className="min-h-[40px] min-w-[180px] flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm"
+            />
+            <input
+              id="network-shelter-distance"
+              name="distanceKm"
+              type="number"
+              step="0.1"
+              min="0.1"
+              max="100"
+              value={distance}
+              onChange={e => { setDistance(e.target.value); setError('') }}
+              aria-label="Distance in km"
+              className="w-24 min-h-[40px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1.5 text-sm tabular-nums"
+            />
+            <select
+              id="network-shelter-group"
+              name="managerGroup"
+              aria-label="Authorized manager group"
+              value={group}
+              onChange={e => setGroup(e.target.value as 'ShelterManager' | 'ShelterManagerB')}
+              className="min-h-[40px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1.5 text-sm"
+            >
+              <option value="ShelterManager">Manager A group</option>
+              <option value="ShelterManagerB">Manager B group</option>
+            </select>
+            <button type="submit" disabled={blocked} className="min-h-[40px] rounded-[8px] bg-[var(--primary)] px-3.5 py-1.5 text-sm font-semibold text-[var(--on-primary)] cursor-pointer">
+              Authorize
+            </button>
+          </div>
+          {error && <p role="alert" className="text-sm text-[var(--error-ink)]">{error}</p>}
+        </form>
+      )}
+    </div>
+  )
+}
+
+export function MatchRankingsPanel({
+  bundleId,
+  activeShelterId,
+  rankings,
+  canOverride,
+  blocked,
+  onSelectShelter,
+  onOverride,
+}: {
+  bundleId: string
+  activeShelterId: string
+  rankings: MatchRanking[]
+  canOverride: boolean
+  blocked: boolean
+  onSelectShelter: (shelterId: string) => void
+  onOverride?: (bundleId: string, shelterId: string) => void
+}) {
+  if (rankings.length === 0) return null
+  return (
+    <div className="space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+          Smart match ranking · {bundleId}
+        </span>
+        <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
+          Ranked by Urgency → Distance
+        </span>
+      </div>
+      <div className="space-y-1.5">
+        {rankings.map(item => (
+          <div
+            key={item.shelterId}
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-[8px] border px-3 py-2 text-[13px] ${
+              item.rank === 1
+                ? 'border-[var(--primary)] bg-[var(--tint-sky)]'
+                : item.eligible
+                  ? 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--surface-container)] opacity-85'
+            }`}
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-1.5 font-semibold text-[var(--ink-primary)]">
+                <span className="font-mono text-[11.5px] tabular-nums">
+                  {item.rank != null ? `#${item.rank}` : '—'}
+                </span>
+                <span>{item.shelterName}</span>
+                {item.urgency !== 'NORMAL' && (
+                  <span className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
+                    item.urgency === 'CRITICAL'
+                      ? 'bg-[var(--tint-peach)] text-[var(--accent-coral)]'
+                      : 'bg-[var(--tint-amber)] text-[var(--tertiary)]'
+                  }`}>
+                    {item.urgency}
+                  </span>
+                )}
+                <span className="font-mono text-[11px] text-[var(--ink-tertiary)] tabular-nums">
+                  {item.distanceKm} km
+                </span>
+              </div>
+              <p className="text-[12px] text-[var(--ink-secondary)]">{item.reason}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {item.eligible && item.shelterId !== activeShelterId && (
+                <button
+                  type="button"
+                  onClick={() => onSelectShelter(item.shelterId)}
+                  className="min-h-[32px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--primary)] cursor-pointer hover:border-[var(--primary)]"
+                >
+                  Select →
+                </button>
+              )}
+              {canOverride && onOverride && item.eligible && item.rank !== 1 && (
+                <button
+                  type="button"
+                  disabled={blocked}
+                  onClick={() => onOverride(bundleId, item.shelterId)}
+                  className="min-h-[32px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+                >
+                  Pin priority
+                </button>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+export function YardRepackForm({
+  total,
+  itemLabel = 'supplies',
+  blocked,
+  onRepack,
+}: {
+  total: number
+  itemLabel?: string
+  blocked: boolean
+  onRepack: (splitQuantity: number) => void
+}) {
+  const [draft, setDraft] = useState(String(Math.floor(total / 2)))
+  const [error, setError] = useState('')
+  const id = useId()
+  if (total < 2) return null
+  const splitQty = Number(draft)
+  const valid = draft.trim() !== '' && Number.isSafeInteger(splitQty) && splitQty >= 1 && splitQty < total
+
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    if (blocked) return
+    if (!valid) {
+      setError(`Enter a split quantity between 1 and ${total - 1}.`)
+      return
+    }
+    setError('')
+    onRepack(splitQty)
+  }
+
+  return (
+    <form noValidate onSubmit={submit} className="space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+      <label htmlFor={id} className="block text-[13px] font-semibold text-[var(--ink-primary)]">
+        Split yard bundle before pickup ({total} {itemLabel})
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          id={id}
+          name="splitQuantity"
+          type="number"
+          min={1}
+          max={total - 1}
+          step={1}
+          value={draft}
+          onChange={e => { setDraft(e.target.value); setError('') }}
+          className="w-24 min-h-[40px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 tabular-nums text-sm"
+        />
+        <button type="submit" disabled={blocked} className="min-h-[40px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3.5 py-1.5 text-sm font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]">
+          Split {valid ? `${splitQty} + ${total - splitQty}` : 'bundle'}
+        </button>
+      </div>
+      {error && <p role="alert" className="text-sm text-[var(--error-ink)]">{error}</p>}
+    </form>
+  )
+}
+
+export function OrphanSurplusControls({
+  surplus,
+  itemLabel = 'supplies',
+  canRouteToBuffer,
+  blocked,
+  onRouteToBuffer,
+}: {
+  surplus: number
+  itemLabel?: string
+  canRouteToBuffer: boolean
+  blocked: boolean
+  onRouteToBuffer?: () => void
+}) {
+  return (
+    <div className="space-y-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] p-3.5">
+      <p className="text-sm font-medium text-[var(--ink-primary)]">
+        Orphan surplus: no other shelter needs all <strong>{surplus} {itemLabel}</strong> right now.
+      </p>
+      {canRouteToBuffer && onRouteToBuffer ? (
+        <MagneticButton disabled={blocked} onClick={onRouteToBuffer} variant="primary" className="!min-h-[44px]">
+          Route {surplus} surplus to yard buffer
+        </MagneticButton>
+      ) : (
+        <p className="text-[13px] text-[var(--ink-secondary)]">
+          Coordinator can route these {surplus} {itemLabel} back into the emergency yard buffer pool while the shelter receives its remaining units.
+        </p>
+      )}
+    </div>
   )
 }

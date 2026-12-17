@@ -2,7 +2,7 @@ import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Authenticator } from '@aws-amplify/ui-react'
 import { MotionConfig } from 'motion/react'
-import { applyAction, initialState, type Action, type DemoState } from '@raahat/workflow'
+import { applyAction, initialState, type Action, type DemoState, type Urgency } from '@raahat/workflow'
 import { cloud, type CloudCommand, type CloudIntent, type DispatchRoute, type Snapshot, type SplitPlan } from './cloud.ts'
 import { BackToTop } from './components/ui/BackToTop.tsx'
 import { CommandPalette } from './components/ui/CommandPalette.tsx'
@@ -73,6 +73,11 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   refuseRelay: 'Temporary storage declined · Stock stays in volunteer custody',
   reportFailedHandoff: 'Failed handoff reported · Return pending at yard',
   verifyReturn: 'Physical return verified at collection yard',
+  addPoint: 'New collection hub added to network',
+  addShelter: 'Night shelter authorized and added to network',
+  overridePriority: 'Coordinator pinned manual priority destination',
+  routeToBuffer: 'Orphan surplus routed back to yard buffer pool',
+  repackBundle: 'Yard bundle split for smaller shelter requests',
 }
 
 function App({ signOut }: { signOut?: () => void }) {
@@ -194,6 +199,29 @@ function App({ signOut }: { signOut?: () => void }) {
       ? route.bundleId
       : (route.deliveryBundleId ?? route.bundleId)
     if (!targetBundleId) return
+    if (action.type === 'register') {
+      submitCloud({
+        action: 'register',
+        version: snapshot.version,
+        bundleId: targetBundleId,
+        shelterId: route.shelterId,
+        item: action.item,
+        quantity: action.quantity,
+      })
+      return
+    }
+    if (action.type === 'request') {
+      submitCloud({
+        action: 'request',
+        version: snapshot.version,
+        bundleId: targetBundleId,
+        shelterId: route.shelterId,
+        item: action.item,
+        quantity: action.quantity,
+        urgency: action.urgency ?? 'NORMAL',
+      })
+      return
+    }
     submitCloud({
       action: action.type,
       version: snapshot.version,
@@ -202,7 +230,7 @@ function App({ signOut }: { signOut?: () => void }) {
     })
   }
 
-  const reviseRequest = (requestedTotal: number) => {
+  const reviseRequest = (requestedTotal: number, urgency?: Urgency) => {
     if (!snapshot || !route) return
     submitCloud({
       action: 'reviseRequest',
@@ -210,6 +238,7 @@ function App({ signOut }: { signOut?: () => void }) {
       bundleId: route.bundleId,
       shelterId: route.shelterId,
       requestedTotal,
+      ...(urgency ? { urgency } : {}),
     })
   }
 
@@ -277,6 +306,39 @@ function App({ signOut }: { signOut?: () => void }) {
     })
   }
 
+  const addPoint = (hubName: string) => {
+    if (!snapshot || !route) return
+    submitCloud({ action: 'addPoint', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId, hubName })
+  }
+
+  const addShelter = (hubName: string, distanceKm: number, managerGroup: 'ShelterManager' | 'ShelterManagerB') => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'addShelter',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      hubName,
+      distanceKm,
+      managerGroup,
+    })
+  }
+
+  const overridePriority = (targetBundleId: string, targetShelterId: string) => {
+    if (!snapshot) return
+    submitCloud({ action: 'overridePriority', version: snapshot.version, bundleId: targetBundleId, shelterId: targetShelterId })
+  }
+
+  const routeToBuffer = () => {
+    if (!snapshot || !route) return
+    submitCloud({ action: 'routeToBuffer', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId })
+  }
+
+  const repackBundle = (splitQuantity: number) => {
+    if (!snapshot || !route) return
+    submitCloud({ action: 'repackBundle', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId, splitQuantity })
+  }
+
   const retry = () => {
     if (pending.current) void send(pending.current)
   }
@@ -325,6 +387,11 @@ function App({ signOut }: { signOut?: () => void }) {
             onRefuseRelay={refuseRelay}
             onReportFailedHandoff={reportFailedHandoff}
             onVerifyReturn={verifyReturn}
+            onAddPoint={addPoint}
+            onAddShelter={addShelter}
+            onOverridePriority={overridePriority}
+            onRouteToBuffer={routeToBuffer}
+            onRepackBundle={repackBundle}
             onRetry={retry}
             onReset={reset}
             onOpenCommand={() => setCommandOpen(true)}

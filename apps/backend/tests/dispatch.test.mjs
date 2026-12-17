@@ -507,3 +507,182 @@ test('partial split failure preserves custody in return-pending and verifies phy
   assert.deepEqual(route(finalSnap, 'BR-001', 'A').demand.received, 5)
   assert.deepEqual(route(finalSnap, 'BR-001', 'B').state.bundle, { item: 'BLANKET', status: 'available', quantity: 12 })
 })
+
+test('dynamic hubs, smart attribute matching, priority ranking, and coordinator override work end-to-end', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read } = client()
+
+  // Non-coordinator cannot add hubs or shelters
+  const unauthPoint = event(volunteer1, 'addPoint', 0)
+  unauthPoint.arguments.hubName = 'Railway Station Yard'
+  assert.equal((await runCommand(unauthPoint)).code, 'FORBIDDEN')
+
+  // Coordinator dynamically adds 3rd collection point BR-003 and shelters C (1.8 km) & D (3.5 km)
+  const addYard = event(coordinator, 'addPoint', 0)
+  addYard.arguments.hubName = 'Railway Station Relief Yard'
+  assert.equal((await runCommand(addYard)).code, 'OK')
+
+  const addShelterC = event(coordinator, 'addShelter', 1)
+  addShelterC.arguments.hubName = 'Metro Overpass Shelter'
+  addShelterC.arguments.distanceKm = 1.8
+  addShelterC.arguments.managerGroup = 'ShelterManager'
+  assert.equal((await runCommand(addShelterC)).code, 'OK')
+
+  const addShelterD = event(coordinator, 'addShelter', 2)
+  addShelterD.arguments.hubName = 'ISBT Emergency Tent'
+  addShelterD.arguments.distanceKm = 3.5
+  addShelterD.arguments.managerGroup = 'ShelterManagerB'
+  assert.equal((await runCommand(addShelterD)).code, 'OK')
+
+  // Register 20 Child Jackets (S) at dynamic yard BR-003
+  const regJackets = event(coordinator, 'register', 3, 'BR-003', 'A')
+  regJackets.arguments.item = 'JACKET:CHILD:S'
+  regJackets.arguments.quantity = 20
+  assert.equal((await runCommand(regJackets)).code, 'OK')
+
+  // Shelter A requests Adult Jackets (L) Critical -> incompatible size mismatch
+  const reqA = event(managerA, 'request', 4, 'BR-003', 'A')
+  reqA.arguments.item = 'JACKET:ADULT:L'
+  reqA.arguments.quantity = 20
+  reqA.arguments.urgency = 'CRITICAL'
+  assert.equal((await runCommand(reqA)).code, 'OK')
+
+  // Shelter B (2.8 km) requests 25 Child Jackets (S) Normal
+  const reqB = event(managerB, 'request', 5, 'BR-003', 'B')
+  reqB.arguments.item = 'JACKET:CHILD:S'
+  reqB.arguments.quantity = 25
+  reqB.arguments.urgency = 'NORMAL'
+  assert.equal((await runCommand(reqB)).code, 'OK')
+
+  // Shelter C (1.8 km, authorized under ShelterManager) requests 25 Child Jackets (S) Critical
+  const reqC = event(managerA, 'request', 6, 'BR-003', 'C')
+  reqC.arguments.item = 'JACKET:CHILD:S'
+  reqC.arguments.quantity = 25
+  reqC.arguments.urgency = 'CRITICAL'
+  assert.equal((await runCommand(reqC)).code, 'OK')
+
+  // Smart matching ranks C #1 (Critical + 1.8 km), B #2 (Normal + 2.8 km), and blocks A (size mismatch)
+  const snap = await read(volunteer1)
+  assert.equal(snap.points.some(p => p.id === 'BR-003'), true)
+  assert.equal(snap.shelters.some(s => s.id === 'C' && s.distanceKm === 1.8), true)
+  const br3Route = route(snap, 'BR-003', 'C')
+  assert.equal(br3Route.matchRankings[0].shelterId, 'C')
+  assert.equal(br3Route.matchRankings[0].rank, 1)
+  assert.match(br3Route.matchRankings[0].reason, /Top match.*Child jackets \(S\).*Critical urgency.*1\.8 km/)
+  assert.equal(br3Route.matchRankings[1].shelterId, 'B')
+  assert.equal(br3Route.matchRankings[1].rank, 2)
+  const blockedA = br3Route.matchRankings.find(r => r.shelterId === 'A')
+  assert.equal(blockedA.eligible, false)
+  assert.match(blockedA.reason, /mismatch/i)
+
+  // Claim against mismatched Shelter A is blocked
+  assert.equal((await runCommand(event(volunteer1, 'claim', 7, 'BR-003', 'A'))).code, 'INVALID_TRANSITION')
+
+  // Coordinator pins manual priority override to Shelter B
+  assert.equal((await runCommand(event(volunteer1, 'overridePriority', 7, 'BR-003', 'B'))).code, 'FORBIDDEN')
+  assert.equal((await runCommand(event(coordinator, 'overridePriority', 7, 'BR-003', 'B'))).code, 'OK')
+  const overridden = route(await read(volunteer1), 'BR-003', 'B')
+  assert.equal(overridden.matchRankings[0].shelterId, 'B')
+  assert.equal(overridden.matchRankings[0].overridden, true)
+  assert.match(overridden.matchRankings[0].reason, /Coordinator override/)
+
+  // Manager B isolation: sees B and D (both ShelterManagerB), never sees A or C (ShelterManager)
+  const mgrBView = await read(managerB)
+  assert.deepEqual(mgrBView.shelters.map(s => s.id), ['B', 'D'])
+})
+
+test('pre-pickup yard repack and orphan surplus buffer recovery conserve 100% of units', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read, preview } = client()
+
+  // Part 1: Pre-pickup yard bundle repack (20 -> 10 + 10 for BR-001)
+  assert.equal((await runCommand(event(coordinator, 'register', 0, 'BR-001', 'A'))).code, 'OK')
+  const reqA10 = event(managerA, 'request', 1, 'BR-001', 'A')
+  reqA10.arguments.item = 'BLANKET'
+  reqA10.arguments.quantity = 10
+  assert.equal((await runCommand(reqA10)).code, 'OK')
+  const reqB10 = event(managerB, 'request', 2, 'BR-001', 'B')
+  reqB10.arguments.item = 'BLANKET'
+  reqB10.arguments.quantity = 10
+  assert.equal((await runCommand(reqB10)).code, 'OK')
+
+  const repack = event(coordinator, 'repackBundle', 3, 'BR-001', 'A')
+  repack.arguments.splitQuantity = 10
+  assert.equal((await runCommand(repack)).code, 'OK')
+
+  const afterRepack = await read(volunteer1)
+  assert.equal(route(afterRepack, 'BR-001-P1', 'A').state.bundle.quantity, 10)
+  assert.equal(route(afterRepack, 'BR-001-P2', 'B').state.bundle.quantity, 10)
+  assert.equal((await runCommand(event(volunteer1, 'claim', 4, 'BR-001-P1', 'A'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 5, 'BR-001-P1', 'A'))).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'receive', 6, 'BR-001-P1', 'A'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'claim', 7, 'BR-001-P2', 'B'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'pickup', 8, 'BR-001-P2', 'B'))).code, 'OK')
+  assert.equal((await runCommand(event(managerB, 'receive', 9, 'BR-001-P2', 'B'))).code, 'OK')
+
+  // Part 2: Orphan surplus routed to yard emergency buffer on BR-002 (20 HOT_MEALS, A shrinks to 5, B has BLANKET so no split match)
+  const regMeals = event(coordinator, 'register', 10, 'BR-002', 'A')
+  regMeals.arguments.item = 'HOT_MEALS'
+  regMeals.arguments.quantity = 20
+  assert.equal((await runCommand(regMeals)).code, 'OK')
+
+  // Register a dynamic yard BR-003 for Shelter C with HOT_MEALS cleanly to verify orphan surplus -> buffer recovery
+  const addYard = event(coordinator, 'addPoint', 11)
+  addYard.arguments.hubName = 'Community Kitchen'
+  assert.equal((await runCommand(addYard)).code, 'OK')
+  const addShelC = event(coordinator, 'addShelter', 12)
+  addShelC.arguments.hubName = 'East Gate Shelter'
+  addShelC.arguments.distanceKm = 2.0
+  assert.equal((await runCommand(addShelC)).code, 'OK')
+
+  const reqCMeals = event(managerA, 'request', 13, 'BR-003', 'C')
+  reqCMeals.arguments.item = 'HOT_MEALS'
+  reqCMeals.arguments.quantity = 20
+  assert.equal((await runCommand(reqCMeals)).code, 'OK')
+
+  const regKitchen = event(coordinator, 'register', 14, 'BR-003', 'C')
+  regKitchen.arguments.item = 'HOT_MEALS'
+  regKitchen.arguments.quantity = 20
+  assert.equal((await runCommand(regKitchen)).code, 'OK')
+
+  assert.equal((await runCommand(event(volunteer1, 'claim', 15, 'BR-003', 'C'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 16, 'BR-003', 'C'))).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'reviseRequest', 17, 'BR-003', 'C', 5))).code, 'OK')
+
+  // No other shelter requests HOT_MEALS -> split returns NO_MATCH, orphanSurplus = 15
+  assert.equal((await handler({
+    identity: volunteer1, info: { fieldName: 'previewSplit' }, arguments: { bundleId: 'BR-003', shelterId: 'C' },
+  })).code, 'NO_MATCH')
+  const orphanView = route(await read(coordinator), 'BR-003', 'C')
+  assert.equal(orphanView.orphanSurplus, 15)
+
+  // Coordinator routes 15 orphan surplus back to yard buffer pool
+  assert.equal((await runCommand(event(volunteer1, 'routeToBuffer', 18, 'BR-003', 'C'))).code, 'FORBIDDEN')
+  assert.equal((await runCommand(event(coordinator, 'routeToBuffer', 18, 'BR-003', 'C'))).code, 'OK')
+
+  const buffered = await read(coordinator)
+  assert.deepEqual(route(buffered, 'BR-003', 'C').state.bundle, { item: 'HOT_MEALS', status: 'in transit', quantity: 5 })
+  assert.deepEqual(route(buffered, 'BR-003-BUFFER', 'C').state.bundle, { item: 'HOT_MEALS', status: 'available', quantity: 15 })
+  assert.equal(route(buffered, 'BR-003-BUFFER', 'C').bufferPool, true)
+
+  // C receives 5, D requests 15 HOT_MEALS and claims/delivers BR-003-BUFFER -> 5 + 15 = 20 conserved!
+  assert.equal((await runCommand(event(managerA, 'receive', 19, 'BR-003-C', 'C'))).code, 'OK')
+  const addShelD = event(coordinator, 'addShelter', 20)
+  addShelD.arguments.hubName = 'South Ring Shelter'
+  addShelD.arguments.distanceKm = 2.4
+  addShelD.arguments.managerGroup = 'ShelterManagerB'
+  assert.equal((await runCommand(addShelD)).code, 'OK')
+  const reqD = event(managerB, 'request', 21, 'BR-003-BUFFER', 'D')
+  reqD.arguments.item = 'HOT_MEALS'
+  reqD.arguments.quantity = 15
+  assert.equal((await runCommand(reqD)).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'claim', 22, 'BR-003-BUFFER', 'D'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'pickup', 23, 'BR-003-BUFFER', 'D'))).code, 'OK')
+  assert.equal((await runCommand(event(managerB, 'receive', 24, 'BR-003-BUFFER', 'D'))).code, 'OK')
+
+  const settled = await read(coordinator)
+  assert.equal(route(settled, 'BR-003', 'C').demand.received, 5)
+  assert.equal(route(settled, 'BR-003-BUFFER', 'D').demand.received, 15)
+})

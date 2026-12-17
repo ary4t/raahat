@@ -12,7 +12,16 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react'
-import { counts, type Action, type DemoState, type Item, type SupplyCategory } from '@raahat/workflow'
+import {
+  ITEM_CATALOG,
+  counts,
+  itemShortLabel,
+  type Action,
+  type DemoState,
+  type Item,
+  type SupplyCategory,
+  type Urgency,
+} from '@raahat/workflow'
 import type { DispatchRoute, Snapshot, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
 import { BOUNCY_POP, GENTLE_REVEAL, MICRO_SPRING, SMOOTH_MORPH, SNAP_SPRING } from '../../lib/motion.ts'
 import { CopyBadge } from '../ui/CopyBadge.tsx'
@@ -20,7 +29,17 @@ import { InlineStickerBadge, MaskedWord, RotatingPowerWord } from '../ui/Kinetic
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 import { MicroBurst } from '../ui/MicroBurst.tsx'
 import { SvgUnderline } from '../ui/SvgUnderline.tsx'
-import { FailedHandoffForm, RelayStorageControls, ReviseRequestForm, SplitControls, VerifyReturnForm } from './DispatchPlanControls.tsx'
+import {
+  FailedHandoffForm,
+  MatchRankingsPanel,
+  NetworkExpansionControls,
+  OrphanSurplusControls,
+  RelayStorageControls,
+  ReviseRequestForm,
+  SplitControls,
+  VerifyReturnForm,
+  YardRepackForm,
+} from './DispatchPlanControls.tsx'
 
 type StageTab = 'Live Dispatch' | 'Field Ledger' | 'Custody Rules'
 type WorkspaceRole = 'Collection point' | 'Shelter' | 'Volunteer'
@@ -45,21 +64,17 @@ const SUPPLY_CATEGORIES: Array<{ id: 'All' | SupplyCategory; label: string }> = 
   { id: 'Medical & Aid', label: 'Medical' },
 ]
 
-const ITEM_OPTIONS: Array<{ value: Item; category: SupplyCategory; label: string; shortLabel: string }> = [
-  { value: 'BLANKET', category: 'Warmth & Bedding', label: 'Woolen blankets', shortLabel: 'blankets' },
-  { value: 'SLEEPING_MAT', category: 'Warmth & Bedding', label: 'Thermal mats', shortLabel: 'thermal mats' },
-  { value: 'HOT_MEALS', category: 'Food & Water', label: 'Hot meal packs', shortLabel: 'meal packs' },
-  { value: 'RATION_KIT', category: 'Food & Water', label: 'Dry ration kits', shortLabel: 'ration kits' },
-  { value: 'WARM_DRINK', category: 'Food & Water', label: 'Warm soup flasks', shortLabel: 'warm flasks' },
-  { value: 'JACKET:ADULT:M', category: 'Winter Apparel', label: 'Adult jackets (M)', shortLabel: 'adult jackets (M)' },
-  { value: 'JACKET:CHILD:S', category: 'Winter Apparel', label: 'Child jackets (S)', shortLabel: 'child jackets (S)' },
-  { value: 'MEDICAL_KIT', category: 'Medical & Aid', label: 'First-aid kits', shortLabel: 'first-aid kits' },
+const ITEM_OPTIONS = ITEM_CATALOG
+
+const QUANTITY_OPTIONS = [10, 20, 25, 30] as const
+const URGENCY_CHOICES: Array<{ value: Urgency; label: string }> = [
+  { value: 'NORMAL', label: 'Normal' },
+  { value: 'HIGH', label: 'High' },
+  { value: 'CRITICAL', label: 'Critical' },
 ]
 
-const QUANTITY_OPTIONS = [10, 20, 30] as const
-
 function itemShortName(item: Item | undefined) {
-  return ITEM_OPTIONS.find(opt => opt.value === item)?.shortLabel ?? 'units'
+  return itemShortLabel(item)
 }
 
 function itemCategoryName(item: Item | undefined) {
@@ -102,7 +117,7 @@ interface HeroStageProps {
   retrying: boolean
   onAct: (action: Action) => void
   onSelectRoute: (bundleId: string, shelterId: string) => void
-  onReviseRequest: (quantity: number) => void
+  onReviseRequest: (quantity: number, urgency?: Urgency) => void
   onPreviewSplit: (bundleId: string, shelterId: string) => Promise<SplitPreviewResult>
   onAcceptSplit: (plan: SplitPlan) => void
   onRequestRelay?: () => void
@@ -110,6 +125,11 @@ interface HeroStageProps {
   onRefuseRelay?: () => void
   onReportFailedHandoff?: (reason: string) => void
   onVerifyReturn?: (returnedQuantity: number) => void
+  onAddPoint?: (hubName: string) => void
+  onAddShelter?: (hubName: string, distanceKm: number, managerGroup: 'ShelterManager' | 'ShelterManagerB') => void
+  onOverridePriority?: (bundleId: string, shelterId: string) => void
+  onRouteToBuffer?: () => void
+  onRepackBundle?: (splitQuantity: number) => void
   onRetry: () => void
   onReset: () => void
   onOpenCommand: () => void
@@ -134,6 +154,11 @@ export function HeroStage({
   onRefuseRelay,
   onReportFailedHandoff,
   onVerifyReturn,
+  onAddPoint,
+  onAddShelter,
+  onOverridePriority,
+  onRouteToBuffer,
+  onRepackBundle,
   onRetry,
   onReset,
   onOpenCommand,
@@ -147,6 +172,7 @@ export function HeroStage({
   const [reqCategory, setReqCategory] = useState<'All' | SupplyCategory>('All')
   const [reqItem, setReqItem] = useState<Item>('BLANKET')
   const [reqQty, setReqQty] = useState<number>(20)
+  const [reqUrgency, setReqUrgency] = useState<Urgency>('NORMAL')
   const [burstKey, setBurstKey] = useState(0)
   const reduced = useReducedMotion()
 
@@ -154,12 +180,23 @@ export function HeroStage({
   const totals = counts(state)
   const demand = route?.demand ?? totals
   const bundleId = route?.bundleId ?? 'BR-001'
+  const pointInfo = snapshot?.points?.find(item => item.id === bundleId)
   const shelter = snapshot?.shelters.find(item => item.id === route?.shelterId)
   const shelterName = shelter?.name ?? 'Community night shelter'
   const assignedElsewhere = Boolean(route?.bundleAtAnotherShelter)
   const surplus = route?.surplusInTransit ?? 0
+  const orphanSurplus = route?.orphanSurplus ?? 0
   const isSplitDelivery = route?.deliveryBundleId != null && route.deliveryBundleId !== bundleId
   const relayHeldQty = route?.relayHeldQuantity ?? 0
+  const matchRankings = route?.matchRankings ?? []
+  const isAvailableYardBundle = Boolean(
+    bundle?.status === 'available'
+    && !isSplitDelivery
+    && !route?.heldAtShelterId
+    && !route?.bufferPool
+    && !bundleId.endsWith('-P1')
+    && !bundleId.endsWith('-P2'),
+  )
   const heldAtShelterName = route?.heldAtShelterId
     ? snapshot?.shelters.find(item => item.id === route.heldAtShelterId)?.name ?? `Shelter ${route.heldAtShelterId}`
     : null
@@ -169,12 +206,16 @@ export function HeroStage({
   const canOpen = (workspace: WorkspaceRole) => allowedRoles.some(item => item.role === workspace)
   const role = canOpen(selectedRole) ? selectedRole : allowedRoles[0]?.role
 
+  const hasBundle = Boolean(bundle)
+  const hasRequest = Boolean(request)
+  const bundleItem = bundle?.item
+  const bundleQty = bundle?.quantity
   useEffect(() => {
-    if (bundle && !request) {
-      setReqItem(bundle.item)
-      setReqQty(bundle.quantity)
+    if (hasBundle && !hasRequest && bundleItem && bundleQty != null) {
+      setReqItem(bundleItem)
+      setReqQty(bundleQty)
     }
-  }, [bundle, request])
+  }, [bundleId, route?.shelterId, hasBundle, hasRequest, bundleItem, bundleQty])
 
   const triggerAct = (action: Action) => {
     setBurstKey(prev => prev + 1)
@@ -190,6 +231,7 @@ export function HeroStage({
     setReqCategory('All')
     setReqItem('BLANKET')
     setReqQty(20)
+    setReqUrgency('NORMAL')
   }
 
   const handleTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -259,13 +301,17 @@ export function HeroStage({
       bundle.item === request.item &&
       bundle.quantity <= demand.needed,
   )
+  const preferredRankedId = matchRankings.find(item => item.eligible)?.shelterId
   const alternativeMatch = cloudMode && !canClaimMatch
-    ? snapshot?.routes.find(item =>
-      (item.bundleId !== bundleId || item.shelterId !== route?.shelterId)
-      && item.state.bundle?.status === 'available'
-      && item.state.request
-      && item.state.bundle.item === item.state.request.item
-      && item.state.bundle.quantity <= item.demand.needed)
+    ? (preferredRankedId
+        ? snapshot?.routes.find(item => item.bundleId === bundleId && item.shelterId === preferredRankedId)
+        : undefined)
+      ?? snapshot?.routes.find(item =>
+        (item.bundleId !== bundleId || item.shelterId !== route?.shelterId)
+        && item.state.bundle?.status === 'available'
+        && item.state.request
+        && item.state.bundle.item === item.state.request.item
+        && item.state.bundle.quantity <= item.demand.needed)
     : undefined
   const alternativeShelterName = alternativeMatch
     ? snapshot?.shelters.find(item => item.id === alternativeMatch.shelterId)?.name ?? alternativeMatch.shelterId
@@ -639,7 +685,19 @@ export function HeroStage({
                                 transition={SNAP_SPRING}
                                 className="space-y-4"
                               >
-                                <h2 className="type-h3 text-[var(--ink-primary)]">Community collection point</h2>
+                                <h2 className="type-h3 text-[var(--ink-primary)]">
+                                  {pointInfo?.name ?? (route?.bufferPool ? 'Emergency yard buffer' : 'Community collection point')}
+                                </h2>
+
+                                {cloudMode && snapshot?.canRegister && onAddPoint && onAddShelter && (
+                                  <NetworkExpansionControls
+                                    blocked={busy || retrying}
+                                    pointsCount={snapshot.points?.length ?? 2}
+                                    sheltersCount={snapshot.shelters.length}
+                                    onAddPoint={onAddPoint}
+                                    onAddShelter={onAddShelter}
+                                  />
+                                )}
 
                                 {assignedElsewhere ? (
                                   <p className="text-sm">This bundle already has a delivery at another shelter.</p>
@@ -649,82 +707,80 @@ export function HeroStage({
                                       Pick the relief item and bundle size ready at the yard, then register it to start the run.
                                     </p>
 
-                                    {!cloudMode && (
-                                      <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
-                                        <div>
-                                          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
-                                            <span className="text-[12px] font-semibold text-[var(--ink-secondary)]">
-                                              Supply category &amp; item
-                                            </span>
-                                            <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
-                                              {itemCategoryName(selectedItem)}
-                                            </span>
-                                          </div>
-                                          <div className="mb-2 flex flex-wrap gap-1">
-                                            {SUPPLY_CATEGORIES.map(cat => (
-                                              <button
-                                                key={cat.id}
-                                                type="button"
-                                                onClick={() => {
-                                                  setSelectedCategory(cat.id)
-                                                  if (cat.id !== 'All') {
-                                                    const firstMatch = ITEM_OPTIONS.find(opt => opt.category === cat.id)
-                                                    if (firstMatch && firstMatch.category !== itemCategoryName(selectedItem)) {
-                                                      setSelectedItem(firstMatch.value)
-                                                    }
-                                                  }
-                                                }}
-                                                className={`min-h-[30px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
-                                                  selectedCategory === cat.id
-                                                    ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--on-primary)]'
-                                                    : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
-                                                }`}
-                                              >
-                                                {cat.label}
-                                              </button>
-                                            ))}
-                                          </div>
-                                          <div className="flex flex-wrap gap-1.5">
-                                            {ITEM_OPTIONS.filter(opt => selectedCategory === 'All' || opt.category === selectedCategory).map(opt => (
-                                              <button
-                                                key={opt.value}
-                                                type="button"
-                                                onClick={() => setSelectedItem(opt.value)}
-                                                className={`min-h-[36px] rounded-[7px] border px-3 py-1 text-[13px] font-medium cursor-pointer transition-colors ${
-                                                  selectedItem === opt.value
-                                                    ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
-                                                    : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
-                                                }`}
-                                              >
-                                                {opt.label}
-                                              </button>
-                                            ))}
-                                          </div>
+                                    <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+                                      <div>
+                                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+                                          <span className="text-[12px] font-semibold text-[var(--ink-secondary)]">
+                                            Supply category &amp; item
+                                          </span>
+                                          <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
+                                            {itemCategoryName(selectedItem)}
+                                          </span>
                                         </div>
-
-                                        <div>
-                                          <div className="mb-1.5 text-[12px] font-semibold text-[var(--ink-secondary)]">
-                                            Bundle quantity
-                                          </div>
-                                          <div className="flex flex-wrap gap-1.5">
-                                            {QUANTITY_OPTIONS.map(qty => (
-                                              <button
-                                                key={qty}
-                                                type="button"
-                                                onClick={() => setSelectedQty(qty)}
-                                                className={`min-h-[36px] rounded-[7px] border px-3.5 py-1 font-mono text-[13px] font-semibold tabular-nums cursor-pointer transition-colors ${
-                                                  selectedQty === qty
-                                                    ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
-                                                    : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
-                                                }`}
-                                              >
-                                                {qty} units
-                                              </button>
-                                            ))}
-                                          </div>
+                                        <div className="mb-2 flex flex-wrap gap-1">
+                                          {SUPPLY_CATEGORIES.map(cat => (
+                                            <button
+                                              key={cat.id}
+                                              type="button"
+                                              onClick={() => {
+                                                setSelectedCategory(cat.id)
+                                                if (cat.id !== 'All') {
+                                                  const firstMatch = ITEM_OPTIONS.find(opt => opt.category === cat.id)
+                                                  if (firstMatch && firstMatch.category !== itemCategoryName(selectedItem)) {
+                                                    setSelectedItem(firstMatch.value)
+                                                  }
+                                                }
+                                              }}
+                                              className={`min-h-[30px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
+                                                selectedCategory === cat.id
+                                                  ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--on-primary)]'
+                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
+                                              }`}
+                                            >
+                                              {cat.label}
+                                            </button>
+                                          ))}
+                                        </div>
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {ITEM_OPTIONS.filter(opt => selectedCategory === 'All' || opt.category === selectedCategory).map(opt => (
+                                            <button
+                                              key={opt.value}
+                                              type="button"
+                                              onClick={() => setSelectedItem(opt.value)}
+                                              className={`min-h-[36px] rounded-[7px] border px-3 py-1 text-[13px] font-medium cursor-pointer transition-colors ${
+                                                selectedItem === opt.value
+                                                  ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+                                              }`}
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          ))}
                                         </div>
                                       </div>
-                                    )}
+
+                                      <div>
+                                        <div className="mb-1.5 text-[12px] font-semibold text-[var(--ink-secondary)]">
+                                          Bundle quantity
+                                        </div>
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {QUANTITY_OPTIONS.map(qty => (
+                                            <button
+                                              key={qty}
+                                              type="button"
+                                              onClick={() => setSelectedQty(qty)}
+                                              className={`min-h-[36px] rounded-[7px] border px-3.5 py-1 font-mono text-[13px] font-semibold tabular-nums cursor-pointer transition-colors ${
+                                                selectedQty === qty
+                                                  ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+                                              }`}
+                                            >
+                                              {qty} units
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    </div>
 
                                     <div className="relative flex flex-wrap gap-2">
                                       <MicroBurst triggerKey={burstKey} />
@@ -732,14 +788,14 @@ export function HeroStage({
                                         onClick={() =>
                                           triggerAct({
                                             type: 'register',
-                                            item: cloudMode ? 'BLANKET' : selectedItem,
-                                            quantity: cloudMode ? 20 : selectedQty,
+                                            item: selectedItem,
+                                            quantity: selectedQty,
                                           })
                                         }
                                         variant="primary"
                                         className="!min-h-[44px]"
                                       >
-                                        Register {cloudMode ? 20 : selectedQty} {itemShortName(cloudMode ? 'BLANKET' : selectedItem)}
+                                        Register {selectedQty} {itemShortName(selectedItem)}
                                       </MagneticButton>
                                     </div>
                                   </>
@@ -752,10 +808,39 @@ export function HeroStage({
                                       registered · Current status:{' '}
                                       <span className="font-mono font-semibold text-[var(--primary)]">{bundle.status}</span>.
                                     </p>
+                                    {bundle.status === 'available' && cloudMode && isAvailableYardBundle && onRepackBundle && (
+                                      <YardRepackForm
+                                        key={`${bundleId}-${bundle.quantity}`}
+                                        total={bundle.quantity}
+                                        itemLabel={itemShortName(bundle.item)}
+                                        blocked={busy || retrying}
+                                        onRepack={onRepackBundle}
+                                      />
+                                    )}
+                                    {bundle.status === 'available' && cloudMode && matchRankings.length > 0 && route && (
+                                      <MatchRankingsPanel
+                                        bundleId={route.deliveryBundleId ?? bundleId}
+                                        activeShelterId={route.shelterId}
+                                        rankings={matchRankings}
+                                        canOverride={Boolean(snapshot?.canRegister)}
+                                        blocked={busy || retrying}
+                                        onSelectShelter={nextShelterId => onSelectRoute(bundleId, nextShelterId)}
+                                        onOverride={onOverridePriority}
+                                      />
+                                    )}
                                     {bundle.status === 'reserved' && (
                                       <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
                                         {cloudMode ? 'Claimed by a volunteer.' : 'Claimed by Arya. Awaiting pickup confirmation.'}
                                       </div>
+                                    )}
+                                    {cloudMode && orphanSurplus > 0 && (
+                                      <OrphanSurplusControls
+                                        surplus={orphanSurplus}
+                                        itemLabel={itemShortName(bundle.item)}
+                                        canRouteToBuffer={Boolean(snapshot?.canRegister)}
+                                        blocked={busy || retrying}
+                                        onRouteToBuffer={onRouteToBuffer}
+                                      />
                                     )}
                                     {bundle.status === 'return-pending' && onVerifyReturn && (
                                       <VerifyReturnForm
@@ -813,7 +898,15 @@ export function HeroStage({
                                 transition={SNAP_SPRING}
                                 className="space-y-4"
                               >
-                                <h2 className="type-h3 text-[var(--ink-primary)]">{shelterName}</h2>
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <h2 className="type-h3 text-[var(--ink-primary)]">{shelterName}</h2>
+                                  {shelter?.distanceKm != null && (
+                                    <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-2.5 py-0.5 font-mono text-[11.5px] font-semibold tabular-nums text-[var(--ink-secondary)]">
+                                      {shelter.distanceKm} km · {request ? itemShortName(request.item) : 'open hub'}
+                                      {request?.urgency && request.urgency !== 'NORMAL' ? ` · ${request.urgency}` : ''}
+                                    </span>
+                                  )}
+                                </div>
                                 {request ? (
                                   <dl className="grid grid-cols-2 gap-2.5">
                                     {[
@@ -839,65 +932,65 @@ export function HeroStage({
                                       Open tonight’s shelter request so a volunteer can match and deliver the bundle.
                                     </p>
 
-                                    {!cloudMode && (
-                                      <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
-                                        <div className="flex flex-wrap items-center justify-between gap-2">
-                                          <span className="text-[12px] font-semibold text-[var(--ink-secondary)]">
-                                            Requested item &amp; units
-                                          </span>
-                                          {bundle && (
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setReqItem(bundle.item)
-                                                setReqQty(bundle.quantity)
-                                              }}
-                                              className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-2.5 py-1 font-mono text-[12px] font-semibold text-[var(--primary)] cursor-pointer"
-                                            >
-                                              Match yard ({bundle.quantity} {itemShortName(bundle.item)})
-                                            </button>
-                                          )}
-                                        </div>
-                                        <div className="flex flex-wrap gap-1">
-                                          {SUPPLY_CATEGORIES.map(cat => (
-                                            <button
-                                              key={cat.id}
-                                              type="button"
-                                              onClick={() => {
-                                                setReqCategory(cat.id)
-                                                if (cat.id !== 'All') {
-                                                  const firstMatch = ITEM_OPTIONS.find(opt => opt.category === cat.id)
-                                                  if (firstMatch && firstMatch.category !== itemCategoryName(reqItem)) {
-                                                    setReqItem(firstMatch.value)
-                                                  }
+                                    <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <span className="text-[12px] font-semibold text-[var(--ink-secondary)]">
+                                          Requested item, units &amp; urgency
+                                        </span>
+                                        {bundle && (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setReqItem(bundle.item)
+                                              setReqQty(bundle.quantity)
+                                            }}
+                                            className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-2.5 py-1 font-mono text-[12px] font-semibold text-[var(--primary)] cursor-pointer"
+                                          >
+                                            Match yard ({bundle.quantity} {itemShortName(bundle.item)})
+                                          </button>
+                                        )}
+                                      </div>
+                                      <div className="flex flex-wrap gap-1">
+                                        {SUPPLY_CATEGORIES.map(cat => (
+                                          <button
+                                            key={cat.id}
+                                            type="button"
+                                            onClick={() => {
+                                              setReqCategory(cat.id)
+                                              if (cat.id !== 'All') {
+                                                const firstMatch = ITEM_OPTIONS.find(opt => opt.category === cat.id)
+                                                if (firstMatch && firstMatch.category !== itemCategoryName(reqItem)) {
+                                                  setReqItem(firstMatch.value)
                                                 }
-                                              }}
-                                              className={`min-h-[30px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
-                                                reqCategory === cat.id
-                                                  ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--on-primary)]'
-                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
-                                              }`}
-                                            >
-                                              {cat.label}
-                                            </button>
-                                          ))}
-                                        </div>
-                                        <div className="flex flex-wrap gap-1.5">
-                                          {ITEM_OPTIONS.filter(opt => reqCategory === 'All' || opt.category === reqCategory).map(opt => (
-                                            <button
-                                              key={opt.value}
-                                              type="button"
-                                              onClick={() => setReqItem(opt.value)}
-                                              className={`min-h-[36px] rounded-[7px] border px-3 py-1 text-[13px] font-medium cursor-pointer transition-colors ${
-                                                reqItem === opt.value
-                                                  ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
-                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
-                                              }`}
-                                            >
-                                              {opt.label}
-                                            </button>
-                                          ))}
-                                        </div>
+                                              }
+                                            }}
+                                            className={`min-h-[30px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
+                                              reqCategory === cat.id
+                                                ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--on-primary)]'
+                                                : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
+                                            }`}
+                                          >
+                                            {cat.label}
+                                          </button>
+                                        ))}
+                                      </div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {ITEM_OPTIONS.filter(opt => reqCategory === 'All' || opt.category === reqCategory).map(opt => (
+                                          <button
+                                            key={opt.value}
+                                            type="button"
+                                            onClick={() => setReqItem(opt.value)}
+                                            className={`min-h-[36px] rounded-[7px] border px-3 py-1 text-[13px] font-medium cursor-pointer transition-colors ${
+                                              reqItem === opt.value
+                                                ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                                                : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+                                            }`}
+                                          >
+                                            {opt.label}
+                                          </button>
+                                        ))}
+                                      </div>
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
                                         <div className="flex flex-wrap gap-1.5">
                                           {QUANTITY_OPTIONS.map(qty => (
                                             <button
@@ -914,8 +1007,26 @@ export function HeroStage({
                                             </button>
                                           ))}
                                         </div>
+                                        <div className="flex flex-wrap gap-1" role="group" aria-label="Priority urgency">
+                                          {URGENCY_CHOICES.map(choice => (
+                                            <button
+                                              key={choice.value}
+                                              type="button"
+                                              onClick={() => setReqUrgency(choice.value)}
+                                              className={`min-h-[32px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
+                                                reqUrgency === choice.value
+                                                  ? choice.value === 'CRITICAL'
+                                                    ? 'border-[var(--accent-coral)] bg-[var(--tint-peach)] text-[var(--accent-coral)]'
+                                                    : 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+                                              }`}
+                                            >
+                                              {choice.label}
+                                            </button>
+                                          ))}
+                                        </div>
                                       </div>
-                                    )}
+                                    </div>
                                   </>
                                 )}
 
@@ -933,8 +1044,9 @@ export function HeroStage({
                                 )}
                                 {cloudMode && shelter?.canManage && request && (
                                   <ReviseRequestForm
-                                    key={`${shelter.id}-${demand.requested}`}
+                                    key={`${shelter.id}-${demand.requested}-${request.urgency ?? 'NORMAL'}`}
                                     current={demand.requested}
+                                    currentUrgency={request.urgency ?? 'NORMAL'}
                                     received={demand.received}
                                     blocked={busy || retrying}
                                     itemLabel={itemShortName(bundle?.item ?? request?.item)}
@@ -948,14 +1060,15 @@ export function HeroStage({
                                       onClick={() =>
                                         triggerAct({
                                           type: 'request',
-                                          item: cloudMode ? 'BLANKET' : reqItem,
-                                          quantity: cloudMode ? 20 : reqQty,
+                                          item: reqItem,
+                                          quantity: reqQty,
+                                          urgency: reqUrgency,
                                         })
                                       }
                                       variant="primary"
                                       className="!min-h-[44px]"
                                     >
-                                      Request {cloudMode ? 20 : reqQty} {itemShortName(cloudMode ? 'BLANKET' : reqItem)}
+                                      Request {reqQty} {itemShortName(reqItem)}
                                     </MagneticButton>
                                   )}
                                   {request && !bundle && canOpen('Collection point') && (
@@ -1068,29 +1181,42 @@ export function HeroStage({
                                   </div>
                                 )}
 
-                                {bundle?.status === 'available' && request && (
+                                {bundle?.status === 'available' && (request || matchRankings.length > 0) && (
                                   <div className="space-y-4">
-                                    <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5 text-[14px]">
-                                      <div className="font-semibold text-[var(--ink-primary)]">
-                                        Route: {heldAtShelterName ? `${heldAtShelterName} (relay stock)` : cloudMode ? (route?.deliveryBundleId ?? bundleId) : 'Community collection point'} → {shelterName}
+                                    {cloudMode && matchRankings.length > 0 && route && (
+                                      <MatchRankingsPanel
+                                        bundleId={route.deliveryBundleId ?? bundleId}
+                                        activeShelterId={route.shelterId}
+                                        rankings={matchRankings}
+                                        canOverride={Boolean(snapshot?.canRegister)}
+                                        blocked={busy || retrying}
+                                        onSelectShelter={nextShelterId => onSelectRoute(bundleId, nextShelterId)}
+                                        onOverride={onOverridePriority}
+                                      />
+                                    )}
+                                    {request && (
+                                      <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5 text-[14px]">
+                                        <div className="font-semibold text-[var(--ink-primary)]">
+                                          Route: {heldAtShelterName ? `${heldAtShelterName} (relay stock)` : route?.bufferPool ? `${bundleId} (yard buffer)` : cloudMode ? (route?.deliveryBundleId ?? bundleId) : 'Community collection point'} → {shelterName}
+                                        </div>
+                                        <div className="mt-1 text-[13px] text-[var(--ink-secondary)]">
+                                          {heldAtShelterName ? 'Relay bundle at shelter' : route?.bufferPool ? 'Emergency yard buffer' : 'Yard bundle'}:{' '}
+                                          <strong>{bundle.quantity} {itemShortName(bundle.item)}</strong> · Shelter need:{' '}
+                                          <strong>{demand.needed} {itemShortName(request.item)}</strong>
+                                        </div>
                                       </div>
-                                      <div className="mt-1 text-[13px] text-[var(--ink-secondary)]">
-                                        {heldAtShelterName ? 'Relay bundle at shelter' : 'Yard bundle'}:{' '}
-                                        <strong>{bundle.quantity} {itemShortName(bundle.item)}</strong> · Shelter need:{' '}
-                                        <strong>{demand.needed} {itemShortName(request.item)}</strong>
-                                      </div>
-                                    </div>
+                                    )}
 
-                                    {!canClaimMatch && (
+                                    {request && !canClaimMatch && (
                                       <div className="space-y-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
                                         <p>
                                           {bundle.item !== request.item
-                                            ? 'Item mismatch: the yard bundle and shelter request are for different items.'
+                                            ? `Smart match blocked: yard has ${itemShortName(bundle.item)} while shelter requested ${itemShortName(request.item)}.`
                                             : 'Quantity mismatch: the whole bundle must fit inside the shelter’s remaining need.'}
                                         </p>
                                         {cloudMode && !alternativeMatch && (
                                           <p className="text-[13px] text-[var(--ink-secondary)]">
-                                            Ask a shelter manager to update their requested total to at least {bundle.quantity}, or choose a route whose remaining need fits this full bundle.
+                                            Ask a shelter manager to update their requested total to at least {bundle.quantity}, ask the coordinator to split this bundle before pickup, or choose a matching route.
                                           </p>
                                         )}
                                       </div>
@@ -1151,7 +1277,7 @@ export function HeroStage({
                                         ? 'Another volunteer is carrying this bundle.'
                                         : `Carrying ${bundle.quantity} ${itemShortName(bundle.item)}.`}
                                     </p>
-                                    {route?.assignedToMe && surplus > 0 && !isSplitDelivery && snapshot && (
+                                    {route?.assignedToMe && surplus > 0 && !isSplitDelivery && snapshot && orphanSurplus === 0 && (
                                       <SplitControls
                                         key={`${route.bundleId}-${route.shelterId}`}
                                         version={snapshot.version}
@@ -1164,6 +1290,14 @@ export function HeroStage({
                                         onPreview={() => onPreviewSplit(route.bundleId, route.shelterId)}
                                         onAccept={onAcceptSplit}
                                         onRequestRelay={onRequestRelay}
+                                      />
+                                    )}
+                                    {route?.assignedToMe && orphanSurplus > 0 && !isSplitDelivery && (
+                                      <OrphanSurplusControls
+                                        surplus={orphanSurplus}
+                                        itemLabel={itemShortName(bundle?.item)}
+                                        canRouteToBuffer={false}
+                                        blocked={busy || retrying}
                                       />
                                     )}
                                     {canOpen('Shelter') && surplus === 0 && (

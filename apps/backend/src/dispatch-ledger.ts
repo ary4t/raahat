@@ -1,44 +1,94 @@
-import { applyAction, initialState, type Action, type DemoState } from '@raahat/workflow'
+import {
+  applyAction, initialState, isValidItem, isValidUrgency, itemLabel, itemShortLabel, URGENCY_WEIGHT,
+  type Action, type DemoState, type Item, type Urgency,
+} from '@raahat/workflow'
 
-export const points = [
+export interface HubPoint {
+  id: string
+  name: string
+}
+
+export interface ShelterNode {
+  id: string
+  name: string
+  group: string
+  distanceKm: number
+  dynamic?: boolean
+}
+
+export const points: readonly HubPoint[] = [
   { id: 'BR-001', name: 'Community collection point' },
   { id: 'BR-002', name: 'Neighbourhood collection point' },
-] as const
+]
 
-export const shelters = [
-  { id: 'A', name: 'Community night shelter', group: 'ShelterManager' },
-  { id: 'B', name: 'Neighbourhood night shelter', group: 'ShelterManagerB' },
-] as const
+export const shelters: readonly ShelterNode[] = [
+  { id: 'A', name: 'Community night shelter', group: 'ShelterManager', distanceKm: 1.4 },
+  { id: 'B', name: 'Neighbourhood night shelter', group: 'ShelterManagerB', distanceKm: 2.8 },
+]
 
-type RootBundleId = typeof points[number]['id']
-export type ShelterId = typeof shelters[number]['id']
-type SplitBundleId = `${RootBundleId}-${ShelterId}`
-type RelayBundleId = `${RootBundleId}-RELAY`
-export type BundleId = RootBundleId | SplitBundleId | RelayBundleId
+export type ShelterId = string
+export type BundleId = string
 export type CommandName =
   | 'register' | 'request' | 'claim' | 'release' | 'pickup' | 'receive'
   | 'reviseRequest' | 'acceptSplit' | 'requestRelay' | 'confirmRelay' | 'refuseRelay'
   | 'reportFailedHandoff' | 'verifyReturn'
+  | 'addPoint' | 'addShelter' | 'overridePriority' | 'routeToBuffer' | 'repackBundle'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
 export type RelayStatus = 'requested' | 'refused' | 'stored'
 
-const splitBundleId = (bundleId: RootBundleId, shelterId: ShelterId): SplitBundleId => `${bundleId}-${shelterId}`
-const relayBundleId = (bundleId: RootBundleId): RelayBundleId => `${bundleId}-RELAY`
-const bundleIds: readonly BundleId[] = points.flatMap(({ id }) => [
-  id, ...shelters.map(shelter => splitBundleId(id, shelter.id)), relayBundleId(id),
-])
+export interface MatchRanking {
+  shelterId: ShelterId
+  shelterName: string
+  eligible: boolean
+  rank: number | null
+  urgency: Urgency
+  distanceKm: number
+  needed: number
+  overridden: boolean
+  reason: string
+}
+
+const splitBundleId = (bundleId: BundleId, shelterId: ShelterId): BundleId => `${bundleId}-${shelterId}`
+const relayBundleId = (bundleId: BundleId): BundleId => `${bundleId}-RELAY`
+const bufferBundleId = (bundleId: BundleId): BundleId => `${bundleId}-BUFFER`
+const repackBundleId = (bundleId: BundleId, part: 1 | 2): BundleId => `${bundleId}-P${part}`
+
+export function allPoints(ledger: Ledger): HubPoint[] {
+  return [...points, ...(ledger.extraPoints ?? [])]
+}
+
+export function allShelters(ledger: Ledger): ShelterNode[] {
+  return [...shelters, ...(ledger.extraShelters ?? [])]
+}
+
+function knownBundleIds(ledger: Ledger): BundleId[] {
+  const list = allPoints(ledger).flatMap(({ id }) => [
+    id,
+    ...allShelters(ledger).map(shelter => splitBundleId(id, shelter.id)),
+    relayBundleId(id),
+    bufferBundleId(id),
+    repackBundleId(id, 1),
+    repackBundleId(id, 2),
+  ])
+  for (const key of Object.keys(ledger.bundles)) {
+    if (!list.includes(key)) list.push(key)
+  }
+  return list
+}
 
 type Bundle = NonNullable<DemoState['bundle']> & {
   shelterId: ShelterId | null
   owner: string | null
   claimVersion?: number
-  parentId?: RootBundleId
-  childIds?: [SplitBundleId, SplitBundleId | RelayBundleId]
+  parentId?: BundleId
+  childIds?: [BundleId, BundleId]
   heldAtShelterId?: ShelterId
   relayStatus?: RelayStatus
   returnReason?: string
+  priorityShelterId?: ShelterId
+  bufferPool?: boolean
 }
 
 export interface Ledger {
@@ -46,6 +96,8 @@ export interface Ledger {
   bundles: Partial<Record<BundleId, Bundle>>
   requests: Partial<Record<ShelterId, NonNullable<DemoState['request']>>>
   damagedTotal?: number
+  extraPoints?: HubPoint[]
+  extraShelters?: ShelterNode[]
   events: Array<{ bundleId?: BundleId; shelterId?: ShelterId; event: ScopedEvents[number] }>
 }
 
@@ -54,6 +106,14 @@ export type StoredLedger = Ledger | LegacyRun
 
 export const emptyLedger: Ledger = { version: 0, bundles: {}, requests: {}, events: [] }
 export const dispatchGroups = ['Coordinator', 'Volunteer', ...shelters.map(shelter => shelter.group)]
+
+function ledgerMeta(ledger: Ledger) {
+  return {
+    ...(ledger.damagedTotal ? { damagedTotal: ledger.damagedTotal } : {}),
+    ...(ledger.extraPoints?.length ? { extraPoints: ledger.extraPoints } : {}),
+    ...(ledger.extraShelters?.length ? { extraShelters: ledger.extraShelters } : {}),
+  }
+}
 
 export function normalizeLedger(stored: StoredLedger | undefined): Ledger {
   if (!stored) return emptyLedger
@@ -76,32 +136,39 @@ export function normalizeLedger(stored: StoredLedger | undefined): Ledger {
   }
 }
 
-export function findTarget(bundleId: string, shelterId: string): Target | undefined {
-  const bundle = bundleIds.find(id => id === bundleId)
-  const shelter = findShelter(shelterId)
+export function findTarget(bundleId: string, shelterId: string, ledger: Ledger = emptyLedger): Target | undefined {
+  const bundle = knownBundleIds(ledger).find(id => id === bundleId)
+  const shelter = findShelter(shelterId, ledger)
   return bundle && shelter ? { bundleId: bundle, shelterId: shelter } : undefined
 }
 
-export const findShelter = (shelterId: string) => shelters.find(shelter => shelter.id === shelterId)?.id
+export function findShelter(shelterId: string, ledger: Ledger = emptyLedger) {
+  return allShelters(ledger).find(shelter => shelter.id === shelterId)?.id
+}
 
-function canViewShelter(caller: Identity, shelterId: ShelterId) {
+function canViewShelter(caller: Identity, shelterId: ShelterId, ledger: Ledger) {
   return caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer')
-    || manages(caller, shelterId)
+    || manages(caller, shelterId, ledger)
 }
 
-function manages(caller: Identity, shelterId: ShelterId) {
-  return shelters.some(shelter => shelter.id === shelterId && caller.groups.includes(shelter.group))
+function manages(caller: Identity, shelterId: ShelterId, ledger: Ledger) {
+  return allShelters(ledger).some(shelter => shelter.id === shelterId && caller.groups.includes(shelter.group))
 }
 
-export function canCommand(caller: Identity, action: CommandName, shelterId: ShelterId) {
+export function canCommand(caller: Identity, action: CommandName, shelterId: ShelterId, ledger: Ledger = emptyLedger) {
   switch (action) {
     case 'register':
-    case 'verifyReturn': return caller.groups.includes('Coordinator')
+    case 'verifyReturn':
+    case 'addPoint':
+    case 'addShelter':
+    case 'overridePriority':
+    case 'routeToBuffer':
+    case 'repackBundle': return caller.groups.includes('Coordinator')
     case 'request':
     case 'reviseRequest':
     case 'confirmRelay':
     case 'refuseRelay':
-    case 'receive': return manages(caller, shelterId)
+    case 'receive': return manages(caller, shelterId, ledger)
     case 'claim':
     case 'release':
     case 'pickup':
@@ -113,7 +180,7 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
 }
 
 function activeBundles(ledger: Ledger) {
-  return bundleIds.flatMap(id => {
+  return knownBundleIds(ledger).flatMap(id => {
     const bundle = ledger.bundles[id]
     return bundle && !bundle.childIds ? [{ id, bundle }] : []
   })
@@ -130,6 +197,90 @@ function demandFor(ledger: Ledger, shelterId: ShelterId) {
   }
   const requested = request?.requested ?? 0
   return { incoming, received, requested, needed: Math.max(0, requested - incoming - received) }
+}
+
+function urgencyTag(urgency: Urgency) {
+  return urgency === 'CRITICAL' ? 'Critical urgency' : urgency === 'HIGH' ? 'High urgency' : 'Normal urgency'
+}
+
+function computeMatchRankings(
+  ledger: Ledger,
+  sheltersToCheck: ShelterNode[],
+  bundle: Bundle | undefined,
+): MatchRanking[] {
+  if (!bundle || bundle.status !== 'available') return []
+  const entries = sheltersToCheck.map(shelter => {
+    const req = ledger.requests[shelter.id]
+    const demand = demandFor(ledger, shelter.id)
+    const urgency: Urgency = req?.urgency ?? 'NORMAL'
+    const overridden = bundle.priorityShelterId === shelter.id
+    let eligible = false
+    let reason = ''
+    if (!req) {
+      reason = 'No open request at this shelter'
+    } else if (bundle.heldAtShelterId === shelter.id) {
+      reason = 'Relay stock already stored at this shelter'
+    } else if (req.item !== bundle.item) {
+      reason = `Blocked · Item/size mismatch: requested ${itemLabel(req.item)} (yard holds ${itemLabel(bundle.item)})`
+    } else if (demand.needed < bundle.quantity) {
+      reason = `Blocked · Remaining need (${demand.needed}) < bundle (${bundle.quantity})`
+    } else {
+      eligible = true
+      reason = overridden
+        ? `Coordinator override · Exact match (${itemLabel(bundle.item)}) · ${urgencyTag(urgency)} · ${shelter.distanceKm} km away`
+        : `Exact match (${itemLabel(bundle.item)}) · ${urgencyTag(urgency)} · ${shelter.distanceKm} km away`
+    }
+    return {
+      shelterId: shelter.id,
+      shelterName: shelter.name,
+      eligible,
+      rank: null as number | null,
+      urgency,
+      distanceKm: shelter.distanceKm,
+      needed: demand.needed,
+      overridden,
+      reason,
+    }
+  })
+
+  const eligibleList = entries
+    .filter(item => item.eligible)
+    .sort((a, b) =>
+      Number(b.overridden) - Number(a.overridden)
+      || URGENCY_WEIGHT[b.urgency] - URGENCY_WEIGHT[a.urgency]
+      || a.distanceKm - b.distanceKm
+      || a.shelterId.localeCompare(b.shelterId))
+  eligibleList.forEach((item, index) => {
+    item.rank = index + 1
+    if (index === 0 && !item.overridden) item.reason = `Top match · ${item.reason}`
+  })
+
+  const blockedList = entries
+    .filter(item => !item.eligible)
+    .sort((a, b) => a.distanceKm - b.distanceKm || a.shelterId.localeCompare(b.shelterId))
+  return [...eligibleList, ...blockedList]
+}
+
+function findBestSplitDestination(
+  ledger: Ledger,
+  sourceShelterId: ShelterId,
+  item: Item,
+  quantity: number,
+  priorityShelterId?: ShelterId,
+): ShelterNode | undefined {
+  const candidates = allShelters(ledger).filter(({ id }) => {
+    if (id === sourceShelterId) return false
+    const req = ledger.requests[id]
+    return req?.item === item && demandFor(ledger, id).needed >= quantity
+  })
+  candidates.sort((a, b) => {
+    const aPin = Number(priorityShelterId === a.id)
+    const bPin = Number(priorityShelterId === b.id)
+    const aUrg = URGENCY_WEIGHT[ledger.requests[a.id]?.urgency ?? 'NORMAL']
+    const bUrg = URGENCY_WEIGHT[ledger.requests[b.id]?.urgency ?? 'NORMAL']
+    return (bPin - aPin) || (bUrg - aUrg) || (a.distanceKm - b.distanceKm) || a.id.localeCompare(b.id)
+  })
+  return candidates[0]
 }
 
 function retainedQuantities(ledger: Ledger, shelterId: ShelterId) {
@@ -151,16 +302,25 @@ function retainedQuantities(ledger: Ledger, shelterId: ShelterId) {
   return retained
 }
 
-function routeFor(ledger: Ledger, caller: Identity, bundleId: RootBundleId, shelterId: ShelterId) {
+function routeFor(
+  ledger: Ledger,
+  caller: Identity,
+  visibleShelters: ShelterNode[],
+  bundleId: BundleId,
+  shelterId: ShelterId,
+) {
   const parent = ledger.bundles[bundleId]
   const splitId = splitBundleId(bundleId, shelterId)
   const relayId = relayBundleId(bundleId)
+  const bufferId = bufferBundleId(bundleId)
   const deliveryId = parent?.childIds
     ? ledger.bundles[splitId]
       ? splitId
       : parent.childIds.includes(relayId)
         ? relayId
-        : splitId
+        : parent.childIds.includes(bufferId)
+          ? bufferId
+          : splitId
     : bundleId
   const record = ledger.bundles[deliveryId]
   const visible = record && (!record.shelterId || record.shelterId === shelterId)
@@ -170,6 +330,13 @@ function routeFor(ledger: Ledger, caller: Identity, bundleId: RootBundleId, shel
     bundle.heldAtShelterId === shelterId
     && (bundle.status === 'available' || bundle.status === 'reserved')
     && (id === relayId || bundle.parentId === bundleId))
+  const surplusInTransit = retained === undefined || !record ? 0 : record.quantity - retained
+  const canSplit = surplusInTransit > 0 && !parent?.childIds && record?.status === 'in transit'
+    ? Boolean(findBestSplitDestination(ledger, shelterId, record.item, surplusInTransit, record.priorityShelterId))
+    : false
+  const orphanSurplus = surplusInTransit > 0 && !parent?.childIds && record?.status === 'in transit' && !canSplit
+    ? surplusInTransit
+    : 0
   const state: DemoState = {
     bundle: visible ? { item: record.item, quantity: record.quantity, status: record.status } : null,
     request: ledger.requests[shelterId] ?? null,
@@ -185,22 +352,33 @@ function routeFor(ledger: Ledger, caller: Identity, bundleId: RootBundleId, shel
     state,
     demand,
     overcommitted: Math.max(0, demand.received + demand.incoming - demand.requested),
-    surplusInTransit: retained === undefined || !record ? 0 : record.quantity - retained,
+    surplusInTransit,
+    orphanSurplus,
     heldAtShelterId: visible && (record.status === 'available' || record.status === 'reserved')
       ? record.heldAtShelterId ?? null
       : null,
     relayStatus: visible ? (record.relayStatus ?? parent?.relayStatus ?? null) : (parent?.relayStatus ?? null),
     relayHeldQuantity: relayHeld ? relayHeld.bundle.quantity : 0,
     returnReason: visible ? (record.returnReason ?? null) : null,
+    bufferPool: visible ? Boolean(record.bufferPool) : false,
+    priorityShelterId: visible ? (record.priorityShelterId ?? null) : null,
+    matchRankings: visible ? computeMatchRankings(ledger, visibleShelters, record) : [],
     assignedToMe: Boolean(visible && record.owner === caller.sub),
     bundleAtAnotherShelter: Boolean(!visible && record && (caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer'))),
   }
 }
 
 export function dispatchSnapshot(ledger: Ledger, caller: Identity | null) {
-  const visibleShelters = caller ? shelters.filter(shelter => canViewShelter(caller, shelter.id)) : []
+  const sheltersList = allShelters(ledger)
+  const pointsList = allPoints(ledger)
+  const visibleShelters = caller ? sheltersList.filter(shelter => canViewShelter(caller, shelter.id, ledger)) : []
+  const selectableYardChildren = knownBundleIds(ledger).filter(id => {
+    const entry = ledger.bundles[id]
+    return entry && !entry.childIds && (id.endsWith('-BUFFER') || id.endsWith('-P1') || id.endsWith('-P2'))
+  })
+  const dispatchBundles = [...pointsList.map(point => point.id), ...selectableYardChildren]
   const routes = caller ? visibleShelters.flatMap(({ id }) =>
-    points.map(point => routeFor(ledger, caller, point.id, id))) : []
+    dispatchBundles.map(bundleKey => routeFor(ledger, caller, visibleShelters, bundleKey, id))) : []
   const originalRoute = routes.find(route => route.bundleId === 'BR-001' && route.shelterId === 'A')
   return {
     version: ledger.version,
@@ -209,7 +387,13 @@ export function dispatchSnapshot(ledger: Ledger, caller: Identity | null) {
     assignedToMe: originalRoute?.assignedToMe ?? false,
     canRegister: caller?.groups.includes('Coordinator') ?? false,
     canVolunteer: caller?.groups.includes('Volunteer') ?? false,
-    shelters: visibleShelters.map(({ id, name }) => ({ id, name, canManage: caller ? manages(caller, id) : false })),
+    points: pointsList.map(({ id, name }) => ({ id, name })),
+    shelters: visibleShelters.map(({ id, name, distanceKm }) => ({
+      id,
+      name,
+      distanceKm,
+      canManage: caller ? manages(caller, id, ledger) : false,
+    })),
     routes,
   }
 }
@@ -223,26 +407,47 @@ function reject(code: string, message: string): Rejection {
   return { ok: false, code, message }
 }
 
-function reviseRequest(ledger: Ledger, shelterId: ShelterId, requestedTotal: number | null | undefined, at: string): Result {
+function reviseRequest(
+  ledger: Ledger,
+  shelterId: ShelterId,
+  requestedTotal: number | null | undefined,
+  at: string,
+  urgency?: string | null,
+): Result {
   const request = ledger.requests[shelterId]
   if (requestedTotal == null || !Number.isSafeInteger(requestedTotal) || requestedTotal < 0) {
     return reject('INVALID_INPUT', 'Enter a nonnegative whole requested total.')
   }
   if (!request) return reject('INVALID_TRANSITION', 'Open the shelter request before revising it.')
+  if (urgency != null && !isValidUrgency(urgency)) {
+    return reject('INVALID_INPUT', 'Choose a valid request urgency level.')
+  }
   if (requestedTotal < demandFor(ledger, shelterId).received) {
     return reject('INVALID_INPUT', 'The requested total cannot be below confirmed receipts.')
   }
-  if (requestedTotal === request.requested) {
+  const nextUrgency: Urgency | undefined = urgency != null ? urgency : request.urgency
+  if (requestedTotal === request.requested && (urgency == null || urgency === (request.urgency ?? 'NORMAL'))) {
     return reject('INVALID_TRANSITION', 'The requested total is already set to this quantity.')
   }
 
+  const label = requestedTotal !== request.requested
+    ? `Request revised from ${request.requested} to ${requestedTotal}${nextUrgency ? ` (${urgencyTag(nextUrgency)})` : ''}`
+    : `Urgency updated to ${urgencyTag(nextUrgency ?? 'NORMAL')}`
   const next: Ledger = {
     version: ledger.version + 1,
     bundles: { ...ledger.bundles },
-    requests: { ...ledger.requests, [shelterId]: { ...request, requested: requestedTotal } },
+    requests: {
+      ...ledger.requests,
+      [shelterId]: {
+        item: request.item,
+        requested: requestedTotal,
+        ...(nextUrgency ? { urgency: nextUrgency } : {}),
+      },
+    },
+    ...ledgerMeta(ledger),
     events: [...ledger.events, {
       shelterId,
-      event: { actor: 'Shelter manager', label: `Request revised from ${request.requested} to ${requestedTotal}`, at },
+      event: { actor: 'Shelter manager', label, at },
     }],
   }
   const retained = retainedQuantities(next, shelterId)
@@ -273,7 +478,7 @@ function reviseRequest(ledger: Ledger, shelterId: ShelterId, requestedTotal: num
 
 export interface SplitPlan {
   version: number
-  bundleId: RootBundleId
+  bundleId: BundleId
   sourceShelterId: ShelterId
   sourceQuantity: number
   destinationShelterId: ShelterId
@@ -282,8 +487,8 @@ export interface SplitPlan {
 
 export function proposeSplit(ledger: Ledger, caller: Identity, target: Target): { ok: true; plan: SplitPlan } | Rejection {
   const { bundleId, shelterId } = target
-  if (!canCommand(caller, 'acceptSplit', shelterId)) return reject('FORBIDDEN', 'Only the assigned volunteer can plan a split.')
-  const root = points.find(point => point.id === bundleId)
+  if (!canCommand(caller, 'acceptSplit', shelterId, ledger)) return reject('FORBIDDEN', 'Only the assigned volunteer can plan a split.')
+  const root = allPoints(ledger).find(point => point.id === bundleId)
   const bundle = ledger.bundles[bundleId]
   if (!root || !bundle || bundle.childIds || bundle.shelterId !== shelterId || bundle.status !== 'in transit') {
     return reject('INVALID_TRANSITION', 'Select an unsplit bundle in transit to this shelter.')
@@ -295,8 +500,7 @@ export function proposeSplit(ledger: Ledger, caller: Identity, target: Target): 
   if (sourceQuantity <= 0 || destinationQuantity <= 0) {
     return reject('INVALID_TRANSITION', 'A split requires a positive quantity at the current shelter and a surplus.')
   }
-  const destination = shelters.find(({ id }) => id !== shelterId && ledger.requests[id]?.item === bundle.item
-    && demandFor(ledger, id).needed >= destinationQuantity)
+  const destination = findBestSplitDestination(ledger, shelterId, bundle.item, destinationQuantity, bundle.priorityShelterId)
   if (!destination) return reject('NO_MATCH', 'No other shelter can accept the full surplus. Keep the bundle in your custody and contact the coordinator.')
 
   return {
@@ -351,13 +555,14 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
         [destinationId]: child(plan.destinationQuantity, plan.destinationShelterId, ledger.version + 1),
       },
       requests: ledger.requests,
+      ...ledgerMeta(ledger),
       events: [...ledger.events, ...splitEvents],
     },
   }
 }
 
 function requestRelay(ledger: Ledger, caller: Identity, target: Target, at: string): Result {
-  const root = points.find(point => point.id === target.bundleId)
+  const root = allPoints(ledger).find(point => point.id === target.bundleId)
   const bundle = ledger.bundles[target.bundleId]
   if (!root || !bundle || bundle.childIds || bundle.shelterId !== target.shelterId || bundle.status !== 'in transit') {
     return reject('INVALID_TRANSITION', 'Select an unsplit bundle in transit to this shelter.')
@@ -381,6 +586,7 @@ function requestRelay(ledger: Ledger, caller: Identity, target: Target, at: stri
         [root.id]: { ...bundle, relayStatus: 'requested' },
       },
       requests: ledger.requests,
+      ...ledgerMeta(ledger),
       events: [...ledger.events, {
         bundleId: root.id,
         shelterId: target.shelterId,
@@ -391,7 +597,7 @@ function requestRelay(ledger: Ledger, caller: Identity, target: Target, at: stri
 }
 
 function confirmRelay(ledger: Ledger, target: Target, at: string): Result {
-  const root = points.find(point => point.id === target.bundleId)
+  const root = allPoints(ledger).find(point => point.id === target.bundleId)
   const bundle = ledger.bundles[target.bundleId]
   if (!root || !bundle || bundle.childIds || bundle.shelterId !== target.shelterId
     || bundle.status !== 'in transit' || bundle.relayStatus !== 'requested') {
@@ -406,7 +612,7 @@ function confirmRelay(ledger: Ledger, target: Target, at: string): Result {
 
   const sourceId = splitBundleId(root.id, target.shelterId)
   const relayId = relayBundleId(root.id)
-  const shelterName = shelters.find(item => item.id === target.shelterId)?.name ?? target.shelterId
+  const shelterName = allShelters(ledger).find(item => item.id === target.shelterId)?.name ?? target.shelterId
   return {
     ok: true,
     ledger: {
@@ -433,6 +639,7 @@ function confirmRelay(ledger: Ledger, target: Target, at: string): Result {
         },
       },
       requests: ledger.requests,
+      ...ledgerMeta(ledger),
       events: [
         ...ledger.events,
         {
@@ -450,7 +657,7 @@ function confirmRelay(ledger: Ledger, target: Target, at: string): Result {
 }
 
 function refuseRelay(ledger: Ledger, target: Target, at: string): Result {
-  const root = points.find(point => point.id === target.bundleId)
+  const root = allPoints(ledger).find(point => point.id === target.bundleId)
   const bundle = ledger.bundles[target.bundleId]
   if (!root || !bundle || bundle.childIds || bundle.shelterId !== target.shelterId
     || bundle.status !== 'in transit' || bundle.relayStatus !== 'requested') {
@@ -466,6 +673,7 @@ function refuseRelay(ledger: Ledger, target: Target, at: string): Result {
         [root.id]: { ...bundle, relayStatus: 'refused' },
       },
       requests: ledger.requests,
+      ...ledgerMeta(ledger),
       events: [...ledger.events, {
         bundleId: root.id,
         shelterId: target.shelterId,
@@ -501,7 +709,7 @@ function reportFailedHandoff(
         },
       },
       requests: ledger.requests,
-      ...(ledger.damagedTotal ? { damagedTotal: ledger.damagedTotal } : {}),
+      ...ledgerMeta(ledger),
       events: [...ledger.events, {
         bundleId: target.bundleId,
         shelterId: target.shelterId,
@@ -532,6 +740,7 @@ function verifyReturn(
         owner: null,
         shelterId: null,
         ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
+        ...(bundle.bufferPool ? { bufferPool: true } : {}),
       }
     : {
         item: bundle.item,
@@ -550,6 +759,7 @@ function verifyReturn(
         [target.bundleId]: nextBundle,
       },
       requests: ledger.requests,
+      ...ledgerMeta(ledger),
       damagedTotal: (ledger.damagedTotal ?? 0) + damagedDelta,
       events: [...ledger.events, {
         bundleId: target.bundleId,
@@ -566,14 +776,262 @@ function verifyReturn(
   }
 }
 
+function addPoint(ledger: Ledger, hubName: string | null | undefined, at: string): Result {
+  const name = (hubName ?? '').trim()
+  if (name.length < 2 || name.length > 60) {
+    return reject('INVALID_INPUT', 'Enter a collection hub name between 2 and 60 characters.')
+  }
+  const existing = allPoints(ledger)
+  if (existing.length >= 8) {
+    return reject('DEMO_LIMIT', 'Maximum of 8 collection points supported in this run.')
+  }
+  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  const nextNum = existing.length + 1
+  const nextId = `BR-${String(nextNum).padStart(3, '0')}`
+  const extraPoints = [...(ledger.extraPoints ?? []), { id: nextId, name }]
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      extraPoints,
+      events: [...ledger.events, {
+        bundleId: nextId,
+        event: { actor: 'Coordinator', label: `Collection hub added: ${name} (${nextId})`, at },
+      }],
+    },
+  }
+}
+
+function addShelter(
+  ledger: Ledger,
+  hubName: string | null | undefined,
+  distanceKm: number | null | undefined,
+  managerGroup: string | null | undefined,
+  at: string,
+): Result {
+  const name = (hubName ?? '').trim()
+  if (name.length < 2 || name.length > 60) {
+    return reject('INVALID_INPUT', 'Enter a shelter name between 2 and 60 characters.')
+  }
+  const dist = distanceKm ?? 1.8
+  if (typeof dist !== 'number' || !Number.isFinite(dist) || dist < 0.1 || dist > 100) {
+    return reject('INVALID_INPUT', 'Enter a valid shelter distance between 0.1 and 100 km.')
+  }
+  const group = managerGroup ?? 'ShelterManager'
+  if (group !== 'ShelterManager' && group !== 'ShelterManagerB') {
+    return reject('INVALID_INPUT', 'Choose a valid manager authorization group.')
+  }
+  const existing = allShelters(ledger)
+  if (existing.length >= 8) {
+    return reject('DEMO_LIMIT', 'Maximum of 8 shelters supported in this run.')
+  }
+  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  const nextId = String.fromCharCode(65 + existing.length)
+  const roundedDist = Math.round(dist * 10) / 10
+  const extraShelters: ShelterNode[] = [
+    ...(ledger.extraShelters ?? []),
+    { id: nextId, name, group, distanceKm: roundedDist, dynamic: true },
+  ]
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      extraShelters,
+      events: [...ledger.events, {
+        shelterId: nextId,
+        event: { actor: 'Coordinator', label: `Shelter authorized: ${name} (${nextId}, ${roundedDist} km)`, at },
+      }],
+    },
+  }
+}
+
+function overridePriority(ledger: Ledger, target: Target, at: string): Result {
+  const bundle = ledger.bundles[target.bundleId]
+  if (!bundle || bundle.childIds || bundle.status !== 'available') {
+    return reject('INVALID_TRANSITION', 'Priority override only applies to an available bundle.')
+  }
+  const req = ledger.requests[target.shelterId]
+  if (!req || req.item !== bundle.item || demandFor(ledger, target.shelterId).needed < bundle.quantity) {
+    return reject('INVALID_TRANSITION', 'Override requires an eligible shelter request that fits the full bundle.')
+  }
+  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  const shelterName = allShelters(ledger).find(item => item.id === target.shelterId)?.name ?? target.shelterId
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [target.bundleId]: { ...bundle, priorityShelterId: target.shelterId },
+      },
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      events: [...ledger.events, {
+        bundleId: target.bundleId,
+        shelterId: target.shelterId,
+        event: { actor: 'Coordinator', label: `Priority override: ${shelterName} pinned as #1 match`, at },
+      }],
+    },
+  }
+}
+
+function routeToBuffer(ledger: Ledger, target: Target, at: string): Result {
+  const root = allPoints(ledger).find(point => point.id === target.bundleId)
+  const bundle = ledger.bundles[target.bundleId]
+  if (!root || !bundle || bundle.childIds || bundle.shelterId !== target.shelterId || bundle.status !== 'in transit') {
+    return reject('INVALID_TRANSITION', 'Select an unsplit in-transit bundle with orphan surplus.')
+  }
+  const sourceQuantity = retainedQuantities(ledger, target.shelterId)[root.id] ?? 0
+  const surplus = bundle.quantity - sourceQuantity
+  if (sourceQuantity <= 0 || surplus <= 0) {
+    return reject('INVALID_TRANSITION', 'This run does not have unallocated surplus in transit.')
+  }
+  if (findBestSplitDestination(ledger, target.shelterId, bundle.item, surplus, bundle.priorityShelterId)) {
+    return reject('INVALID_TRANSITION', 'A compatible shelter can absorb this surplus via direct split or relay.')
+  }
+  if (ledger.events.length + 2 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+
+  const sourceId = splitBundleId(root.id, target.shelterId)
+  const bufferId = bufferBundleId(root.id)
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [root.id]: { ...bundle, childIds: [sourceId, bufferId] },
+        [sourceId]: {
+          item: bundle.item,
+          quantity: sourceQuantity,
+          shelterId: target.shelterId,
+          owner: bundle.owner,
+          status: 'in transit',
+          parentId: root.id,
+          ...(bundle.claimVersion !== undefined ? { claimVersion: bundle.claimVersion } : {}),
+        },
+        [bufferId]: {
+          item: bundle.item,
+          quantity: surplus,
+          shelterId: null,
+          owner: null,
+          status: 'available',
+          parentId: root.id,
+          bufferPool: true,
+        },
+      },
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      events: [
+        ...ledger.events,
+        {
+          bundleId: sourceId,
+          shelterId: target.shelterId,
+          event: { actor: 'Coordinator', label: `Orphan surplus routed: kept ${sourceQuantity} in transit to shelter`, at },
+        },
+        {
+          bundleId: bufferId,
+          event: { actor: 'Coordinator', label: `Emergency yard buffer: ${surplus} ${itemShortLabel(bundle.item)} returned to available pool`, at },
+        },
+      ],
+    },
+  }
+}
+
+function repackBundle(ledger: Ledger, target: Target, splitQuantity: number | null | undefined, at: string): Result {
+  const bundle = ledger.bundles[target.bundleId]
+  const isRootPoint = allPoints(ledger).some(point => point.id === target.bundleId)
+  if (!isRootPoint || !bundle || bundle.childIds || bundle.status !== 'available' || bundle.heldAtShelterId) {
+    return reject('INVALID_TRANSITION', 'Only an available yard bundle can be split before pickup.')
+  }
+  if (splitQuantity == null || !Number.isSafeInteger(splitQuantity) || splitQuantity <= 0 || splitQuantity >= bundle.quantity) {
+    return reject('INVALID_INPUT', `Enter a split quantity between 1 and ${bundle.quantity - 1}.`)
+  }
+  if (ledger.events.length + 2 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+
+  const remainder = bundle.quantity - splitQuantity
+  const firstId = repackBundleId(target.bundleId, 1)
+  const secondId = repackBundleId(target.bundleId, 2)
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [target.bundleId]: { ...bundle, childIds: [firstId, secondId] },
+        [firstId]: {
+          item: bundle.item,
+          quantity: splitQuantity,
+          status: 'available',
+          owner: null,
+          shelterId: null,
+          parentId: target.bundleId,
+        },
+        [secondId]: {
+          item: bundle.item,
+          quantity: remainder,
+          status: 'available',
+          owner: null,
+          shelterId: null,
+          parentId: target.bundleId,
+        },
+      },
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      events: [
+        ...ledger.events,
+        {
+          bundleId: firstId,
+          event: { actor: 'Coordinator', label: `Yard repack: packed ${splitQuantity} ${itemShortLabel(bundle.item)} (${firstId})`, at },
+        },
+        {
+          bundleId: secondId,
+          event: { actor: 'Coordinator', label: `Yard repack: packed ${remainder} ${itemShortLabel(bundle.item)} (${secondId})`, at },
+        },
+      ],
+    },
+  }
+}
+
+export interface CommandArgs {
+  requestedTotal?: number | null
+  destinationShelterId?: ShelterId
+  returnReason?: string | null
+  returnedQuantity?: number | null
+  item?: string | null
+  quantity?: number | null
+  urgency?: string | null
+  hubName?: string | null
+  distanceKm?: number | null
+  managerGroup?: string | null
+  splitQuantity?: number | null
+}
+
 export function applyCommand(
-  ledger: Ledger, caller: Identity, action: CommandName, target: Target, at: string,
-  requestedTotal?: number | null, destinationShelterId?: ShelterId,
-  returnReason?: string | null, returnedQuantity?: number | null,
+  ledger: Ledger,
+  caller: Identity,
+  action: CommandName,
+  target: Target,
+  at: string,
+  requestedTotal?: number | null,
+  destinationShelterId?: ShelterId,
+  returnReason?: string | null,
+  returnedQuantity?: number | null,
+  extra?: CommandArgs,
 ): Result {
   const { bundleId, shelterId } = target
-  if (!canCommand(caller, action, shelterId)) return reject('FORBIDDEN', 'This action requires the assigned demo role.')
-  if (action === 'reviseRequest') return reviseRequest(ledger, shelterId, requestedTotal, at)
+  if (!canCommand(caller, action, shelterId, ledger)) return reject('FORBIDDEN', 'This action requires the assigned demo role.')
+  if (action === 'addPoint') return addPoint(ledger, extra?.hubName, at)
+  if (action === 'addShelter') return addShelter(ledger, extra?.hubName, extra?.distanceKm, extra?.managerGroup, at)
+  if (action === 'overridePriority') return overridePriority(ledger, target, at)
+  if (action === 'routeToBuffer') return routeToBuffer(ledger, target, at)
+  if (action === 'repackBundle') return repackBundle(ledger, target, extra?.splitQuantity, at)
+  if (action === 'reviseRequest') return reviseRequest(ledger, shelterId, requestedTotal, at, extra?.urgency)
   if (action === 'acceptSplit') {
     if (!destinationShelterId) return reject('INVALID_INPUT', 'Choose the destination from the split preview.')
     return acceptSplit(ledger, caller, target, destinationShelterId, at)
@@ -590,8 +1048,8 @@ export function applyCommand(
   if (!requestOnly && !stockOnly && bundle?.childIds) {
     return reject('INVALID_TRANSITION', 'This bundle was split. Select its delivery bundle.')
   }
-  if ((requestOnly || stockOnly) && !points.some(({ id }) => id === bundleId)) {
-    return reject('INVALID_TRANSITION', 'This action requires an original bundle.')
+  if (stockOnly && !allPoints(ledger).some(({ id }) => id === bundleId)) {
+    return reject('INVALID_TRANSITION', 'This action requires a collection point bundle.')
   }
   if (!requestOnly && !stockOnly && bundle?.shelterId && bundle.shelterId !== shelterId) {
     return reject('INVALID_TRANSITION', action === 'receive'
@@ -628,9 +1086,11 @@ export function applyCommand(
               shelterId: null,
               ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
               ...(bundle.heldAtShelterId ? { heldAtShelterId: bundle.heldAtShelterId } : {}),
+              ...(bundle.bufferPool ? { bufferPool: true } : {}),
             },
           },
           requests: ledger.requests,
+          ...ledgerMeta(ledger),
           events: [...ledger.events, {
             bundleId,
             shelterId,
@@ -641,6 +1101,16 @@ export function applyCommand(
     }
   }
 
+  const rawItem = extra?.item ?? 'BLANKET'
+  const chosenQty = extra?.quantity ?? 20
+  const rawUrgency = extra?.urgency
+  if (!isValidItem(rawItem) || !Number.isSafeInteger(chosenQty) || chosenQty <= 0 || chosenQty > 10_000) {
+    return reject('INVALID_INPUT', 'Choose a valid supply item and quantity between 1 and 10,000.')
+  }
+  if (rawUrgency != null && !isValidUrgency(rawUrgency)) {
+    return reject('INVALID_INPUT', 'Choose a valid urgency level.')
+  }
+
   const state: DemoState = {
     ...initialState,
     bundle: requestOnly ? null : bundle ?? null,
@@ -649,9 +1119,11 @@ export function applyCommand(
   if (action === 'claim' && bundle && state.request && bundle.quantity > demandFor(ledger, shelterId).needed) {
     return reject('INVALID_TRANSITION', 'The whole bundle must fit the shelter’s remaining need.')
   }
-  const command: Action = action === 'register' || action === 'request'
-    ? { type: action, item: 'BLANKET', quantity: 20 }
-    : { type: action }
+  const command: Action = requestOnly
+    ? { type: 'request', item: rawItem, quantity: chosenQty, ...(rawUrgency ? { urgency: rawUrgency } : {}) }
+    : stockOnly
+      ? { type: 'register', item: rawItem, quantity: chosenQty }
+      : { type: action }
   const result = applyAction(state, command, at)
   if (!result.ok) return reject('INVALID_TRANSITION', result.message)
 
@@ -672,6 +1144,8 @@ export function applyCommand(
           ...(bundle?.heldAtShelterId && (savedBundle.status === 'available' || savedBundle.status === 'reserved')
             ? { heldAtShelterId: bundle.heldAtShelterId }
             : {}),
+          ...(bundle?.priorityShelterId && savedBundle.status === 'available' ? { priorityShelterId: bundle.priorityShelterId } : {}),
+          ...(bundle?.bufferPool ? { bufferPool: true } : {}),
           owner: action === 'claim' ? caller.sub : action === 'release' ? null : bundle?.owner ?? null,
           shelterId: savedBundle.status === 'available' ? null : shelterId,
         },
@@ -679,7 +1153,7 @@ export function applyCommand(
       requests: requestOnly && result.state.request
         ? { ...ledger.requests, [shelterId]: result.state.request }
         : ledger.requests,
-      ...(ledger.damagedTotal ? { damagedTotal: ledger.damagedTotal } : {}),
+      ...ledgerMeta(ledger),
       events: [...ledger.events, entry],
     },
   }

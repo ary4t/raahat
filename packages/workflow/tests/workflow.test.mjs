@@ -93,3 +93,16 @@ test('failed handoff enters return-pending and physical return verification cons
   assert.equal(counts(verified).damaged, 3)
   assert.equal(counts(verified).returnPending, 0)
 })
+
+test('smart item matching blocks jacket size mismatches and preserves request urgency', () => {
+  const childJackets = commit(initialState, { type: 'register', item: 'JACKET:CHILD:S', quantity: 20 })
+  const adultReq = commit(childJackets, { type: 'request', item: 'JACKET:ADULT:L', quantity: 20, urgency: 'CRITICAL' })
+  const blocked = applyAction(adultReq, { type: 'claim' }, at)
+  assert.equal(blocked.ok, false)
+  assert.match(blocked.message, /Child jackets \(S\).*Adult jackets \(L\)/)
+
+  const exactReq = commit(childJackets, { type: 'request', item: 'JACKET:CHILD:S', quantity: 25, urgency: 'CRITICAL' })
+  assert.equal(exactReq.request.urgency, 'CRITICAL')
+  const claimed = commit(exactReq, { type: 'claim' })
+  assert.equal(claimed.bundle.status, 'reserved')
+})

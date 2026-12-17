@@ -39,6 +39,13 @@ const schema = a.schema({
       destinationShelterId: a.string(),
       returnReason: a.string(),
       returnedQuantity: a.integer(),
+      item: a.string(),
+      quantity: a.integer(),
+      urgency: a.string(),
+      hubName: a.string(),
+      distanceKm: a.float(),
+      managerGroup: a.string(),
+      splitQuantity: a.integer(),
     })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])

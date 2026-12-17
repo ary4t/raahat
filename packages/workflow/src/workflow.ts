@@ -1,4 +1,5 @@
 export type SupplyCategory = 'Warmth & Bedding' | 'Food & Water' | 'Winter Apparel' | 'Medical & Aid'
+export type Urgency = 'CRITICAL' | 'HIGH' | 'NORMAL'
 export type Item =
   | 'BLANKET'
   | 'SLEEPING_MAT'
@@ -7,12 +8,48 @@ export type Item =
   | 'WARM_DRINK'
   | `JACKET:${'CHILD' | 'ADULT'}:${'S' | 'M' | 'L'}`
   | 'MEDICAL_KIT'
+
+export const ITEM_CATALOG: ReadonlyArray<{
+  value: Item
+  category: SupplyCategory
+  label: string
+  shortLabel: string
+}> = [
+  { value: 'BLANKET', category: 'Warmth & Bedding', label: 'Woolen blankets', shortLabel: 'blankets' },
+  { value: 'SLEEPING_MAT', category: 'Warmth & Bedding', label: 'Thermal mats', shortLabel: 'thermal mats' },
+  { value: 'HOT_MEALS', category: 'Food & Water', label: 'Hot meal packs', shortLabel: 'meal packs' },
+  { value: 'RATION_KIT', category: 'Food & Water', label: 'Dry ration kits', shortLabel: 'ration kits' },
+  { value: 'WARM_DRINK', category: 'Food & Water', label: 'Warm soup flasks', shortLabel: 'warm flasks' },
+  { value: 'JACKET:CHILD:S', category: 'Winter Apparel', label: 'Child jackets (S)', shortLabel: 'child jackets (S)' },
+  { value: 'JACKET:ADULT:M', category: 'Winter Apparel', label: 'Adult jackets (M)', shortLabel: 'adult jackets (M)' },
+  { value: 'JACKET:ADULT:L', category: 'Winter Apparel', label: 'Adult jackets (L)', shortLabel: 'adult jackets (L)' },
+  { value: 'MEDICAL_KIT', category: 'Medical & Aid', label: 'First-aid kits', shortLabel: 'first-aid kits' },
+]
+
+export const URGENCY_WEIGHT: Record<Urgency, number> = { CRITICAL: 3, HIGH: 2, NORMAL: 1 }
+
+export function isValidItem(value: string): value is Item {
+  return ITEM_CATALOG.some(entry => entry.value === value)
+}
+
+export function isValidUrgency(value: string): value is Urgency {
+  return value === 'CRITICAL' || value === 'HIGH' || value === 'NORMAL'
+}
+
+export function itemLabel(item: Item | undefined): string {
+  return ITEM_CATALOG.find(entry => entry.value === item)?.label ?? String(item ?? 'supplies')
+}
+
+export function itemShortLabel(item: Item | undefined): string {
+  return ITEM_CATALOG.find(entry => entry.value === item)?.shortLabel ?? 'units'
+}
+
 type StockState = 'available' | 'reserved' | 'in transit' | 'return-pending' | 'damaged' | 'delivered'
 type Actor = 'Coordinator' | 'Shelter manager' | 'Volunteer'
 
 export interface DemoState {
   bundle: { item: Item; quantity: number; status: StockState } | null
-  request: { item: Item; requested: number } | null
+  request: { item: Item; requested: number; urgency?: Urgency } | null
   damaged?: number
   events: ReadonlyArray<{ actor: Actor; label: string; at: string }>
 }
@@ -21,7 +58,7 @@ export const initialState: DemoState = { bundle: null, request: null, damaged: 0
 
 export type Action =
   | { type: 'register'; item: Item; quantity: number }
-  | { type: 'request'; item: Item; quantity: number }
+  | { type: 'request'; item: Item; quantity: number; urgency?: Urgency }
   | { type: 'claim' | 'release' | 'pickup' | 'receive' }
   | { type: 'reportFailedHandoff'; reason?: string }
   | { type: 'verifyReturn'; returnedQuantity?: number }
@@ -68,10 +105,19 @@ export function applyAction(state: DemoState, action: Action, at: string): Resul
     case 'request':
       if (request) return fail('This demo already has a request.')
       if (!validQuantity(action.quantity)) return fail('Enter a positive whole quantity.')
-      return commit({ request: { item: action.item, requested: action.quantity } }, 'Shelter manager', 'Shelter request opened')
+      return commit({
+        request: {
+          item: action.item,
+          requested: action.quantity,
+          ...(action.urgency ? { urgency: action.urgency } : {}),
+        },
+      }, 'Shelter manager', 'Shelter request opened')
     case 'claim':
       if (bundle?.status !== 'available') return fail('This bundle is unavailable.')
-      if (!request || bundle.item !== request.item) return fail('There is no matching shelter request for this item.')
+      if (!request) return fail('There is no matching shelter request for this item.')
+      if (bundle.item !== request.item) {
+        return fail(`Item mismatch: yard holds ${itemLabel(bundle.item)} while shelter requested ${itemLabel(request.item)}.`)
+      }
       if (bundle.quantity > counts(state).needed) return fail('The whole bundle must fit the shelter’s remaining need.')
       return commit({ bundle: { ...bundle, status: 'reserved' } }, 'Volunteer', 'Volunteer claimed the pickup')
     case 'release':

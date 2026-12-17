@@ -1,0 +1,11 @@
+.DS_Store
+.env
+.env.*
+.aws/
+.amplify/
+amplify_outputs.json
+node_modules/
+coverage/
+dist/
+*.log
+*.tsbuildinfo

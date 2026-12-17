@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from 'react'
+import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Authenticator } from '@aws-amplify/ui-react'
 import { MotionConfig } from 'motion/react'
@@ -6,6 +6,7 @@ import { applyAction, initialState, type Action, type DemoState } from '@raahat/
 import { cloud, type CloudCommand, type Snapshot } from './cloud.ts'
 import { BackToTop } from './components/ui/BackToTop.tsx'
 import { CommandPalette } from './components/ui/CommandPalette.tsx'
+import { ToastBanner, type ToastMessage } from './components/ui/ToastBanner.tsx'
 import { StickyHeader, type Theme } from './components/sections/StickyHeader.tsx'
 import { HeroStage } from './components/sections/HeroStage.tsx'
 import { StackTicker } from './components/sections/StackTicker.tsx'
@@ -43,6 +44,8 @@ function useTheme(): [Theme, () => void] {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme
+    const meta = document.querySelector('meta[name="theme-color"]')
+    if (meta) meta.setAttribute('content', theme === 'dark' ? '#131416' : '#FAF9F6')
     try {
       localStorage.setItem('raahat-theme', theme)
     } catch {
@@ -50,13 +53,26 @@ function useTheme(): [Theme, () => void] {
     }
   }, [theme])
 
-  const toggle = () => setTheme(current => (current === 'light' ? 'dark' : 'light'))
+  const toggle = useCallback(() => {
+    setTheme(current => (current === 'light' ? 'dark' : 'light'))
+  }, [])
   return [theme, toggle]
+}
+
+const ACTION_TOAST: Record<Action['type'], string> = {
+  register: 'Checked stock registered at collection point',
+  request: 'Night shelter request opened',
+  claim: 'Bundle pickup claimed',
+  release: 'Claim released back to available stock',
+  pickup: 'Pickup confirmed · Bundle is now in transit',
+  receive: 'Delivery complete · Shelter receipt confirmed',
 }
 
 function App({ signOut }: { signOut?: () => void }) {
   const [theme, toggleTheme] = useTheme()
   const [commandOpen, setCommandOpen] = useState(false)
+  const [toast, setToast] = useState<ToastMessage | null>(null)
+  const toastTimer = useRef<number | null>(null)
   const [{ state: localState, error }, dispatch] = useReducer(reducer, { state: initialState, error: '' })
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [busy, setBusy] = useState(false)
@@ -66,18 +82,34 @@ function App({ signOut }: { signOut?: () => void }) {
 
   const state = snapshot?.state ?? localState
 
+  const notify = useCallback((text: string, tone: 'success' | 'info' = 'info') => {
+    setToast({ id: Date.now(), text, tone })
+    if (toastTimer.current) window.clearTimeout(toastTimer.current)
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200)
+  }, [])
+
+  // Dynamic browser tab title reflecting live run status
+  useEffect(() => {
+    const status = state.bundle?.status
+    document.title = status ? `Raahat · BR-001 (${status})` : 'Raahat · Blanket run'
+  }, [state.bundle?.status])
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      const tag = (event.target as HTMLElement | null)?.tagName
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault()
         setCommandOpen(open => !open)
       } else if (event.key === 'Escape') {
         setCommandOpen(false)
+      } else if (!typing && !event.metaKey && !event.ctrlKey && !event.altKey && event.key.toLowerCase() === 't') {
+        toggleTheme()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [toggleTheme])
 
   useEffect(() => {
     const service = cloud
@@ -109,6 +141,7 @@ function App({ signOut }: { signOut?: () => void }) {
       if (result.code !== 'RETRY') pending.current = null
       setRetrying(result.code === 'RETRY')
       dispatch({ error: result.message })
+      if (result.ok) notify(ACTION_TOAST[command.action], 'success')
     } catch {
       setRetrying(true)
       dispatch({ error: 'The outcome is unknown. Retry to check the same action.' })
@@ -120,7 +153,10 @@ function App({ signOut }: { signOut?: () => void }) {
 
   const act = (action: Action) => {
     if (!cloud) {
-      dispatch({ action, at: new Date().toISOString() })
+      const at = new Date().toISOString()
+      const preview = applyAction(localState, action, at)
+      dispatch({ action, at })
+      if (preview.ok) notify(ACTION_TOAST[action.type], 'success')
       return
     }
     if (!snapshot || pending.current) return
@@ -141,19 +177,27 @@ function App({ signOut }: { signOut?: () => void }) {
 
   const reset = () => {
     dispatch({ reset: true })
+    notify('Local simulation reset', 'info')
   }
 
   return (
     <MotionConfig reducedMotion="user">
       <div className="min-h-screen bg-[var(--background)] text-[var(--ink-primary)]">
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-[8px] focus:bg-[var(--primary)] focus:px-4 focus:py-2 focus:text-[14px] focus:font-semibold focus:text-[var(--on-primary)]"
+        >
+          Skip to main content
+        </a>
         <div aria-hidden="true" className="noise-overlay" />
         <StickyHeader
           theme={theme}
           onToggleTheme={toggleTheme}
+          onOpenCommand={() => setCommandOpen(true)}
           cloudMode={Boolean(cloud)}
           onSignOut={signOut}
         />
-        <main>
+        <main id="main-content">
           <HeroStage
             state={state}
             error={error}
@@ -165,6 +209,7 @@ function App({ signOut }: { signOut?: () => void }) {
             onRetry={retry}
             onReset={reset}
             onOpenCommand={() => setCommandOpen(true)}
+            onNotify={notify}
           />
           <StackTicker />
           <WorkflowSwitcher />
@@ -175,11 +220,13 @@ function App({ signOut }: { signOut?: () => void }) {
         <Footer
           theme={theme}
           onToggleTheme={toggleTheme}
+          onOpenCommand={() => setCommandOpen(true)}
           cloudMode={Boolean(cloud)}
           canReset={!cloud && state.events.length > 0}
           onReset={reset}
         />
         <BackToTop />
+        <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
         <CommandPalette
           open={commandOpen}
           onClose={() => setCommandOpen(false)}

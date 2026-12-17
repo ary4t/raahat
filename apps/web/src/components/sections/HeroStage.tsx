@@ -5,6 +5,7 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Download,
   Package,
   RotateCcw,
   ShieldCheck,
@@ -84,6 +85,7 @@ interface HeroStageProps {
   onRetry: () => void
   onReset: () => void
   onOpenCommand: () => void
+  onNotify?: (text: string, tone?: 'success' | 'info') => void
 }
 
 export function HeroStage({
@@ -97,6 +99,7 @@ export function HeroStage({
   onRetry,
   onReset,
   onOpenCommand,
+  onNotify,
 }: HeroStageProps) {
   const [activeTab, setActiveTab] = useState<StageTab>('Live Dispatch')
   const [role, setRole] = useState<WorkspaceRole>('Collection point')
@@ -989,24 +992,56 @@ export function HeroStage({
                   </motion.div>
                 )}
 
-                {activeTab === 'Field Ledger' && (
-                  <motion.div
-                    key="ledger"
-                    initial={reduced ? false : { opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={reduced ? undefined : { opacity: 0, y: -4 }}
-                    transition={SNAP_SPRING}
-                    className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-5 text-left font-mono text-[13px]"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5 text-[var(--ink-secondary)]">
-                      <span>LEDGER STREAM · {cloudMode ? 'DYNAMODB + APPSYNC' : 'LOCAL WORKFLOW REDUCER'}</span>
-                      <span className="tabular-nums">VERSION: {snapshot?.version ?? events.length + 1}</span>
-                    </div>
-                    <pre className="mt-3 overflow-x-auto text-[13px] leading-6 text-[var(--ink-primary)]">
-                      {JSON.stringify({ bundle, request, totals, eventCount: events.length }, null, 2)}
-                    </pre>
-                  </motion.div>
-                )}
+                {activeTab === 'Field Ledger' && (() => {
+                  const ledgerPayload = JSON.stringify(
+                    { version: snapshot?.version ?? events.length + 1, bundle, request, totals, events },
+                    null,
+                    2,
+                  )
+                  const exportJson = () => {
+                    const blob = new Blob([ledgerPayload], { type: 'application/json' })
+                    const url = URL.createObjectURL(blob)
+                    const a = document.createElement('a')
+                    a.href = url
+                    a.download = 'raahat-run-BR-001.json'
+                    a.click()
+                    URL.revokeObjectURL(url)
+                    onNotify?.('Exported raahat-run-BR-001.json', 'success')
+                  }
+                  return (
+                    <motion.div
+                      key="ledger"
+                      initial={reduced ? false : { opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={reduced ? undefined : { opacity: 0, y: -4 }}
+                      transition={SNAP_SPRING}
+                      className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-5 text-left font-mono text-[13px]"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3 text-[var(--ink-secondary)]">
+                        <div>
+                          <span>LEDGER STREAM · {cloudMode ? 'DYNAMODB + APPSYNC' : 'LOCAL REDUCER'}</span>
+                          <span className="ml-3 tabular-nums text-[var(--ink-tertiary)]">
+                            v{snapshot?.version ?? events.length + 1}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <CopyBadge value={ledgerPayload} label="Copy JSON" />
+                          <button
+                            type="button"
+                            onClick={exportJson}
+                            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 py-1 font-mono text-[12px] font-medium text-[var(--ink-primary)] transition-colors hover:border-[var(--border-strong)] cursor-pointer"
+                          >
+                            <Download className="h-3.5 w-3.5 text-[var(--primary)]" strokeWidth={1.75} />
+                            <span>Export JSON</span>
+                          </button>
+                        </div>
+                      </div>
+                      <pre className="mt-3 max-h-[320px] overflow-auto text-[13px] leading-6 text-[var(--ink-primary)]">
+                        {ledgerPayload}
+                      </pre>
+                    </motion.div>
+                  )
+                })()}
 
                 {activeTab === 'Custody Rules' && (
                   <motion.div

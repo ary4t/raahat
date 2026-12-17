@@ -1,0 +1,48 @@
+import { a, defineData, defineFunction, type ClientSchema } from '@aws-amplify/backend'
+import { dispatchGroups } from '../../src/dispatch-ledger'
+
+export const dispatch = defineFunction({ entry: './handler.ts', resourceGroupName: 'data' })
+
+const schema = a.schema({
+  SplitPlan: a.customType({
+    version: a.integer().required(),
+    bundleId: a.string().required(),
+    sourceShelterId: a.string().required(),
+    sourceQuantity: a.integer().required(),
+    destinationShelterId: a.string().required(),
+    destinationQuantity: a.integer().required(),
+  }),
+  DispatchResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    snapshot: a.string().required(),
+    plan: a.ref('SplitPlan'),
+  }),
+  getRun: a.query()
+    .returns(a.ref('DispatchResult'))
+    .authorization(allow => [allow.groups(dispatchGroups)])
+    .handler(a.handler.function(dispatch)),
+  previewSplit: a.query()
+    .arguments({ bundleId: a.string().required(), shelterId: a.string().required() })
+    .returns(a.ref('DispatchResult'))
+    .authorization(allow => [allow.groups(['Volunteer'])])
+    .handler(a.handler.function(dispatch)),
+  runCommand: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      version: a.integer().required(),
+      action: a.string().required(),
+      bundleId: a.string(),
+      shelterId: a.string(),
+      requestedTotal: a.integer(),
+      destinationShelterId: a.string(),
+    })
+    .returns(a.ref('DispatchResult'))
+    .authorization(allow => [allow.groups(dispatchGroups)])
+    .handler(a.handler.function(dispatch)),
+})
+
+export type Schema = ClientSchema<typeof schema>
+
+export const data = defineData({ schema, authorizationModes: { defaultAuthorizationMode: 'userPool' } })

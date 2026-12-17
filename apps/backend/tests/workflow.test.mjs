@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { applyAction, counts, initialState } from '../src/workflow.ts'
+
+const at = '2026-12-17T14:30:00Z'
+const fixtureAction = (type, quantity = 20, item = 'BLANKET') => ({ type, quantity, item })
+
+function commit(state, action) {
+  const result = applyAction(state, action, at)
+  assert.equal(result.ok, true, result.message)
+  return result.state
+}
+
+function setup(item = 'BLANKET', requested = 20) {
+  const stocked = commit(initialState, fixtureAction('register', 20))
+  return commit(stocked, fixtureAction('request', requested, item))
+}
+
+test('the complete run conserves all 20 blankets and counts receipt once', () => {
+  let state = setup()
+  const tally = () => {
+    const { available, reserved, inTransit, received, incoming, needed } = counts(state)
+    assert.equal(available + reserved + inTransit + received, 20)
+    return [available, reserved, inTransit, received, incoming, needed]
+  }
+  assert.deepEqual(tally(), [20, 0, 0, 0, 0, 20])
+  state = commit(state, { type: 'claim' })
+  assert.deepEqual(tally(), [0, 20, 0, 0, 20, 0])
+  state = commit(state, { type: 'pickup' })
+  assert.deepEqual(tally(), [0, 0, 20, 0, 20, 0])
+  state = commit(state, { type: 'receive' })
+  assert.deepEqual(tally(), [0, 0, 0, 20, 0, 0])
+  assert.deepEqual(state.events.map(({ actor }) => actor), [
+    'Coordinator', 'Shelter manager', 'Volunteer', 'Volunteer', 'Shelter manager',
+  ])
+  assert.equal(applyAction(state, { type: 'receive' }, at).ok, false)
+})
+
+test('registration and requests reject invalid quantities', () => {
+  for (const quantity of [-1, 0, 1.5, Infinity, NaN]) {
+    for (const type of ['register', 'request']) {
+      assert.equal(applyAction(initialState, fixtureAction(type, quantity), at).ok, false)
+    }
+  }
+  assert.equal(initialState.events.length, 0)
+})
+
+test('claims require a matching request with room for the entire bundle', () => {
+  for (const state of [setup('JACKET:ADULT:M'), setup('BLANKET', 19)]) {
+    assert.equal(applyAction(state, { type: 'claim' }, at).ok, false)
+    assert.equal(counts(state).available, 20)
+  }
+  const jacket = commit(initialState, fixtureAction('register', 20, 'JACKET:ADULT:M'))
+  const wrongSize = commit(jacket, fixtureAction('request', 20, 'JACKET:ADULT:L'))
+  assert.equal(applyAction(wrongSize, { type: 'claim' }, at).ok, false)
+})
+
+test('pickup requires a reservation and cannot be repeated', () => {
+  const stocked = setup()
+  assert.equal(applyAction(stocked, { type: 'pickup' }, at).ok, false)
+  const reserved = commit(stocked, { type: 'claim' })
+  assert.equal(applyAction(reserved, { type: 'claim' }, at).ok, false)
+  assert.equal(applyAction(reserved, { type: 'receive' }, at).ok, false)
+  const collected = commit(reserved, { type: 'pickup' })
+  assert.equal(applyAction(collected, { type: 'pickup' }, at).ok, false)
+  assert.equal(applyAction(collected, { type: 'release' }, at).ok, false)
+  assert.equal(counts(collected).inTransit, 20)
+})
+
+test('releasing a reservation restores available stock and unmet demand', () => {
+  const reserved = commit(setup(), { type: 'claim' })
+  const released = commit(reserved, { type: 'release' })
+  assert.equal(counts(released).available, 20)
+  assert.equal(counts(released).incoming, 0)
+  assert.equal(counts(released).needed, 20)
+  assert.equal(commit(released, { type: 'claim' }).bundle.status, 'reserved')
+})

@@ -4,7 +4,7 @@ Raahat tracks a blanket bundle through stock registration, a shelter request, vo
 
 ## Run locally
 
-Use Node.js 22.18 or newer. From this repository's root, run:
+Use Node.js 22.18 or newer. From the Raahat repository root, run:
 
 ```sh
 npm ci
@@ -18,6 +18,6 @@ Open the URL printed by Vite. In **Live Dispatch**, register 20 blankets in the 
 
 ## Connect the AWS sandbox
 
-Follow the [backend sandbox setup](https://github.com/ary4t/raahat-backend#sandbox). Copy the sandbox's generated `amplify_outputs.json` to this repository's root and restart Vite. The file is ignored by Git. Sign in with an invited demo account and look for **AWS sandbox**.
+Follow the [backend sandbox setup](../backend/README.md#sandbox). The root sandbox script writes `amplify_outputs.json` into this web workspace. Restart Vite, sign in with an invited demo account and look for **AWS sandbox**.
 
 The current Live Dispatch workspace targets bundle `BR-001` and Shelter A. The backend's demand revision and split operations are available through its API. Their frontend controls are pending.

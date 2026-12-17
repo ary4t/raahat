@@ -1,10 +1,10 @@
 # Raahat backend
 
-Raahat coordinates blanket pickups and shelter receipts. This repository contains the dispatch rules, the AWS Amplify backend and backend tests.
+Raahat coordinates blanket pickups and shelter receipts. This workspace contains the AWS Amplify backend, dispatch rules and backend tests.
 
 ## Local verification
 
-Use Node.js 22.18 or newer. Run these commands from the repository root.
+Use Node.js 22.18 or newer. Run these commands from the Raahat repository root.
 
 ```sh
 npm ci
@@ -16,10 +16,10 @@ The tests cover stock transitions and exercise the dispatch Lambda handler again
 
 ## Sandbox
 
-Use an AWS development profile in the intended account and region. This command provisions resources and writes the client configuration to the ignored `amplify_outputs.json` file.
+Use an AWS development profile in the intended account and region. Run this command from the repository root. It provisions resources and writes the client configuration to the ignored `apps/web/amplify_outputs.json` file.
 
 ```sh
-npx ampx sandbox --profile raahat-dev
+npm run sandbox -- --profile raahat-dev
 ```
 
 Invite demo accounts into the sandbox Cognito pool and assign the intended groups.

@@ -43,7 +43,7 @@ npm run sandbox -- --profile raahat-dev
 
 This provisions an Amplify Gen 2 sandbox and writes its client configuration to `apps/web/amplify_outputs.json`. The generated file stays local. [Amplify sandbox documentation](https://docs.amplify.aws/react/deploy-and-host/sandbox-environments/features/)
 
-Invite a coordinator, two volunteers, and one manager for each shelter in the sandbox Cognito user pool. Assign their groups using the [backend setup guide](apps/backend/README.md#sandbox). Start or restart the web app with `npm run dev`. After sign-in, **AWS sandbox** indicates the connected mode.
+Invite a coordinator, two volunteers, and one manager for each shelter in the sandbox Cognito user pool. Assign their groups using the [AWS sandbox guide](docs/aws-sandbox.md#sandbox). Start or restart the web app with `npm run dev`. After sign-in, **AWS sandbox** indicates the connected mode.
 
 ## Demo scenario
 
@@ -57,7 +57,7 @@ A volunteer picks up 20 blankets for Shelter A. While they are on the road, A re
 | A confirms its portion | 15 | 5 | 0 | 3 |
 | B confirms its portion | 0 | 5 | 15 | 3 |
 
-The backend rejects an outdated preview if another write changes the ledger before acceptance. The volunteer keeps custody of the original bundle until a plan commits. [API walkthrough](apps/backend/README.md#preview-and-accept-a-split)
+The backend rejects an outdated preview if another write changes the ledger before acceptance. The volunteer keeps custody of the original bundle until a plan commits. [API walkthrough](docs/aws-sandbox.md#preview-and-accept-a-split)
 
 ## Architecture
 

@@ -1,4 +1,4 @@
-# Raahat backend
+# AWS sandbox and dispatch API
 
 Raahat coordinates blanket pickups and shelter receipts. This workspace contains the AWS Amplify backend, dispatch rules and backend tests.
 

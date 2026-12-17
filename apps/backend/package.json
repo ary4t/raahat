@@ -1,5 +1,5 @@
 {
-  "name": "raahat-backend",
+  "name": "@raahat/backend",
   "private": true,
   "type": "module",
   "engines": {
@@ -7,11 +7,13 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "sandbox": "ampx sandbox --outputs-out-dir ../web"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "3.1192.0",
-    "@aws-sdk/lib-dynamodb": "3.1192.0"
+    "@aws-sdk/lib-dynamodb": "3.1192.0",
+    "@raahat/workflow": "0.0.0"
   },
   "devDependencies": {
     "@aws-amplify/backend": "1.25.1",

@@ -1,4 +1,4 @@
-import { applyAction, initialState, type Action, type DemoState } from './workflow.ts'
+import { applyAction, initialState, type Action, type DemoState } from '@raahat/workflow'
 
 export const points = [
   { id: 'BR-001', name: 'Community collection point' },

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import { getRun, handler, runCommand } from '../amplify/data/handler.ts'
-import { applyAction, initialState } from '../src/workflow.ts'
+import { applyAction, initialState } from '@raahat/workflow'
 
 const coordinator = { sub: 'coordinator', groups: ['Coordinator'] }
 const managerA = { sub: 'manager-a', groups: ['ShelterManager'] }

@@ -1,6 +1,6 @@
 import { Amplify } from 'aws-amplify'
 import { generateClient } from 'aws-amplify/api'
-import type { Action, DemoState } from './workflow.ts'
+import type { Action, DemoState } from '@raahat/workflow'
 
 const outputs = import.meta.glob('../amplify_outputs.json', { eager: true, import: 'default' })
 const config = outputs['../amplify_outputs.json'] as Parameters<typeof Amplify.configure>[0] | undefined

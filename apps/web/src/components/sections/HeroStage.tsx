@@ -11,8 +11,7 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react'
-import type { Action, DemoState, Item } from '../../workflow.ts'
-import { counts } from '../../workflow.ts'
+import { counts, type Action, type DemoState, type Item } from '@raahat/workflow'
 import type { Snapshot } from '../../cloud.ts'
 import { BOUNCY_POP, GENTLE_REVEAL, MICRO_SPRING, SMOOTH_MORPH, SNAP_SPRING } from '../../lib/motion.ts'
 import { CopyBadge } from '../ui/CopyBadge.tsx'

@@ -1,0 +1,10 @@
+{
+  "name": "@raahat/workflow",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/workflow.ts",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" fill="none">
+  <rect width="1200" height="630" fill="#FAF9F6" />
+  <rect x="48" y="48" width="1104" height="534" rx="28" fill="#FFFFFF" stroke="#1C1B19" stroke-opacity="0.1" stroke-width="2" />
+  <rect x="96" y="102" width="64" height="64" rx="16" fill="#005DA9" />
+  <path d="M113 148V122C113 119.8 114.8 118 117 118H129C135.6 118 141 123.4 141 130C141 136.6 135.6 142 129 142H122L137 151" stroke="#FFFFFF" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="140" cy="120" r="5" fill="#FFD447" />
+  <text x="180" y="146" fill="#1C1B19" font-family="system-ui, -apple-system, sans-serif" font-size="34" font-weight="700">Raahat</text>
+  <text x="96" y="256" fill="#1C1B19" font-family="system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="-2">Coordinate every blanket,</text>
+  <text x="96" y="336" fill="#005DA9" font-family="system-ui, -apple-system, sans-serif" font-size="68" font-weight="800" letter-spacing="-2">verified with zero loss.</text>
+  <text x="96" y="408" fill="#52514D" font-family="system-ui, -apple-system, sans-serif" font-size="28">Collection point · Volunteer courier · Night shelter ledger</text>
+  <rect x="96" y="472" width="230" height="56" rx="12" fill="#EFF5FC" stroke="#005DA9" stroke-opacity="0.25" />
+  <text x="122" y="508" fill="#005DA9" font-family="monospace" font-size="22" font-weight="700">01 Stock</text>
+  <rect x="348" y="472" width="230" height="56" rx="12" fill="#FCF6E8" stroke="#904900" stroke-opacity="0.25" />
+  <text x="374" y="508" fill="#904900" font-family="monospace" font-size="22" font-weight="700">02 Request</text>
+  <rect x="600" y="472" width="230" height="56" rx="12" fill="#F4F1FC" stroke="#6544E8" stroke-opacity="0.25" />
+  <text x="626" y="508" fill="#6544E8" font-family="monospace" font-size="22" font-weight="700">03 Transit</text>
+  <rect x="852" y="472" width="252" height="56" rx="12" fill="#EEF9F2" stroke="#0E8048" stroke-opacity="0.25" />
+  <text x="878" y="508" fill="#0E8048" font-family="monospace" font-size="22" font-weight="700">04 Delivered</text>
+</svg>

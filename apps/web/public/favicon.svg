@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="raahat-bg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A6EC2" />
+      <stop offset="100%" stop-color="#004785" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#raahat-bg)" />
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="1.5" />
+  <path
+    d="M19 46V21C19 18.2386 21.2386 16 24 16H36C42.6274 16 48 21.3726 48 28C48 34.6274 42.6274 40 36 40H29L44 49"
+    stroke="#FFFFFF"
+    stroke-width="5.2"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="46.5" cy="18.5" r="5.5" fill="#FFD447" />
+</svg>

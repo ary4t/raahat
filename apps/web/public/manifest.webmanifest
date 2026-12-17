@@ -1,0 +1,17 @@
+{
+  "name": "Raahat · Blanket run",
+  "short_name": "Raahat",
+  "description": "Coordinate winter relief deliveries from collection point to confirmed night-shelter receipt with unit conservation.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FAF9F6",
+  "theme_color": "#005DA9",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

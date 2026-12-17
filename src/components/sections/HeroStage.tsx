@@ -1,0 +1,1040 @@
+import { useEffect, useState } from 'react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import {
+  ArrowRight,
+  Check,
+  CheckCircle2,
+  Circle,
+  Package,
+  RotateCcw,
+  ShieldCheck,
+  Terminal,
+  Zap,
+} from 'lucide-react'
+import type { Action, DemoState, Item } from '../../workflow.ts'
+import { counts } from '../../workflow.ts'
+import type { Snapshot } from '../../cloud.ts'
+import { BOUNCY_POP, GENTLE_REVEAL, MICRO_SPRING, SMOOTH_MORPH, SNAP_SPRING } from '../../lib/motion.ts'
+import { CopyBadge } from '../ui/CopyBadge.tsx'
+import { InlineStickerBadge, MaskedWord, RotatingPowerWord } from '../ui/KineticText.tsx'
+import { MagneticButton } from '../ui/MagneticButton.tsx'
+import { MicroBurst } from '../ui/MicroBurst.tsx'
+import { SvgUnderline } from '../ui/SvgUnderline.tsx'
+
+type StageTab = 'Live Dispatch' | 'Field Ledger' | 'Custody Rules'
+type WorkspaceRole = 'Collection point' | 'Shelter' | 'Volunteer'
+
+const STAGE_TABS: Array<{ id: StageTab; icon: typeof Package; badge?: string }> = [
+  { id: 'Live Dispatch', icon: Package, badge: 'LIVE' },
+  { id: 'Field Ledger', icon: Terminal },
+  { id: 'Custody Rules', icon: ShieldCheck },
+]
+
+const WORKSPACE_ROLES: Array<{ role: WorkspaceRole; step: string; hint: string }> = [
+  { role: 'Collection point', step: '01', hint: 'Register stock' },
+  { role: 'Shelter', step: '02', hint: 'Request & receive' },
+  { role: 'Volunteer', step: '03', hint: 'Claim & carry' },
+]
+
+const ITEM_OPTIONS: Array<{ value: Item; label: string; shortLabel: string }> = [
+  { value: 'BLANKET', label: 'Woolen blankets', shortLabel: 'blankets' },
+  { value: 'JACKET:ADULT:M', label: 'Adult jackets (M)', shortLabel: 'adult jackets (M)' },
+  { value: 'JACKET:CHILD:S', label: 'Child jackets (S)', shortLabel: 'child jackets (S)' },
+]
+
+const QUANTITY_OPTIONS = [10, 20, 30] as const
+
+function itemShortName(item: Item | undefined) {
+  return ITEM_OPTIONS.find(opt => opt.value === item)?.shortLabel ?? 'units'
+}
+
+const INVARIANTS = [
+  {
+    title: 'Unit conservation',
+    desc: 'Every unit sits in exactly one bucket: available, reserved, in transit, or received.',
+  },
+  {
+    title: 'Item and capacity match',
+    desc: 'Claims succeed only when the bundle item matches the shelter request and fits remaining need.',
+  },
+  {
+    title: 'Reversible reservations',
+    desc: 'Volunteers can release a reservation before pickup, returning the bundle to available stock.',
+  },
+  {
+    title: 'Idempotent cloud commits',
+    desc: 'AWS commands include a ledger version and operationId UUID so retries never double-write.',
+  },
+]
+
+const timeFormat = new Intl.DateTimeFormat('en-IN', {
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+  timeZone: 'Asia/Kolkata',
+})
+
+interface HeroStageProps {
+  state: DemoState
+  error: string
+  cloudMode: boolean
+  snapshot: Snapshot | null
+  busy: boolean
+  retrying: boolean
+  onAct: (action: Action) => void
+  onRetry: () => void
+  onReset: () => void
+  onOpenCommand: () => void
+}
+
+export function HeroStage({
+  state,
+  error,
+  cloudMode,
+  snapshot,
+  busy,
+  retrying,
+  onAct,
+  onRetry,
+  onReset,
+  onOpenCommand,
+}: HeroStageProps) {
+  const [activeTab, setActiveTab] = useState<StageTab>('Live Dispatch')
+  const [role, setRole] = useState<WorkspaceRole>('Collection point')
+  const [selectedItem, setSelectedItem] = useState<Item>('BLANKET')
+  const [selectedQty, setSelectedQty] = useState<number>(20)
+  const [reqItem, setReqItem] = useState<Item>('BLANKET')
+  const [reqQty, setReqQty] = useState<number>(20)
+  const [burstKey, setBurstKey] = useState(0)
+  const reduced = useReducedMotion()
+
+  const { bundle, request, events } = state
+  const totals = counts(state)
+
+  useEffect(() => {
+    if (bundle && !request) {
+      setReqItem(bundle.item)
+      setReqQty(bundle.quantity)
+    }
+  }, [bundle, request])
+
+  const triggerAct = (action: Action) => {
+    setBurstKey(prev => prev + 1)
+    onAct(action)
+  }
+
+  const handleReset = () => {
+    onReset()
+    setRole('Collection point')
+    setSelectedItem('BLANKET')
+    setSelectedQty(20)
+    setReqItem('BLANKET')
+    setReqQty(20)
+  }
+
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const idx = STAGE_TABS.findIndex(t => t.id === activeTab)
+    if (event.key === 'ArrowRight') {
+      event.preventDefault()
+      setActiveTab(STAGE_TABS[(idx + 1) % STAGE_TABS.length].id)
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault()
+      setActiveTab(STAGE_TABS[(idx - 1 + STAGE_TABS.length) % STAGE_TABS.length].id)
+    } else if (/^[1-3]$/.test(event.key)) {
+      event.preventDefault()
+      setActiveTab(STAGE_TABS[Number(event.key) - 1].id)
+    }
+  }
+
+  const nextWorkspace: WorkspaceRole | null = !bundle
+    ? 'Collection point'
+    : bundle.status === 'delivered'
+      ? null
+      : !request
+        ? 'Shelter'
+        : bundle.status === 'available' || bundle.status === 'reserved'
+          ? 'Volunteer'
+          : 'Shelter'
+
+  const stageLabel = !bundle
+    ? 'Step 1 · Register stock'
+    : !request
+      ? 'Step 2 · Open request'
+      : bundle.status === 'available'
+        ? 'Step 3 · Ready to claim'
+        : bundle.status === 'reserved'
+          ? 'Step 3 · Confirm pickup'
+          : bundle.status === 'in transit'
+            ? 'Step 4 · Confirm receipt'
+            : 'Run complete'
+
+  const flowSteps: Array<{
+    id: string
+    label: string
+    done: boolean
+    active: boolean
+    targetRole: WorkspaceRole
+  }> = [
+    { id: '1', label: 'Register stock', done: Boolean(bundle), active: !bundle, targetRole: 'Collection point' },
+    { id: '2', label: 'Open request', done: Boolean(request), active: Boolean(bundle && !request), targetRole: 'Shelter' },
+    {
+      id: '3',
+      label: 'Claim & pick up',
+      done: bundle?.status === 'in transit' || bundle?.status === 'delivered',
+      active: Boolean(bundle && request && (bundle.status === 'available' || bundle.status === 'reserved')),
+      targetRole: 'Volunteer',
+    },
+    { id: '4', label: 'Confirm receipt', done: bundle?.status === 'delivered', active: bundle?.status === 'in transit', targetRole: 'Shelter' },
+  ]
+
+  const conservedTotal = totals.available + totals.reserved + totals.inTransit + totals.received
+  const canClaimMatch = Boolean(
+    bundle?.status === 'available' &&
+      request &&
+      bundle.item === request.item &&
+      bundle.quantity <= totals.needed,
+  )
+
+  return (
+    <section
+      id="top"
+      className="relative overflow-x-clip border-b border-[var(--border-subtle)] bg-dot-grid pt-12 pb-20 sm:pt-16 sm:pb-24"
+    >
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute -top-28 left-1/2 h-[420px] w-[780px] -translate-x-1/2 rounded-full opacity-10 blur-3xl"
+        style={{
+          background: 'radial-gradient(circle, var(--primary) 0%, var(--accent-coral) 45%, transparent 72%)',
+        }}
+      />
+
+      <div className="container-stage relative">
+        <div className="mx-auto max-w-[820px] text-center">
+          <motion.a
+            href="#dispatch"
+            initial={reduced ? false : { y: -10, opacity: 0 }}
+            animate={{ y: 0, opacity: 1 }}
+            transition={{ ...BOUNCY_POP, delay: 0.04 }}
+            className="shimmer-pill type-eyebrow inline-flex min-h-[36px] items-center gap-2 rounded-full border border-[var(--border-subtle)] px-4 py-1.5 text-[var(--ink-primary)] no-underline shadow-[var(--rim-light)]"
+          >
+            <span className="h-2 w-2 rounded-full bg-[var(--accent-coral)]" />
+            <span>Winter Hacks · {cloudMode ? 'AWS Sandbox' : 'Local Dispatch Prototype'}</span>
+            <ArrowRight className="h-3.5 w-3.5 text-[var(--primary)]" strokeWidth={1.75} />
+          </motion.a>
+
+          <h1 className="type-hero mt-6 text-[var(--ink-primary)]">
+            <MaskedWord delay={0.05}>Coordinate</MaskedWord>{' '}
+            <InlineStickerBadge bg="var(--tint-sky)" color="var(--primary)" rotate={-6} delay={0.14}>
+              <Package className="h-[0.52em] w-[0.52em]" strokeWidth={1.75} />
+            </InlineStickerBadge>
+            <span className="relative inline-block">
+              <MaskedWord delay={0.1} className="font-serif-italic font-normal text-[var(--primary)]">
+                every blanket,
+              </MaskedWord>
+              <SvgUnderline color="var(--accent-coral)" delay={0.35} />
+            </span>{' '}
+            <br className="hidden sm:inline" />
+            <MaskedWord delay={0.16}>verified</MaskedWord>{' '}
+            <InlineStickerBadge bg="var(--tint-amber)" color="var(--tertiary)" rotate={5} delay={0.22}>
+              <Zap className="h-[0.52em] w-[0.52em]" strokeWidth={1.75} />
+            </InlineStickerBadge>
+            <RotatingPowerWord
+              words={['on time.', 'with proof.', 'zero loss.']}
+              className="text-[var(--tertiary)]"
+            />
+          </h1>
+
+          <motion.p
+            initial={reduced ? false : { opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ ...GENTLE_REVEAL, delay: 0.2 }}
+            className="type-lead mx-auto mt-6 max-w-[58ch] text-[var(--ink-secondary)]"
+          >
+            Track relief bundles from collection yard registration through volunteer pickup to confirmed night-shelter receipt—with strict unit conservation.
+          </motion.p>
+
+          <motion.div
+            initial={reduced ? false : { opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ ...GENTLE_REVEAL, delay: 0.26 }}
+            className="mt-8 flex flex-wrap items-center justify-center gap-3.5"
+          >
+            <MagneticButton href="#dispatch" variant="primary" className="!min-h-[46px] !px-5 !py-3 !text-[15px] !font-semibold">
+              <span>Start blanket dispatch</span>
+              <ArrowRight className="h-4 w-4" strokeWidth={1.75} />
+            </MagneticButton>
+            <MagneticButton href="#sandbox" variant="secondary" className="!min-h-[46px] !px-5 !py-3 !text-[15px]">
+              <Terminal className="h-4 w-4 text-[var(--primary)]" strokeWidth={1.75} />
+              <span>Estimate trip plan</span>
+            </MagneticButton>
+          </motion.div>
+        </div>
+
+        {/* Clean Interactive Product Stage */}
+        <div id="dispatch" className="relative mt-12 scroll-mt-24 sm:mt-14">
+          <motion.div
+            initial={reduced ? false : { opacity: 0, y: 14 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ ...GENTLE_REVEAL, delay: 0.22 }}
+            className="rounded-[20px] bg-[var(--surface-container-low)] p-2 shadow-[var(--shadow-stage)]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-t-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-4 py-2.5">
+              <div className="flex items-center gap-2.5">
+                <span className="h-2.5 w-2.5 rounded-full bg-[#FF5F56]" />
+                <span className="h-2.5 w-2.5 rounded-full bg-[#FFBD2E]" />
+                <span className="h-2.5 w-2.5 rounded-full bg-[#27C93F]" />
+                <CopyBadge value="BR-001" label="BR-001" className="ml-1.5 hidden sm:inline-flex" />
+              </div>
+
+              <div
+                className="mask-fade-x flex max-w-full items-center gap-1 overflow-x-auto px-1 pb-0.5"
+                role="tablist"
+                aria-label="Dispatch views (press 1 to 3)"
+                onKeyDown={handleTabKeyDown}
+              >
+                {STAGE_TABS.map(tab => {
+                  const Icon = tab.icon
+                  const active = activeTab === tab.id
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setActiveTab(tab.id)}
+                      className={`relative inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-[7px] px-3 py-1.5 text-[13px] font-medium transition-colors duration-150 cursor-pointer ${
+                        active ? 'text-[var(--on-primary)]' : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                      }`}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="hero-stage-tab"
+                          transition={SMOOTH_MORPH}
+                          className="absolute inset-0 rounded-[7px] bg-[var(--primary)] shadow-[var(--rim-accent)]"
+                        />
+                      )}
+                      <Icon className="relative z-10 h-3.5 w-3.5" strokeWidth={1.75} />
+                      <span className="relative z-10">{tab.id}</span>
+                      {tab.badge && (
+                        <span
+                          className={`relative z-10 rounded-[4px] px-1.5 py-0.5 font-mono text-[12px] font-semibold leading-none ${
+                            active
+                              ? 'bg-white/20 text-white'
+                              : 'bg-[var(--tint-peach)] text-[var(--accent-coral)]'
+                          }`}
+                        >
+                          {tab.badge}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+
+              <div className="hidden items-center gap-2 xl:flex">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--tint-mint)] px-2.5 py-1 font-mono text-[12px] font-semibold tabular-nums text-[var(--accent-mint)]">
+                  <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  {conservedTotal}/{bundle?.quantity ?? 0} conserved
+                </span>
+                <motion.button
+                  type="button"
+                  whileTap={reduced ? undefined : { scale: 0.97 }}
+                  transition={MICRO_SPRING}
+                  onClick={onOpenCommand}
+                  aria-label="Open command menu"
+                  className="inline-flex min-h-[36px] items-center gap-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-2.5 py-1 font-mono text-[12px] font-medium text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)] cursor-pointer"
+                >
+                  ⌘K
+                </motion.button>
+              </div>
+            </div>
+
+            <div className="mt-2 min-h-[450px] rounded-b-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-5 sm:p-6">
+              <AnimatePresence mode="wait">
+                {activeTab === 'Live Dispatch' && (
+                  <motion.div
+                    key="live-dispatch"
+                    initial={reduced ? false : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={reduced ? undefined : { opacity: 0, y: -4 }}
+                    transition={SNAP_SPRING}
+                    className="space-y-5"
+                  >
+                    {/* Guided 4-Step Flow Bar */}
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      {flowSteps.map(step => (
+                        <button
+                          key={step.id}
+                          type="button"
+                          onClick={() => setRole(step.targetRole)}
+                          className={`flex min-h-[44px] items-center gap-2.5 rounded-[10px] border px-3 py-2 text-left transition-colors duration-150 cursor-pointer ${
+                            step.active
+                              ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                              : step.done
+                                ? 'border-[var(--border-subtle)] bg-[var(--tint-mint)] text-[var(--accent-mint)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--surface-container-low)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
+                          }`}
+                        >
+                          {step.done ? (
+                            <CheckCircle2 className="h-4 w-4 shrink-0" strokeWidth={2} />
+                          ) : (
+                            <Circle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                          )}
+                          <span className="text-[13px] font-semibold">
+                            <span className="mr-1 font-mono">{step.id}.</span>
+                            {step.label}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* 4 Conservation KPI Cards */}
+                    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                      {([
+                        ['Available', totals.available, 'var(--tint-sky)', 'var(--primary)'],
+                        ['Reserved', totals.reserved, 'var(--tint-amber)', 'var(--tertiary)'],
+                        ['In transit', totals.inTransit, 'var(--tint-lavender)', 'var(--accent-violet)'],
+                        ['Received', totals.received, 'var(--tint-mint)', 'var(--accent-mint)'],
+                      ] as const).map(([label, value, tint, accent]) => {
+                        const isActive =
+                          (bundle?.status === 'delivered' ? 'Received' : bundle?.status)?.toLowerCase() ===
+                          label.toLowerCase()
+                        return (
+                          <div
+                            key={label}
+                            className="relative overflow-hidden rounded-[12px] border border-[var(--border-subtle)] p-4 text-left transition-colors duration-150"
+                            style={{ backgroundColor: isActive ? tint : 'var(--surface-container-low)' }}
+                          >
+                            {isActive && (
+                              <motion.div
+                                layoutId="kpi-active-bar"
+                                transition={SMOOTH_MORPH}
+                                className="absolute inset-x-0 top-0 h-[3px]"
+                                style={{ backgroundColor: accent }}
+                              />
+                            )}
+                            <div className="flex items-center justify-between text-[13px] font-medium text-[var(--ink-secondary)]">
+                              <span>{label}</span>
+                              {isActive && (
+                                <span
+                                  className="rounded-full px-2 py-0.5 font-mono text-[12px] font-semibold leading-none text-white"
+                                  style={{ backgroundColor: accent }}
+                                >
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1.5 font-display text-[30px] font-bold tracking-[-0.03em] tabular-nums text-[var(--ink-primary)]">
+                              {cloudMode && !snapshot ? '—' : value}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+
+                    {/* 3-Column Dispatch Engine */}
+                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-[220px_minmax(0,1.4fr)_minmax(260px,1fr)]">
+                      <nav aria-label="Workspaces" className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-2.5">
+                        <div className="type-eyebrow px-2.5 py-1 text-[var(--ink-tertiary)]">1. Choose role</div>
+                        <div className="mt-1 grid grid-cols-1 gap-1.5 sm:grid-cols-3 lg:grid-cols-1">
+                          {WORKSPACE_ROLES.map(item => {
+                            const selected = role === item.role
+                            const hasNext = nextWorkspace === item.role
+                            return (
+                              <button
+                                key={item.role}
+                                type="button"
+                                aria-pressed={selected}
+                                onClick={() => setRole(item.role)}
+                                className={`relative flex min-h-[52px] flex-col items-start rounded-[8px] px-3 py-2 text-left transition-colors duration-150 cursor-pointer ${
+                                  selected
+                                    ? 'text-[var(--primary)]'
+                                    : 'text-[var(--ink-primary)] hover:bg-[var(--surface-container)]'
+                                }`}
+                              >
+                                {selected && (
+                                  <motion.span
+                                    layoutId="workspace-rail-pill"
+                                    transition={SMOOTH_MORPH}
+                                    className="absolute inset-0 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] shadow-[var(--rim-light),0_1px_3px_rgba(28,25,23,0.06)]"
+                                  />
+                                )}
+                                <span className="relative z-10 flex w-full items-center justify-between gap-2 text-[14px] font-semibold">
+                                  <span>
+                                    <span className="mr-1.5 font-mono text-[12px] text-[var(--ink-tertiary)]">
+                                      {item.step}
+                                    </span>
+                                    {item.role}
+                                  </span>
+                                  {hasNext && (
+                                    <span className="rounded-full bg-[var(--tint-peach)] px-2 py-0.5 font-mono text-[12px] font-semibold text-[var(--accent-coral)]">
+                                      Next
+                                    </span>
+                                  )}
+                                </span>
+                                <span className="relative z-10 text-[12px] text-[var(--ink-secondary)]">
+                                  {item.hint}
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </nav>
+
+                      <div className="relative rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-5 sm:p-6 text-left">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
+                          <span className="type-eyebrow text-[var(--ink-tertiary)]">{role}</span>
+                          <span className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-2.5 py-0.5 font-mono text-[12px] font-semibold text-[var(--primary)]">
+                            {stageLabel}
+                          </span>
+                        </div>
+
+                        <fieldset
+                          disabled={Boolean(cloudMode && (!snapshot || busy || retrying))}
+                          className="mt-4 border-0 p-0 min-w-0"
+                        >
+                          <AnimatePresence mode="wait">
+                            {role === 'Collection point' && (
+                              <motion.div
+                                key="cp"
+                                initial={reduced ? false : { opacity: 0, y: 5 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                exit={reduced ? undefined : { opacity: 0, y: -4 }}
+                                transition={SNAP_SPRING}
+                                className="space-y-4"
+                              >
+                                <h2 className="type-h3 text-[var(--ink-primary)]">Community collection point</h2>
+
+                                {!bundle ? (
+                                  <>
+                                    <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
+                                      Pick the relief item and bundle size ready at the yard, then register it to start the run.
+                                    </p>
+
+                                    {!cloudMode && (
+                                      <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+                                        <div>
+                                          <div className="mb-1.5 text-[12px] font-semibold text-[var(--ink-secondary)]">
+                                            Item type
+                                          </div>
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {ITEM_OPTIONS.map(opt => (
+                                              <button
+                                                key={opt.value}
+                                                type="button"
+                                                onClick={() => setSelectedItem(opt.value)}
+                                                className={`min-h-[36px] rounded-[7px] border px-3 py-1 text-[13px] font-medium cursor-pointer transition-colors ${
+                                                  selectedItem === opt.value
+                                                    ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                                                    : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+                                                }`}
+                                              >
+                                                {opt.label}
+                                              </button>
+                                            ))}
+                                          </div>
+                                        </div>
+
+                                        <div>
+                                          <div className="mb-1.5 text-[12px] font-semibold text-[var(--ink-secondary)]">
+                                            Bundle quantity
+                                          </div>
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {QUANTITY_OPTIONS.map(qty => (
+                                              <button
+                                                key={qty}
+                                                type="button"
+                                                onClick={() => setSelectedQty(qty)}
+                                                className={`min-h-[36px] rounded-[7px] border px-3.5 py-1 font-mono text-[13px] font-semibold tabular-nums cursor-pointer transition-colors ${
+                                                  selectedQty === qty
+                                                    ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                                                    : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+                                                }`}
+                                              >
+                                                {qty} units
+                                              </button>
+                                            ))}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    <div className="relative flex flex-wrap gap-2">
+                                      <MicroBurst triggerKey={burstKey} />
+                                      <MagneticButton
+                                        onClick={() =>
+                                          triggerAct({
+                                            type: 'register',
+                                            item: cloudMode ? 'BLANKET' : selectedItem,
+                                            quantity: cloudMode ? 20 : selectedQty,
+                                          })
+                                        }
+                                        variant="primary"
+                                        className="!min-h-[44px]"
+                                      >
+                                        Register {cloudMode ? 20 : selectedQty} {itemShortName(cloudMode ? 'BLANKET' : selectedItem)}
+                                      </MagneticButton>
+                                    </div>
+                                  </>
+                                ) : (
+                                  <>
+                                    <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
+                                      <strong className="text-[var(--ink-primary)]">
+                                        {bundle.quantity} {itemShortName(bundle.item)}
+                                      </strong>{' '}
+                                      registered · Current status:{' '}
+                                      <span className="font-mono font-semibold text-[var(--primary)]">{bundle.status}</span>.
+                                    </p>
+                                    {bundle.status === 'reserved' && (
+                                      <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                        {cloudMode ? 'Claimed by a volunteer.' : 'Claimed by Arya. Awaiting pickup confirmation.'}
+                                      </div>
+                                    )}
+                                    <div className="flex flex-wrap gap-2">
+                                      {!request && (
+                                        <MagneticButton onClick={() => setRole('Shelter')} variant="primary" className="!min-h-[44px]">
+                                          Next: Open shelter request →
+                                        </MagneticButton>
+                                      )}
+                                      {bundle.status === 'available' && request && (
+                                        <MagneticButton onClick={() => setRole('Volunteer')} variant="primary" className="!min-h-[44px]">
+                                          Next: Claim as volunteer →
+                                        </MagneticButton>
+                                      )}
+                                      {bundle.status === 'reserved' && (
+                                        <MagneticButton onClick={() => setRole('Volunteer')} variant="secondary" className="!min-h-[44px]">
+                                          Go to volunteer pickup →
+                                        </MagneticButton>
+                                      )}
+                                      {bundle.status === 'in transit' && (
+                                        <MagneticButton onClick={() => setRole('Shelter')} variant="secondary" className="!min-h-[44px]">
+                                          Go to shelter receipt →
+                                        </MagneticButton>
+                                      )}
+                                      {bundle.status === 'delivered' && !cloudMode && (
+                                        <MagneticButton onClick={handleReset} variant="secondary" className="!min-h-[44px]">
+                                          Start another run
+                                        </MagneticButton>
+                                      )}
+                                    </div>
+                                  </>
+                                )}
+                              </motion.div>
+                            )}
+
+                            {role === 'Shelter' && (
+                              <motion.div
+                                key="shelter"
+                                initial={reduced ? false : { opacity: 0, y: 5 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                exit={reduced ? undefined : { opacity: 0, y: -4 }}
+                                transition={SNAP_SPRING}
+                                className="space-y-4"
+                              >
+                                <h2 className="type-h3 text-[var(--ink-primary)]">Community night shelter</h2>
+                                {request ? (
+                                  <dl className="grid grid-cols-2 gap-2.5">
+                                    {[
+                                      ['Requested', totals.requested],
+                                      ['Incoming', totals.incoming],
+                                      ['Received', totals.received],
+                                      ['Still needed', totals.needed],
+                                    ].map(([k, v]) => (
+                                      <div
+                                        key={String(k)}
+                                        className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-3.5 py-2.5"
+                                      >
+                                        <dt className="text-[12px] font-medium text-[var(--ink-secondary)]">{k}</dt>
+                                        <dd className="font-display text-[20px] font-bold tabular-nums text-[var(--ink-primary)]">
+                                          {v}
+                                        </dd>
+                                      </div>
+                                    ))}
+                                  </dl>
+                                ) : (
+                                  <>
+                                    <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
+                                      Open tonight’s shelter request so a volunteer can match and deliver the bundle.
+                                    </p>
+
+                                    {!cloudMode && (
+                                      <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <span className="text-[12px] font-semibold text-[var(--ink-secondary)]">
+                                            Requested item &amp; units
+                                          </span>
+                                          {bundle && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setReqItem(bundle.item)
+                                                setReqQty(bundle.quantity)
+                                              }}
+                                              className="rounded-[6px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-2.5 py-1 font-mono text-[12px] font-semibold text-[var(--primary)] cursor-pointer"
+                                            >
+                                              Match yard ({bundle.quantity} {itemShortName(bundle.item)})
+                                            </button>
+                                          )}
+                                        </div>
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {ITEM_OPTIONS.map(opt => (
+                                            <button
+                                              key={opt.value}
+                                              type="button"
+                                              onClick={() => setReqItem(opt.value)}
+                                              className={`min-h-[36px] rounded-[7px] border px-3 py-1 text-[13px] font-medium cursor-pointer transition-colors ${
+                                                reqItem === opt.value
+                                                  ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+                                              }`}
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          ))}
+                                        </div>
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {QUANTITY_OPTIONS.map(qty => (
+                                            <button
+                                              key={qty}
+                                              type="button"
+                                              onClick={() => setReqQty(qty)}
+                                              className={`min-h-[36px] rounded-[7px] border px-3.5 py-1 font-mono text-[13px] font-semibold tabular-nums cursor-pointer transition-colors ${
+                                                reqQty === qty
+                                                  ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                                                  : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)]'
+                                              }`}
+                                            >
+                                              {qty} units
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+
+                                <div className="relative flex flex-wrap gap-2">
+                                  <MicroBurst triggerKey={burstKey} />
+                                  {!request && (
+                                    <MagneticButton
+                                      onClick={() =>
+                                        triggerAct({
+                                          type: 'request',
+                                          item: cloudMode ? 'BLANKET' : reqItem,
+                                          quantity: cloudMode ? 20 : reqQty,
+                                        })
+                                      }
+                                      variant="primary"
+                                      className="!min-h-[44px]"
+                                    >
+                                      Request {cloudMode ? 20 : reqQty} {itemShortName(cloudMode ? 'BLANKET' : reqItem)}
+                                    </MagneticButton>
+                                  )}
+                                  {request && !bundle && (
+                                    <MagneticButton onClick={() => setRole('Collection point')} variant="primary" className="!min-h-[44px]">
+                                      Next: Register yard stock →
+                                    </MagneticButton>
+                                  )}
+                                  {request && bundle?.status === 'available' && (
+                                    <MagneticButton onClick={() => setRole('Volunteer')} variant="primary" className="!min-h-[44px]">
+                                      Next: Open volunteer claim →
+                                    </MagneticButton>
+                                  )}
+                                  {bundle?.status === 'reserved' && (
+                                    <div className="w-full space-y-2.5">
+                                      <p className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                        Pickup is reserved. Receipt unlocks after the volunteer confirms pickup.
+                                      </p>
+                                      <MagneticButton onClick={() => setRole('Volunteer')} variant="secondary" className="!min-h-[44px]">
+                                        Go to volunteer pickup →
+                                      </MagneticButton>
+                                    </div>
+                                  )}
+                                  {bundle?.status === 'in transit' && (
+                                    <MagneticButton onClick={() => triggerAct({ type: 'receive' })} variant="primary" className="!min-h-[44px]">
+                                      Confirm receipt of {bundle.quantity} {itemShortName(bundle.item)}
+                                    </MagneticButton>
+                                  )}
+                                  {bundle?.status === 'delivered' && (
+                                    <div className="w-full space-y-3">
+                                      <p
+                                        role="status"
+                                        className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-mint)] px-3.5 py-2.5 text-[15px] font-semibold text-[var(--ink-primary)]"
+                                      >
+                                        Delivery complete. All {bundle.quantity} {itemShortName(bundle.item)} received.
+                                      </p>
+                                      {!cloudMode && (
+                                        <MagneticButton onClick={handleReset} variant="secondary" className="!min-h-[44px]">
+                                          <RotateCcw className="h-4 w-4" strokeWidth={1.75} />
+                                          <span>Start another run</span>
+                                        </MagneticButton>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </motion.div>
+                            )}
+
+                            {role === 'Volunteer' && (
+                              <motion.div
+                                key="volunteer"
+                                initial={reduced ? false : { opacity: 0, y: 5 }}
+                                animate={{ opacity: 1, y: 0 }}
+                                exit={reduced ? undefined : { opacity: 0, y: -4 }}
+                                transition={SNAP_SPRING}
+                                className="space-y-4"
+                              >
+                                <h2 className="type-h3 text-[var(--ink-primary)]">
+                                  {cloudMode ? 'Volunteer courier run' : 'Arya’s courier run'}
+                                </h2>
+
+                                {(!bundle || !request) && (
+                                  <div className="space-y-3">
+                                    <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
+                                      Complete both prerequisites below before claiming a pickup:
+                                    </p>
+                                    <div className="space-y-2">
+                                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-3.5 py-2.5">
+                                        <span className="flex items-center gap-2 text-[14px] font-medium text-[var(--ink-primary)]">
+                                          {bundle ? (
+                                            <Check className="h-4 w-4 text-[var(--accent-mint)]" strokeWidth={2} />
+                                          ) : (
+                                            <Circle className="h-4 w-4 text-[var(--ink-tertiary)]" strokeWidth={1.75} />
+                                          )}
+                                          1. Stock registered at collection point
+                                        </span>
+                                        {!bundle && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setRole('Collection point')}
+                                            className="rounded-[7px] bg-[var(--primary)] px-3 py-1.5 text-[13px] font-medium text-[var(--on-primary)] cursor-pointer"
+                                          >
+                                            Register now →
+                                          </button>
+                                        )}
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-3.5 py-2.5">
+                                        <span className="flex items-center gap-2 text-[14px] font-medium text-[var(--ink-primary)]">
+                                          {request ? (
+                                            <Check className="h-4 w-4 text-[var(--accent-mint)]" strokeWidth={2} />
+                                          ) : (
+                                            <Circle className="h-4 w-4 text-[var(--ink-tertiary)]" strokeWidth={1.75} />
+                                          )}
+                                          2. Night shelter request opened
+                                        </span>
+                                        {!request && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setRole('Shelter')}
+                                            className="rounded-[7px] bg-[var(--primary)] px-3 py-1.5 text-[13px] font-medium text-[var(--on-primary)] cursor-pointer"
+                                          >
+                                            Open request →
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {bundle?.status === 'available' && request && (
+                                  <div className="space-y-4">
+                                    <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5 text-[14px]">
+                                      <div className="font-semibold text-[var(--ink-primary)]">
+                                        Route: Community collection point → Community night shelter
+                                      </div>
+                                      <div className="mt-1 text-[13px] text-[var(--ink-secondary)]">
+                                        Yard bundle: <strong>{bundle.quantity} {itemShortName(bundle.item)}</strong> · Shelter need:{' '}
+                                        <strong>{totals.needed} {itemShortName(request.item)}</strong>
+                                      </div>
+                                    </div>
+
+                                    {!canClaimMatch && (
+                                      <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                        {bundle.item !== request.item
+                                          ? 'Item mismatch: the yard bundle and shelter request are for different items.'
+                                          : 'Quantity mismatch: the whole bundle must fit inside the shelter’s remaining need.'}
+                                      </div>
+                                    )}
+
+                                    <div className="relative flex flex-wrap gap-2">
+                                      <MicroBurst triggerKey={burstKey} />
+                                      <MagneticButton onClick={() => triggerAct({ type: 'claim' })} variant="primary" className="!min-h-[44px]">
+                                        Claim {bundle.quantity} {itemShortName(bundle.item)}
+                                      </MagneticButton>
+                                      {!canClaimMatch && !cloudMode && (
+                                        <MagneticButton onClick={handleReset} variant="secondary" className="!min-h-[44px]">
+                                          Reset &amp; match
+                                        </MagneticButton>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {bundle?.status === 'reserved' && (!cloudMode || snapshot?.assignedToMe) && (
+                                  <div className="space-y-4">
+                                    <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
+                                      Bundle claimed. Confirm pickup once all {bundle.quantity} {itemShortName(bundle.item)} are in your custody, or release if delayed.
+                                    </p>
+                                    <div className="relative flex flex-wrap gap-2">
+                                      <MicroBurst triggerKey={burstKey} />
+                                      <MagneticButton onClick={() => triggerAct({ type: 'pickup' })} variant="primary" className="!min-h-[44px]">
+                                        Confirm pickup
+                                      </MagneticButton>
+                                      <MagneticButton onClick={() => triggerAct({ type: 'release' })} variant="secondary" className="!min-h-[44px]">
+                                        Release claim
+                                      </MagneticButton>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {bundle?.status === 'reserved' && cloudMode && !snapshot?.assignedToMe && (
+                                  <p className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                    Another volunteer holds this assignment.
+                                  </p>
+                                )}
+
+                                {bundle?.status === 'in transit' && (
+                                  <div className="space-y-3">
+                                    <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
+                                      Carrying {bundle.quantity} {itemShortName(bundle.item)}. Hand them over at the shelter to confirm receipt.
+                                    </p>
+                                    <MagneticButton onClick={() => setRole('Shelter')} variant="primary" className="!min-h-[44px]">
+                                      Next: Confirm receipt at shelter →
+                                    </MagneticButton>
+                                  </div>
+                                )}
+
+                                {bundle?.status === 'delivered' && (
+                                  <div className="space-y-3">
+                                    <p className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-mint)] px-3.5 py-2.5 text-[15px] font-semibold text-[var(--ink-primary)]">
+                                      Shelter receipt confirmed. All {bundle.quantity} {itemShortName(bundle.item)} delivered.
+                                    </p>
+                                    {!cloudMode && (
+                                      <MagneticButton onClick={handleReset} variant="secondary" className="!min-h-[44px]">
+                                        <RotateCcw className="h-4 w-4" strokeWidth={1.75} />
+                                        <span>Start another run</span>
+                                      </MagneticButton>
+                                    )}
+                                  </div>
+                                )}
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                        </fieldset>
+
+                        {error && (
+                          <p role="alert" className="mt-4 rounded-[8px] bg-[var(--error-bg)] px-3.5 py-2.5 text-[14px] font-medium text-[var(--error-ink)]">
+                            {error}
+                          </p>
+                        )}
+                        {retrying && (
+                          <MagneticButton onClick={onRetry} disabled={busy} variant="secondary" className="mt-3 !min-h-[44px]">
+                            Retry last action
+                          </MagneticButton>
+                        )}
+                      </div>
+
+                      <aside className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 text-left">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[14px] font-semibold text-[var(--ink-primary)]">Run timeline</span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="rounded-full bg-[var(--surface-container-high)] px-2.5 py-0.5 font-mono text-[12px] font-semibold tabular-nums text-[var(--ink-secondary)]">
+                              {events.length}
+                            </span>
+                            {!cloudMode && events.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={handleReset}
+                                title="Reset demo run"
+                                aria-label="Reset demo run"
+                                className="inline-flex h-8 w-8 items-center justify-center rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="mt-3 space-y-2" role="log" aria-label="Delivery activity">
+                          {events.length === 0 ? (
+                            <p className="rounded-[8px] border border-dashed border-[var(--border-strong)] bg-[var(--surface-container-lowest)] p-3.5 text-[14px] leading-[1.5] text-[var(--ink-secondary)]">
+                              No events yet. Start at <strong className="text-[var(--ink-primary)]">01 Collection point</strong> to register stock.
+                            </p>
+                          ) : (
+                            <ol className="m-0 list-none space-y-2 p-0">
+                              {events.map((event, idx) => (
+                                <motion.li
+                                  key={`${event.label}-${idx}`}
+                                  initial={reduced ? false : { opacity: 0, x: -6 }}
+                                  animate={{ opacity: 1, x: 0 }}
+                                  transition={SNAP_SPRING}
+                                  className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 py-2.5"
+                                >
+                                  <div className="text-[14px] font-medium text-[var(--ink-primary)]">{event.label}</div>
+                                  <div className="mt-1 flex items-center justify-between gap-2">
+                                    <span className="rounded-[4px] bg-[var(--surface-container)] px-2 py-0.5 text-[12px] font-medium text-[var(--ink-secondary)]">
+                                      {event.actor}
+                                    </span>
+                                    <time dateTime={event.at} className="font-mono text-[12px] tabular-nums text-[var(--ink-tertiary)]">
+                                      {timeFormat.format(new Date(event.at))}
+                                    </time>
+                                  </div>
+                                </motion.li>
+                              ))}
+                            </ol>
+                          )}
+                        </div>
+                      </aside>
+                    </div>
+                  </motion.div>
+                )}
+
+                {activeTab === 'Field Ledger' && (
+                  <motion.div
+                    key="ledger"
+                    initial={reduced ? false : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={reduced ? undefined : { opacity: 0, y: -4 }}
+                    transition={SNAP_SPRING}
+                    className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-5 text-left font-mono text-[13px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5 text-[var(--ink-secondary)]">
+                      <span>LEDGER STREAM · {cloudMode ? 'DYNAMODB + APPSYNC' : 'LOCAL WORKFLOW REDUCER'}</span>
+                      <span className="tabular-nums">VERSION: {snapshot?.version ?? events.length + 1}</span>
+                    </div>
+                    <pre className="mt-3 overflow-x-auto text-[13px] leading-6 text-[var(--ink-primary)]">
+                      {JSON.stringify({ bundle, request, totals, eventCount: events.length }, null, 2)}
+                    </pre>
+                  </motion.div>
+                )}
+
+                {activeTab === 'Custody Rules' && (
+                  <motion.div
+                    key="rules"
+                    initial={reduced ? false : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={reduced ? undefined : { opacity: 0, y: -4 }}
+                    transition={SNAP_SPRING}
+                    className="grid grid-cols-1 gap-4 sm:grid-cols-2 text-left"
+                  >
+                    {INVARIANTS.map((rule, idx) => (
+                      <div
+                        key={rule.title}
+                        className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-5"
+                      >
+                        <div className="font-mono text-[12px] font-bold text-[var(--primary)]">0{idx + 1}</div>
+                        <h3 className="type-h3 mt-1.5 text-[var(--ink-primary)]">{rule.title}</h3>
+                        <p className="type-body mt-1.5 text-[var(--ink-secondary)]">{rule.desc}</p>
+                      </div>
+                    ))}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          </motion.div>
+        </div>
+      </div>
+    </section>
+  )
+}

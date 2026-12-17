@@ -285,7 +285,7 @@ export function FailedHandoffForm({
             setError('')
           }}
           placeholder="Reason (e.g. Shelter closed)"
-          className="min-h-[42px] min-w-[200px] flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm text-[var(--ink-primary)]"
+          className="min-h-[42px] w-full min-w-0 flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm text-[var(--ink-primary)] sm:w-auto sm:min-w-[180px]"
         />
         <button
           type="submit"
@@ -466,7 +466,7 @@ export function NetworkExpansionControls({
               onChange={e => { setHubName(e.target.value); setError('') }}
               placeholder="e.g. Railway Station Relief Yard"
               aria-label="New collection hub name"
-              className="min-h-[40px] min-w-[200px] flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm"
+              className="min-h-[40px] w-full min-w-0 flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm sm:w-auto sm:min-w-[180px]"
             />
             <button type="submit" disabled={blocked} className="min-h-[40px] rounded-[8px] bg-[var(--primary)] px-3.5 py-1.5 text-sm font-semibold text-[var(--on-primary)] cursor-pointer">
               Add hub
@@ -487,7 +487,7 @@ export function NetworkExpansionControls({
               onChange={e => { setHubName(e.target.value); setError('') }}
               placeholder="e.g. Metro Overpass Shelter"
               aria-label="New shelter name"
-              className="min-h-[40px] min-w-[180px] flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm"
+              className="min-h-[40px] w-full min-w-0 flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm sm:w-auto sm:min-w-[180px]"
             />
             <input
               id="network-shelter-distance"

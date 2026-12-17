@@ -122,6 +122,9 @@ export function CommandPalette({
             <div className="flex items-center gap-3 border-b border-[var(--border-subtle)] px-4 py-3">
               <Search className="h-4 w-4 text-[var(--ink-tertiary)]" strokeWidth={1.75} />
               <input
+                id="command-palette-search"
+                name="commandQuery"
+                aria-label="Search commands"
                 type="text"
                 autoFocus
                 value={query}

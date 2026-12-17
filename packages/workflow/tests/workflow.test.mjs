@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { applyAction, counts, initialState } from '../src/workflow.ts'
+import { RESERVATION_TTL_MS, applyAction, computeClaimExpiry, counts, initialState, isReservationExpired } from '../src/workflow.ts'
 
 const at = '2026-12-17T14:30:00Z'
 const fixtureAction = (type, quantity = 20, item = 'BLANKET') => ({ type, quantity, item })
@@ -105,4 +105,14 @@ test('smart item matching blocks jacket size mismatches and preserves request ur
   assert.equal(exactReq.request.urgency, 'CRITICAL')
   const claimed = commit(exactReq, { type: 'claim' })
   assert.equal(claimed.bundle.status, 'reserved')
+})
+
+test('reservation expiry helpers enforce a strict 45-minute window', () => {
+  assert.equal(RESERVATION_TTL_MS, 45 * 60 * 1000)
+  const claimedAt = '2026-12-17T14:30:00.000Z'
+  const expiresAt = computeClaimExpiry(claimedAt)
+  assert.equal(expiresAt, '2026-12-17T15:15:00.000Z')
+  assert.equal(isReservationExpired(expiresAt, '2026-12-17T15:14:59.999Z'), false)
+  assert.equal(isReservationExpired(expiresAt, '2026-12-17T15:15:00.000Z'), true)
+  assert.equal(isReservationExpired(undefined, '2026-12-17T15:15:00.000Z'), false)
 })

@@ -116,10 +116,12 @@ export function StickyHeader({ theme, onToggleTheme, onOpenCommand, cloudMode, o
             </MagneticButton>
           )}
 
-          <MagneticButton href="#dispatch" variant="primary" className="hidden sm:inline-flex !min-h-[40px] !px-4 !py-2 !text-[13.5px]">
-            <span>Open dispatch</span>
-            <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-          </MagneticButton>
+          <div className="hidden sm:inline-block">
+            <MagneticButton href="#dispatch" variant="primary" className="!min-h-[40px] !px-4 !py-2 !text-[13.5px]">
+              <span>Open dispatch</span>
+              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </MagneticButton>
+          </div>
 
           {/* Mobile Drawer Trigger */}
           <button

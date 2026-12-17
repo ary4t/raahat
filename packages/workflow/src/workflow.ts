@@ -27,6 +27,19 @@ export const ITEM_CATALOG: ReadonlyArray<{
 ]
 
 export const URGENCY_WEIGHT: Record<Urgency, number> = { CRITICAL: 3, HIGH: 2, NORMAL: 1 }
+export const RESERVATION_TTL_MS = 45 * 60 * 1000
+
+export function computeClaimExpiry(claimedAtIso: string): string | undefined {
+  const claimedMs = Date.parse(claimedAtIso)
+  return Number.isFinite(claimedMs) ? new Date(claimedMs + RESERVATION_TTL_MS).toISOString() : undefined
+}
+
+export function isReservationExpired(expiresAtIso: string | undefined, nowIso: string): boolean {
+  if (!expiresAtIso) return false
+  const expiresMs = Date.parse(expiresAtIso)
+  const nowMs = Date.parse(nowIso)
+  return Number.isFinite(expiresMs) && Number.isFinite(nowMs) && nowMs >= expiresMs
+}
 
 export function isValidItem(value: string): value is Item {
   return ITEM_CATALOG.some(entry => entry.value === value)

@@ -686,3 +686,64 @@ test('pre-pickup yard repack and orphan surplus buffer recovery conserve 100% of
   assert.equal(route(settled, 'BR-003', 'C').demand.received, 5)
   assert.equal(route(settled, 'BR-003-BUFFER', 'D').demand.received, 15)
 })
+
+test('45-minute reservation expiry releases uncollected claims race-safely while in-transit stock never expires', async t => {
+  const { applyCommand, dispatchSnapshot, emptyLedger, findTarget } = await import('../src/dispatch-ledger.ts')
+  const t0 = '2026-12-17T10:00:00.000Z'
+  const t30m = '2026-12-17T10:30:00.000Z'
+  const t46m = '2026-12-17T10:46:00.000Z'
+  const t2h = '2026-12-17T12:00:00.000Z'
+  const target = findTarget('BR-001', 'A')
+
+  let ledger = emptyLedger
+  for (const [who, action] of [
+    [coordinator, 'register'],
+    [managerA, 'request'],
+    [volunteer1, 'claim'],
+  ]) {
+    const res = applyCommand(ledger, who, action, target, t0)
+    assert.equal(res.ok, true)
+    ledger = res.ledger
+  }
+
+  // Before 45m: still active, cannot expire
+  const snap30 = dispatchSnapshot(ledger, volunteer1, t30m)
+  const route30 = route(snap30, 'BR-001', 'A')
+  assert.equal(route30.state.bundle.status, 'reserved')
+  assert.equal(route30.reservationExpired, false)
+  assert.equal(applyCommand(ledger, coordinator, 'expireReservation', target, t30m).code, 'INVALID_TRANSITION')
+
+  // After 45m: marked expired in snapshot and race-safely released via expireReservation
+  const snap46 = dispatchSnapshot(ledger, coordinator, t46m)
+  assert.equal(route(snap46, 'BR-001', 'A').reservationExpired, true)
+  const expiredRes = applyCommand(ledger, coordinator, 'expireReservation', target, t46m)
+  assert.equal(expiredRes.ok, true)
+  assert.equal(expiredRes.ledger.bundles['BR-001'].status, 'available')
+  assert.equal(expiredRes.ledger.bundles['BR-001'].owner, null)
+
+  // DynamoDB TransactWriteCommand path: expired reservation in table cannot bypass version lock against concurrent handler calls
+  const table = memoryTable(new Map([['RUN#BR-001', { pk: 'RUN#BR-001', ...ledger }]]))
+  t.after(table.restore)
+  const { event, read } = client()
+  const v = ledger.version
+  table.waitForTwoClaims(v)
+  const outcomes = await Promise.all([
+    runCommand(event(coordinator, 'expireReservation', v)),
+    runCommand(event(volunteer2, 'expireReservation', v)),
+  ])
+  assert.deepEqual(outcomes.map(o => o.code).sort(), ['CONFLICT', 'OK'])
+  const releasedSnap = await read(volunteer2)
+  assert.equal(route(releasedSnap, 'BR-001', 'A').state.bundle.status, 'available')
+  assert.equal(route(releasedSnap, 'BR-001', 'A').demand.needed, 20)
+
+  // Once picked up (in transit), stock NEVER auto-expires even after 2+ hours
+  assert.equal((await runCommand(event(volunteer2, 'claim', v + 1))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'pickup', v + 2))).code, 'OK')
+  const transitLedger = table.items.get('RUN#BR-001')
+  assert.equal(transitLedger.bundles['BR-001'].status, 'in transit')
+  assert.equal(transitLedger.bundles['BR-001'].claimExpiresAt, undefined)
+  const expireTransit = applyCommand(transitLedger, coordinator, 'expireReservation', target, t2h)
+  assert.equal(expireTransit.ok, false)
+  assert.equal(expireTransit.code, 'INVALID_TRANSITION')
+  assert.match(expireTransit.message, /never auto-expires/i)
+})

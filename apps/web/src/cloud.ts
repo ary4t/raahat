@@ -44,6 +44,8 @@ export interface DispatchRoute {
   returnReason?: string | null
   bufferPool?: boolean
   priorityShelterId?: string | null
+  claimExpiresAt?: string | null
+  reservationExpired?: boolean
   matchRankings?: MatchRanking[]
 }
 
@@ -66,7 +68,7 @@ export type CloudIntent = {
   | { action: Exclude<Action['type'], 'register' | 'request'> }
   | { action: 'reviseRequest'; requestedTotal: number; urgency?: Urgency }
   | { action: 'acceptSplit'; destinationShelterId: string }
-  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'overridePriority' | 'routeToBuffer' }
+  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'overridePriority' | 'routeToBuffer' | 'expireReservation' }
   | { action: 'reportFailedHandoff'; returnReason: string }
   | { action: 'verifyReturn'; returnedQuantity: number }
   | { action: 'addPoint'; hubName: string }

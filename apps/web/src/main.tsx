@@ -78,6 +78,35 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   overridePriority: 'Coordinator pinned manual priority destination',
   routeToBuffer: 'Orphan surplus routed back to yard buffer pool',
   repackBundle: 'Yard bundle split for smaller shelter requests',
+  expireReservation: 'Expired 45m reservation released back to available stock',
+}
+
+const SNAPSHOT_CACHE_KEY = 'raahat-last-snapshot-v1'
+const PENDING_CMD_KEY = 'raahat-pending-command-v1'
+
+function loadCachedSnapshot(): { snapshot: Snapshot; savedAt: number } | null {
+  try {
+    const raw = localStorage.getItem(SNAPSHOT_CACHE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { snapshot?: Snapshot; savedAt?: number } | null
+    if (parsed?.snapshot && typeof parsed.savedAt === 'number' && Array.isArray(parsed.snapshot.routes)) {
+      return { snapshot: parsed.snapshot, savedAt: parsed.savedAt }
+    }
+  } catch {
+    // Ignore corrupt or unavailable cache.
+  }
+  return null
+}
+
+function loadPendingCommand(): CloudCommand | null {
+  try {
+    const raw = localStorage.getItem(PENDING_CMD_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as CloudCommand | null
+    return parsed?.operationId && parsed.action ? parsed : null
+  } catch {
+    return null
+  }
 }
 
 function App({ signOut }: { signOut?: () => void }) {
@@ -86,11 +115,18 @@ function App({ signOut }: { signOut?: () => void }) {
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const toastTimer = useRef<number | null>(null)
   const [{ state: localState, error }, dispatch] = useReducer(reducer, { state: initialState, error: '' })
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
+  const initialCache = useRef(cloud ? loadCachedSnapshot() : null)
+  const initialPending = useRef(cloud ? loadPendingCommand() : null)
+  const hydratedFromCache = useRef(Boolean(initialCache.current))
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(() => initialCache.current?.snapshot ?? null)
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => initialCache.current?.savedAt ?? null)
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true))
+  const [syncDegraded, setSyncDegraded] = useState(false)
   const [selectedRoute, setSelectedRoute] = useState<Pick<DispatchRoute, 'bundleId' | 'shelterId'> | null>(null)
   const [busy, setBusy] = useState(false)
-  const [retrying, setRetrying] = useState(false)
-  const pending = useRef<CloudCommand | null>(null)
+  const [retrying, setRetrying] = useState(() => Boolean(initialPending.current))
+  const pending = useRef<CloudCommand | null>(initialPending.current)
+  const [pendingAction, setPendingAction] = useState<CloudCommand['action'] | null>(() => initialPending.current?.action ?? null)
   const sending = useRef(false)
 
   const route = snapshot?.routes.find(item =>
@@ -105,7 +141,28 @@ function App({ signOut }: { signOut?: () => void }) {
   const bundleId = route?.bundleId ?? 'BR-001'
 
   const updateSnapshot = useCallback((latest: Snapshot) => {
-    setSnapshot(previous => !previous || latest.version >= previous.version ? latest : previous)
+    const now = Date.now()
+    const replaceCache = hydratedFromCache.current
+    hydratedFromCache.current = false
+    setSnapshot(previous => (!previous || replaceCache || latest.version >= previous.version ? latest : previous))
+    setLastSyncedAt(now)
+    setSyncDegraded(false)
+    try {
+      localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify({ snapshot: latest, savedAt: now }))
+    } catch {
+      // Ignore storage quota errors in restricted browsers.
+    }
+  }, [])
+
+  const setPendingCommand = useCallback((command: CloudCommand | null) => {
+    pending.current = command
+    setPendingAction(command?.action ?? null)
+    try {
+      if (command) localStorage.setItem(PENDING_CMD_KEY, JSON.stringify(command))
+      else localStorage.removeItem(PENDING_CMD_KEY)
+    } catch {
+      // Ignore storage errors.
+    }
   }, [])
 
   const notify = useCallback((text: string, tone: 'success' | 'info' = 'info') => {
@@ -137,42 +194,76 @@ function App({ signOut }: { signOut?: () => void }) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [toggleTheme])
 
+  const refreshNow = useCallback(async () => {
+    const service = cloud
+    if (!service) return
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsOnline(false)
+      setSyncDegraded(true)
+      return
+    }
+    try {
+      const latest = await service.read()
+      updateSnapshot(latest)
+      setIsOnline(true)
+    } catch {
+      setSyncDegraded(true)
+      dispatch({ error: 'Offline or unstable signal — showing last confirmed dispatch state until connection recovers.' })
+    }
+  }, [updateSnapshot])
+
   useEffect(() => {
     const service = cloud
     if (!service) return
     let active = true
-    const refresh = async () => {
-      try {
-        const latest = await service.read()
-        if (active) updateSnapshot(latest)
-      } catch {
-        if (active) dispatch({ error: 'Could not refresh the AWS run. Check your connection and demo role.' })
-      }
+    const poll = async () => {
+      if (!active) return
+      await refreshNow()
     }
-    void refresh()
-    const timer = window.setInterval(refresh, 4000)
+    const onOnline = () => {
+      setIsOnline(true)
+      void refreshNow()
+    }
+    const onOffline = () => {
+      setIsOnline(false)
+      setSyncDegraded(true)
+    }
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    void poll()
+    const timer = window.setInterval(poll, 4000)
     return () => {
       active = false
       window.clearInterval(timer)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
     }
-  }, [updateSnapshot])
+  }, [refreshNow])
 
   const send = async (command: CloudCommand) => {
     if (!cloud || sending.current) return
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsOnline(false)
+      setSyncDegraded(true)
+      setRetrying(true)
+      dispatch({ error: 'Offline — write queued for safe idempotent retry once connection returns.' })
+      return
+    }
     sending.current = true
     setBusy(true)
     try {
       const result = await cloud.send(command)
       updateSnapshot(result.snapshot)
-      if (result.code !== 'RETRY') pending.current = null
+      if (result.code !== 'RETRY') setPendingCommand(null)
       setRetrying(result.code === 'RETRY')
       dispatch({ error: command.action === 'acceptSplit' && result.code === 'CONFLICT'
         ? 'The plan changed. Refresh the split plan before accepting.'
         : result.message })
       if (result.ok) notify(ACTION_TOAST[command.action], 'success')
     } catch {
+      setSyncDegraded(true)
       setRetrying(true)
-      dispatch({ error: 'The outcome is unknown. Retry to check the same action.' })
+      dispatch({ error: 'The outcome is unknown. Retry to reconcile the same action.' })
     } finally {
       sending.current = false
       setBusy(false)
@@ -182,7 +273,7 @@ function App({ signOut }: { signOut?: () => void }) {
   const submitCloud = (intent: CloudIntent) => {
     if (!cloud || pending.current || sending.current) return
     const command = { ...intent, operationId: crypto.randomUUID() }
-    pending.current = command
+    setPendingCommand(command)
     void send(command)
   }
 
@@ -339,6 +430,17 @@ function App({ signOut }: { signOut?: () => void }) {
     submitCloud({ action: 'repackBundle', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId, splitQuantity })
   }
 
+  const expireReservation = () => {
+    if (!snapshot || !route) return
+    const targetBundleId = route.deliveryBundleId ?? route.bundleId
+    submitCloud({ action: 'expireReservation', version: snapshot.version, bundleId: targetBundleId, shelterId: route.shelterId })
+  }
+
+  const syncNow = () => {
+    if (pending.current) void send(pending.current)
+    else void refreshNow()
+  }
+
   const retry = () => {
     if (pending.current) void send(pending.current)
   }
@@ -374,6 +476,10 @@ function App({ signOut }: { signOut?: () => void }) {
             route={route}
             busy={busy}
             retrying={retrying}
+            isOnline={isOnline}
+            syncDegraded={syncDegraded}
+            lastSyncedAt={lastSyncedAt}
+            pendingAction={pendingAction}
             onAct={act}
             onSelectRoute={(nextBundleId, nextShelterId) => {
               setSelectedRoute({ bundleId: nextBundleId, shelterId: nextShelterId })
@@ -392,6 +498,8 @@ function App({ signOut }: { signOut?: () => void }) {
             onOverridePriority={overridePriority}
             onRouteToBuffer={routeToBuffer}
             onRepackBundle={repackBundle}
+            onExpireReservation={expireReservation}
+            onSyncNow={syncNow}
             onRetry={retry}
             onReset={reset}
             onOpenCommand={() => setCommandOpen(true)}

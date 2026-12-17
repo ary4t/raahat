@@ -5,11 +5,14 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Clock,
   Download,
   Package,
+  RefreshCw,
   RotateCcw,
   ShieldCheck,
   Terminal,
+  WifiOff,
   Zap,
 } from 'lucide-react'
 import {
@@ -107,6 +110,15 @@ const timeFormat = new Intl.DateTimeFormat('en-IN', {
   timeZone: 'Asia/Kolkata',
 })
 
+function formatSyncAge(savedAt: number | null | undefined, nowMs: number) {
+  if (!savedAt) return 'Not synced yet'
+  const diffSec = Math.max(0, Math.floor((nowMs - savedAt) / 1000))
+  if (diffSec < 15) return 'Last synced just now'
+  if (diffSec < 60) return `Last synced ${diffSec}s ago`
+  const mins = Math.floor(diffSec / 60)
+  return `Last synced ${mins}m ago`
+}
+
 interface HeroStageProps {
   state: DemoState
   error: string
@@ -115,6 +127,10 @@ interface HeroStageProps {
   route?: DispatchRoute
   busy: boolean
   retrying: boolean
+  isOnline?: boolean
+  syncDegraded?: boolean
+  lastSyncedAt?: number | null
+  pendingAction?: string | null
   onAct: (action: Action) => void
   onSelectRoute: (bundleId: string, shelterId: string) => void
   onReviseRequest: (quantity: number, urgency?: Urgency) => void
@@ -130,6 +146,8 @@ interface HeroStageProps {
   onOverridePriority?: (bundleId: string, shelterId: string) => void
   onRouteToBuffer?: () => void
   onRepackBundle?: (splitQuantity: number) => void
+  onExpireReservation?: () => void
+  onSyncNow?: () => void
   onRetry: () => void
   onReset: () => void
   onOpenCommand: () => void
@@ -144,6 +162,10 @@ export function HeroStage({
   route,
   busy,
   retrying,
+  isOnline = true,
+  syncDegraded = false,
+  lastSyncedAt = null,
+  pendingAction = null,
   onAct,
   onSelectRoute,
   onReviseRequest,
@@ -159,6 +181,8 @@ export function HeroStage({
   onOverridePriority,
   onRouteToBuffer,
   onRepackBundle,
+  onExpireReservation,
+  onSyncNow,
   onRetry,
   onReset,
   onOpenCommand,
@@ -174,7 +198,13 @@ export function HeroStage({
   const [reqQty, setReqQty] = useState<number>(20)
   const [reqUrgency, setReqUrgency] = useState<Urgency>('NORMAL')
   const [burstKey, setBurstKey] = useState(0)
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const reduced = useReducedMotion()
+
+  useEffect(() => {
+    const ticker = window.setInterval(() => setNowMs(Date.now()), 10_000)
+    return () => window.clearInterval(ticker)
+  }, [])
 
   const { bundle, request, events } = state
   const totals = counts(state)
@@ -393,14 +423,14 @@ export function HeroStage({
         </div>
 
         {/* Clean Interactive Product Stage */}
-        <div id="dispatch" className="relative mt-12 scroll-mt-24 sm:mt-14">
+        <div id="dispatch" className="relative mt-12 min-w-0 scroll-mt-24 sm:mt-14">
           <motion.div
             initial={reduced ? false : { opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ ...GENTLE_REVEAL, delay: 0.22 }}
-            className="rounded-[20px] bg-[var(--surface-container-low)] p-2 shadow-[var(--shadow-stage)]"
+            className="min-w-0 rounded-[20px] bg-[var(--surface-container-low)] p-1.5 shadow-[var(--shadow-stage)] sm:p-2"
           >
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-t-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-4 py-2.5">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 rounded-t-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 py-2.5 sm:gap-3 sm:px-4">
               <div className="flex items-center gap-2.5">
                 <span className="h-2.5 w-2.5 rounded-full bg-[#FF5F56]" />
                 <span className="h-2.5 w-2.5 rounded-full bg-[#FFBD2E]" />
@@ -409,7 +439,7 @@ export function HeroStage({
               </div>
 
               <div
-                className="mask-fade-x flex max-w-full items-center gap-1 overflow-x-auto px-1 pb-0.5"
+                className="mask-fade-x flex w-full min-w-0 max-w-full items-center gap-1 overflow-x-auto px-1 pb-0.5 sm:w-auto"
                 role="tablist"
                 aria-label="Dispatch views (press 1 to 3)"
                 onKeyDown={handleTabKeyDown}
@@ -471,7 +501,7 @@ export function HeroStage({
               </div>
             </div>
 
-            <div className="mt-2 min-h-[450px] rounded-b-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-5 sm:p-6">
+            <div className="mt-2 min-h-[450px] min-w-0 rounded-b-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3.5 sm:p-6">
               <AnimatePresence mode="wait">
                 {activeTab === 'Live Dispatch' && (
                   <motion.div
@@ -480,31 +510,82 @@ export function HeroStage({
                     animate={{ opacity: 1, y: 0 }}
                     exit={reduced ? undefined : { opacity: 0, y: -4 }}
                     transition={SNAP_SPRING}
-                    className="space-y-5"
+                    className="min-w-0 space-y-5"
                   >
+                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[12px] font-mono tabular-nums text-[var(--ink-secondary)]">
+                      <span className="inline-flex items-center gap-1.5">
+                        {!isOnline || syncDegraded ? (
+                          <WifiOff className="h-3.5 w-3.5 text-[var(--accent-coral)]" strokeWidth={1.75} />
+                        ) : (
+                          <Clock className="h-3.5 w-3.5 text-[var(--primary)]" strokeWidth={1.75} />
+                        )}
+                        {cloudMode ? formatSyncAge(lastSyncedAt, nowMs) : 'Local interactive engine · Instant'}
+                      </span>
+                      {cloudMode && onSyncNow && (
+                        <button
+                          type="button"
+                          onClick={onSyncNow}
+                          disabled={busy}
+                          className="inline-flex min-h-[28px] items-center gap-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+                          Sync now
+                        </button>
+                      )}
+                    </div>
+
+                    {cloudMode && (!isOnline || syncDegraded || retrying || pendingAction != null) && (
+                      <div
+                        role="status"
+                        aria-live="polite"
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--border-strong)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[13.5px] text-[var(--ink-primary)]"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="font-semibold">
+                            {!isOnline || syncDegraded
+                              ? `Offline — showing last synced plan (${shelterName}, ${bundle ? `${bundle.quantity} ${itemShortName(bundle.item)}` : 'standby'}).`
+                              : `Action (${pendingAction ?? 'command'}) awaiting confirmation.`}
+                          </div>
+                          <div className="text-[12.5px] text-[var(--ink-secondary)]">
+                            Conflicting controls stay locked until connection and reconciliation confirm.
+                          </div>
+                        </div>
+                        {onSyncNow && (
+                          <button
+                            type="button"
+                            onClick={onSyncNow}
+                            disabled={busy}
+                            className="min-h-[36px] rounded-[7px] bg-[var(--primary)] px-3 py-1.5 font-mono text-[12px] font-semibold text-[var(--on-primary)] cursor-pointer"
+                          >
+                            {pendingAction || retrying ? 'Retry & reconcile' : 'Check connection'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
                     {route && snapshot && (
-                      <div className="grid gap-3 sm:grid-cols-2">
-                        <label className="grid gap-1 text-sm font-semibold">
+                      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                        <label className="grid min-w-0 gap-1 text-sm font-semibold">
                           Pickup bundle
                           <select
                             id="dispatch-bundle-select"
                             name="bundleId"
                             value={bundleId}
                             onChange={event => onSelectRoute(event.target.value, route.shelterId)}
-                            className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-sm"
+                            className="min-h-[44px] w-full min-w-0 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-sm"
                           >
                             {[...new Set(snapshot.routes.filter(item => item.shelterId === route.shelterId)
                               .map(item => item.bundleId))].map(id => <option key={id} value={id}>{id}</option>)}
                           </select>
                         </label>
-                        <label className="grid gap-1 text-sm font-semibold">
+                        <label className="grid min-w-0 gap-1 text-sm font-semibold">
                           Shelter
                           <select
                             id="dispatch-shelter-select"
                             name="shelterId"
                             value={route.shelterId}
                             onChange={event => onSelectRoute(bundleId, event.target.value)}
-                            className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-sm"
+                            className="min-h-[44px] w-full min-w-0 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-sm"
                           >
                             {snapshot.shelters.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
                           </select>
@@ -647,7 +728,7 @@ export function HeroStage({
                         </div>
                       </nav>
 
-                      <div className="relative rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-5 sm:p-6 text-left">
+                      <div className="relative min-w-0 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3.5 sm:p-6 text-left">
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
                           <span className="type-eyebrow text-[var(--ink-tertiary)]">{role ?? 'Dispatch'}</span>
                           <span className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-2.5 py-0.5 font-mono text-[12px] font-semibold text-[var(--primary)]">
@@ -672,7 +753,7 @@ export function HeroStage({
                           </div>
                         )}
                         <fieldset
-                          disabled={Boolean(cloudMode && (!route || busy || retrying))}
+                          disabled={Boolean(cloudMode && (!route || busy || retrying || !isOnline || syncDegraded || pendingAction != null))}
                           className="mt-4 border-0 p-0 min-w-0"
                         >
                           <AnimatePresence mode="wait">
@@ -829,8 +910,22 @@ export function HeroStage({
                                       />
                                     )}
                                     {bundle.status === 'reserved' && (
-                                      <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
-                                        {cloudMode ? 'Claimed by a volunteer.' : 'Claimed by Arya. Awaiting pickup confirmation.'}
+                                      <div className="space-y-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                        <p>
+                                          {cloudMode ? 'Claimed by a volunteer.' : 'Claimed by Arya. Awaiting pickup confirmation.'}
+                                          {route?.claimExpiresAt && (
+                                            <span className="ml-1.5 font-mono text-[12px] text-[var(--ink-secondary)] tabular-nums">
+                                              {route.reservationExpired || Date.parse(route.claimExpiresAt) <= nowMs
+                                                ? '· 45m pickup hold expired'
+                                                : `· ${Math.min(45, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m left`}
+                                            </span>
+                                          )}
+                                        </p>
+                                        {cloudMode && (route?.reservationExpired || (route?.claimExpiresAt && Date.parse(route.claimExpiresAt) <= nowMs)) && onExpireReservation && (
+                                          <MagneticButton disabled={busy || retrying} onClick={onExpireReservation} variant="secondary" className="!min-h-[40px]">
+                                            Release expired reservation
+                                          </MagneticButton>
+                                        )}
                                       </div>
                                     )}
                                     {cloudMode && orphanSurplus > 0 && (
@@ -1251,6 +1346,13 @@ export function HeroStage({
                                   <div className="space-y-4">
                                     <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
                                       Bundle claimed. Confirm pickup once all {bundle.quantity} {itemShortName(bundle.item)} are in your custody, or release if delayed.
+                                      {route?.claimExpiresAt && (
+                                        <span className="mt-1 block font-mono text-[12px] text-[var(--ink-tertiary)] tabular-nums">
+                                          {route.reservationExpired || Date.parse(route.claimExpiresAt) <= nowMs
+                                            ? '45-minute reservation window expired — release or re-claim once available.'
+                                            : `45-minute pickup hold · ${Math.min(45, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m remaining before auto-release eligibility`}
+                                        </span>
+                                      )}
                                     </p>
                                     <div className="relative flex flex-wrap gap-2">
                                       <MicroBurst triggerKey={burstKey} />
@@ -1260,14 +1362,33 @@ export function HeroStage({
                                       <MagneticButton onClick={() => triggerAct({ type: 'release' })} variant="secondary" className="!min-h-[44px]">
                                         Release claim
                                       </MagneticButton>
+                                      {cloudMode && (route?.reservationExpired || (route?.claimExpiresAt && Date.parse(route.claimExpiresAt) <= nowMs)) && onExpireReservation && (
+                                        <MagneticButton onClick={onExpireReservation} variant="secondary" className="!min-h-[44px]">
+                                          Release expired hold
+                                        </MagneticButton>
+                                      )}
                                     </div>
                                   </div>
                                 )}
 
                                 {bundle?.status === 'reserved' && cloudMode && !route?.assignedToMe && (
-                                  <p className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
-                                    Another volunteer holds this assignment.
-                                  </p>
+                                  <div className="space-y-2.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                    <p>
+                                      Another volunteer holds this assignment.
+                                      {route?.claimExpiresAt && (
+                                        <span className="ml-1.5 font-mono text-[12px] text-[var(--ink-secondary)] tabular-nums">
+                                          {route.reservationExpired || Date.parse(route.claimExpiresAt) <= nowMs
+                                            ? '· 45m pickup hold expired'
+                                            : `· ${Math.min(45, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m hold left`}
+                                        </span>
+                                      )}
+                                    </p>
+                                    {(route?.reservationExpired || (route?.claimExpiresAt && Date.parse(route.claimExpiresAt) <= nowMs)) && onExpireReservation && (
+                                      <MagneticButton disabled={busy || retrying} onClick={onExpireReservation} variant="secondary" className="!min-h-[40px]">
+                                        Release expired reservation
+                                      </MagneticButton>
+                                    )}
+                                  </div>
                                 )}
 
                                 {bundle?.status === 'in transit' && (
@@ -1276,6 +1397,9 @@ export function HeroStage({
                                       {cloudMode && !route?.assignedToMe
                                         ? 'Another volunteer is carrying this bundle.'
                                         : `Carrying ${bundle.quantity} ${itemShortName(bundle.item)}.`}
+                                      <span className="mt-0.5 block font-mono text-[11.5px] text-[var(--ink-tertiary)]">
+                                        In volunteer custody · Exempt from 45m reservation expiry timer
+                                      </span>
                                     </p>
                                     {route?.assignedToMe && surplus > 0 && !isSplitDelivery && snapshot && orphanSurplus === 0 && (
                                       <SplitControls

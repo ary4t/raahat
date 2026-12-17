@@ -13,15 +13,18 @@ export const shelters = [
 type RootBundleId = typeof points[number]['id']
 export type ShelterId = typeof shelters[number]['id']
 type SplitBundleId = `${RootBundleId}-${ShelterId}`
-export type BundleId = RootBundleId | SplitBundleId
-export type CommandName = Action['type'] | 'reviseRequest' | 'acceptSplit'
+type RelayBundleId = `${RootBundleId}-RELAY`
+export type BundleId = RootBundleId | SplitBundleId | RelayBundleId
+export type CommandName = Action['type'] | 'reviseRequest' | 'acceptSplit' | 'requestRelay' | 'confirmRelay' | 'refuseRelay'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
+export type RelayStatus = 'requested' | 'refused' | 'stored'
 
 const splitBundleId = (bundleId: RootBundleId, shelterId: ShelterId): SplitBundleId => `${bundleId}-${shelterId}`
+const relayBundleId = (bundleId: RootBundleId): RelayBundleId => `${bundleId}-RELAY`
 const bundleIds: readonly BundleId[] = points.flatMap(({ id }) => [
-  id, ...shelters.map(shelter => splitBundleId(id, shelter.id)),
+  id, ...shelters.map(shelter => splitBundleId(id, shelter.id)), relayBundleId(id),
 ])
 
 type Bundle = NonNullable<DemoState['bundle']> & {
@@ -29,7 +32,9 @@ type Bundle = NonNullable<DemoState['bundle']> & {
   owner: string | null
   claimVersion?: number
   parentId?: RootBundleId
-  childIds?: [SplitBundleId, SplitBundleId]
+  childIds?: [SplitBundleId, SplitBundleId | RelayBundleId]
+  heldAtShelterId?: ShelterId
+  relayStatus?: RelayStatus
 }
 
 export interface Ledger {
@@ -85,10 +90,13 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
     case 'register': return caller.groups.includes('Coordinator')
     case 'request':
     case 'reviseRequest':
+    case 'confirmRelay':
+    case 'refuseRelay':
     case 'receive': return manages(caller, shelterId)
     case 'claim':
     case 'release':
     case 'pickup':
+    case 'requestRelay':
     case 'acceptSplit': return caller.groups.includes('Volunteer')
     default: return false
   }
@@ -135,11 +143,23 @@ function retainedQuantities(ledger: Ledger, shelterId: ShelterId) {
 
 function routeFor(ledger: Ledger, caller: Identity, bundleId: RootBundleId, shelterId: ShelterId) {
   const parent = ledger.bundles[bundleId]
-  const deliveryId = parent?.childIds ? splitBundleId(bundleId, shelterId) : bundleId
+  const splitId = splitBundleId(bundleId, shelterId)
+  const relayId = relayBundleId(bundleId)
+  const deliveryId = parent?.childIds
+    ? ledger.bundles[splitId]
+      ? splitId
+      : parent.childIds.includes(relayId)
+        ? relayId
+        : splitId
+    : bundleId
   const record = ledger.bundles[deliveryId]
   const visible = record && (!record.shelterId || record.shelterId === shelterId)
   const demand = demandFor(ledger, shelterId)
   const retained = visible && record.status === 'in transit' ? retainedQuantities(ledger, shelterId)[deliveryId] : undefined
+  const relayHeld = activeBundles(ledger).find(({ id, bundle }) =>
+    bundle.heldAtShelterId === shelterId
+    && (bundle.status === 'available' || bundle.status === 'reserved')
+    && (id === relayId || bundle.parentId === bundleId))
   const state: DemoState = {
     bundle: visible ? { item: record.item, quantity: record.quantity, status: record.status } : null,
     request: ledger.requests[shelterId] ?? null,
@@ -156,6 +176,11 @@ function routeFor(ledger: Ledger, caller: Identity, bundleId: RootBundleId, shel
     demand,
     overcommitted: Math.max(0, demand.received + demand.incoming - demand.requested),
     surplusInTransit: retained === undefined || !record ? 0 : record.quantity - retained,
+    heldAtShelterId: visible && (record.status === 'available' || record.status === 'reserved')
+      ? record.heldAtShelterId ?? null
+      : null,
+    relayStatus: visible ? (record.relayStatus ?? parent?.relayStatus ?? null) : (parent?.relayStatus ?? null),
+    relayHeldQuantity: relayHeld ? relayHeld.bundle.quantity : 0,
     assignedToMe: Boolean(visible && record.owner === caller.sub),
     bundleAtAnotherShelter: Boolean(!visible && record && (caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer'))),
   }
@@ -209,14 +234,26 @@ function reviseRequest(ledger: Ledger, shelterId: ShelterId, requestedTotal: num
     }],
   }
   const retained = retainedQuantities(next, shelterId)
-  for (const { id } of points) {
-    const bundle = next.bundles[id]
-    if (bundle?.status !== 'reserved' || retained[id] !== 0) continue
-    next.bundles[id] = { item: bundle.item, quantity: bundle.quantity, status: 'available', owner: null, shelterId: null }
-    next.events.push({
-      bundleId: id, shelterId,
-      event: { actor: 'Shelter manager', label: 'Reservation released after the shelter request changed', at },
-    })
+  for (const { id, bundle } of activeBundles(next)) {
+    if (bundle.shelterId === shelterId && bundle.status === 'reserved' && retained[id] === 0) {
+      next.bundles[id] = {
+        item: bundle.item,
+        quantity: bundle.quantity,
+        status: 'available',
+        owner: null,
+        shelterId: null,
+        ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
+        ...(bundle.heldAtShelterId ? { heldAtShelterId: bundle.heldAtShelterId } : {}),
+      }
+      next.events.push({
+        bundleId: id, shelterId,
+        event: { actor: 'Shelter manager', label: 'Reservation released after the shelter request changed', at },
+      })
+    } else if (bundle.shelterId === shelterId && bundle.status === 'in transit' && bundle.relayStatus
+      && retained[id] !== undefined && bundle.quantity - retained[id] <= 0) {
+      const { relayStatus: _cleared, ...rest } = bundle
+      next.bundles[id] = rest
+    }
   }
   if (next.events.length > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
   return { ok: true, ledger: next }
@@ -307,6 +344,125 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
   }
 }
 
+function requestRelay(ledger: Ledger, caller: Identity, target: Target, at: string): Result {
+  const root = points.find(point => point.id === target.bundleId)
+  const bundle = ledger.bundles[target.bundleId]
+  if (!root || !bundle || bundle.childIds || bundle.shelterId !== target.shelterId || bundle.status !== 'in transit') {
+    return reject('INVALID_TRANSITION', 'Select an unsplit bundle in transit to this shelter.')
+  }
+  if (bundle.owner !== caller.sub) return reject('FORBIDDEN', 'Only the assigned volunteer can request a relay.')
+  if (bundle.relayStatus === 'requested') {
+    return reject('INVALID_TRANSITION', 'Relay storage is already awaiting review at this shelter.')
+  }
+  const sourceQuantity = retainedQuantities(ledger, target.shelterId)[root.id] ?? 0
+  const surplus = bundle.quantity - sourceQuantity
+  if (sourceQuantity <= 0 || surplus <= 0) {
+    return reject('INVALID_TRANSITION', 'A relay requires retained shelter demand and surplus stock in transit.')
+  }
+  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [root.id]: { ...bundle, relayStatus: 'requested' },
+      },
+      requests: ledger.requests,
+      events: [...ledger.events, {
+        bundleId: root.id,
+        shelterId: target.shelterId,
+        event: { actor: 'Volunteer', label: `Relay requested: ${sourceQuantity} for shelter + ${surplus} temporary storage`, at },
+      }],
+    },
+  }
+}
+
+function confirmRelay(ledger: Ledger, target: Target, at: string): Result {
+  const root = points.find(point => point.id === target.bundleId)
+  const bundle = ledger.bundles[target.bundleId]
+  if (!root || !bundle || bundle.childIds || bundle.shelterId !== target.shelterId
+    || bundle.status !== 'in transit' || bundle.relayStatus !== 'requested') {
+    return reject('INVALID_TRANSITION', 'No relay storage request is waiting at this shelter.')
+  }
+  const sourceQuantity = retainedQuantities(ledger, target.shelterId)[root.id] ?? 0
+  const surplus = bundle.quantity - sourceQuantity
+  if (sourceQuantity <= 0 || surplus <= 0) {
+    return reject('INVALID_TRANSITION', 'Relay quantities changed. Review demand before confirming storage.')
+  }
+  if (ledger.events.length + 2 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+
+  const sourceId = splitBundleId(root.id, target.shelterId)
+  const relayId = relayBundleId(root.id)
+  const shelterName = shelters.find(item => item.id === target.shelterId)?.name ?? target.shelterId
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [root.id]: { ...bundle, childIds: [sourceId, relayId], relayStatus: 'stored' },
+        [sourceId]: {
+          item: bundle.item,
+          quantity: sourceQuantity,
+          shelterId: target.shelterId,
+          owner: null,
+          status: 'delivered',
+          parentId: root.id,
+        },
+        [relayId]: {
+          item: bundle.item,
+          quantity: surplus,
+          shelterId: null,
+          owner: null,
+          status: 'available',
+          parentId: root.id,
+          heldAtShelterId: target.shelterId,
+        },
+      },
+      requests: ledger.requests,
+      events: [
+        ...ledger.events,
+        {
+          bundleId: sourceId,
+          shelterId: target.shelterId,
+          event: { actor: 'Shelter manager', label: `Relay confirmed: ${sourceQuantity} received at shelter`, at },
+        },
+        {
+          bundleId: relayId,
+          event: { actor: 'Shelter manager', label: `Transferable relay stock: ${surplus} held at ${shelterName}`, at },
+        },
+      ],
+    },
+  }
+}
+
+function refuseRelay(ledger: Ledger, target: Target, at: string): Result {
+  const root = points.find(point => point.id === target.bundleId)
+  const bundle = ledger.bundles[target.bundleId]
+  if (!root || !bundle || bundle.childIds || bundle.shelterId !== target.shelterId
+    || bundle.status !== 'in transit' || bundle.relayStatus !== 'requested') {
+    return reject('INVALID_TRANSITION', 'No relay storage request is waiting at this shelter.')
+  }
+  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [root.id]: { ...bundle, relayStatus: 'refused' },
+      },
+      requests: ledger.requests,
+      events: [...ledger.events, {
+        bundleId: root.id,
+        shelterId: target.shelterId,
+        event: { actor: 'Shelter manager', label: 'Temporary storage declined; surplus kept in volunteer custody', at },
+      }],
+    },
+  }
+}
+
 export function applyCommand(
   ledger: Ledger, caller: Identity, action: CommandName, target: Target, at: string,
   requestedTotal?: number | null, destinationShelterId?: ShelterId,
@@ -318,6 +474,9 @@ export function applyCommand(
     if (!destinationShelterId) return reject('INVALID_INPUT', 'Choose the destination from the split preview.')
     return acceptSplit(ledger, caller, target, destinationShelterId, at)
   }
+  if (action === 'requestRelay') return requestRelay(ledger, caller, target, at)
+  if (action === 'confirmRelay') return confirmRelay(ledger, target, at)
+  if (action === 'refuseRelay') return refuseRelay(ledger, target, at)
 
   const bundle = ledger.bundles[bundleId]
   const requestOnly = action === 'request'
@@ -325,7 +484,7 @@ export function applyCommand(
   if (!requestOnly && !stockOnly && bundle?.childIds) {
     return reject('INVALID_TRANSITION', 'This bundle was split. Select its delivery bundle.')
   }
-  if (action !== 'receive' && !points.some(({ id }) => id === bundleId)) {
+  if ((requestOnly || stockOnly) && !points.some(({ id }) => id === bundleId)) {
     return reject('INVALID_TRANSITION', 'This action requires an original bundle.')
   }
   if (!requestOnly && !stockOnly && bundle?.shelterId && bundle.shelterId !== shelterId) {
@@ -336,11 +495,45 @@ export function applyCommand(
   if ((action === 'pickup' || action === 'release') && bundle?.owner !== caller.sub) {
     return reject('FORBIDDEN', 'Only the assigned volunteer can do this.')
   }
+  if (action === 'claim' && bundle?.heldAtShelterId === shelterId) {
+    return reject('INVALID_TRANSITION', 'This transferable stock is already stored at this shelter.')
+  }
   if (action === 'receive' && bundle?.status === 'in transit'
     && (retainedQuantities(ledger, shelterId)[bundleId] ?? 0) < bundle.quantity) {
     return reject('INVALID_TRANSITION', 'Review the revised delivery quantity before recording receipt.')
   }
   if (ledger.events.length >= 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+
+  if (action === 'pickup' && bundle?.status === 'reserved') {
+    const req = ledger.requests[shelterId]
+    const retained = retainedQuantities(ledger, shelterId)[bundleId] ?? 0
+    if (!req || req.item !== bundle.item || retained < bundle.quantity) {
+      return {
+        ok: true,
+        ledger: {
+          version: ledger.version + 1,
+          bundles: {
+            ...ledger.bundles,
+            [bundleId]: {
+              item: bundle.item,
+              quantity: bundle.quantity,
+              status: 'available',
+              owner: null,
+              shelterId: null,
+              ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
+              ...(bundle.heldAtShelterId ? { heldAtShelterId: bundle.heldAtShelterId } : {}),
+            },
+          },
+          requests: ledger.requests,
+          events: [...ledger.events, {
+            bundleId,
+            shelterId,
+            event: { actor: 'Volunteer', label: 'Claim released at pickup because destination demand no longer fits', at },
+          }],
+        },
+      }
+    }
+  }
 
   const state: DemoState = {
     ...initialState,
@@ -370,6 +563,9 @@ export function applyCommand(
           ...savedBundle,
           ...(savedBundle.status !== 'available' && claimVersion !== undefined ? { claimVersion } : {}),
           ...(bundle?.parentId ? { parentId: bundle.parentId } : {}),
+          ...(bundle?.heldAtShelterId && (savedBundle.status === 'available' || savedBundle.status === 'reserved')
+            ? { heldAtShelterId: bundle.heldAtShelterId }
+            : {}),
           owner: action === 'claim' ? caller.sub : action === 'release' ? null : bundle?.owner ?? null,
           shelterId: savedBundle.status === 'available' ? null : shelterId,
         },

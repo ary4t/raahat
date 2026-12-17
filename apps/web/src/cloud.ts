@@ -23,6 +23,9 @@ export interface DispatchRoute {
   surplusInTransit: number
   assignedToMe: boolean
   bundleAtAnotherShelter: boolean
+  heldAtShelterId?: string | null
+  relayStatus?: 'requested' | 'refused' | 'stored' | null
+  relayHeldQuantity?: number
 }
 
 export interface SplitPlan {
@@ -42,6 +45,7 @@ export type CloudIntent = {
   | { action: Action['type'] }
   | { action: 'reviseRequest'; requestedTotal: number }
   | { action: 'acceptSplit'; destinationShelterId: string }
+  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' }
 )
 
 export type CloudCommand = CloudIntent & { operationId: string }

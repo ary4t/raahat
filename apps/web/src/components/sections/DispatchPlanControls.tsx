@@ -67,13 +67,28 @@ export function ReviseRequestForm({ current, received, blocked, itemLabel = 'sup
   )
 }
 
-export function SplitControls({ version, blocked, itemLabel = 'supplies', shelterName, onPreview, onAccept }: {
+export function SplitControls({
+  version,
+  blocked,
+  itemLabel = 'supplies',
+  surplus = 0,
+  shelterLabel = 'current shelter',
+  relayStatus = null,
+  shelterName,
+  onPreview,
+  onAccept,
+  onRequestRelay,
+}: {
   version: number
   blocked: boolean
   itemLabel?: string
+  surplus?: number
+  shelterLabel?: string
+  relayStatus?: 'requested' | 'refused' | 'stored' | null
   shelterName: (id: string) => string
   onPreview: () => Promise<SplitPreviewResult>
   onAccept: (plan: SplitPlan) => void
+  onRequestRelay?: () => void
 }) {
   const [plan, setPlan] = useState<SplitPlan | null>(null)
   const [loading, setLoading] = useState(false)
@@ -112,15 +127,67 @@ export function SplitControls({ version, blocked, itemLabel = 'supplies', shelte
       )}
       {stale && <p role="status" className="text-sm">The ledger changed. Refresh the split plan before accepting.</p>}
       {message && <p role="alert" className="text-sm text-[var(--error-ink)]">{message}</p>}
-      {plan && !stale ? (
-        <MagneticButton disabled={blocked} onClick={() => onAccept(plan)} variant="primary" className="!min-h-[44px]">
-          Accept split
-        </MagneticButton>
-      ) : (
-        <MagneticButton disabled={blocked || loading} onClick={() => void preview()} variant="primary" className="!min-h-[44px]">
-          {loading ? 'Loading split…' : stale || message ? 'Refresh split plan' : 'Preview split'}
-        </MagneticButton>
+      {relayStatus === 'requested' && (
+        <p role="status" className="rounded-[8px] bg-[var(--tint-sky)] px-3 py-2 text-sm text-[var(--ink-primary)]">
+          Relay requested: waiting for {shelterLabel} manager to accept holding {surplus} {itemLabel} (or accept a direct split below).
+        </p>
       )}
+      {relayStatus === 'refused' && (
+        <p role="status" className="rounded-[8px] bg-[var(--tint-amber)] px-3 py-2 text-sm text-[var(--ink-primary)]">
+          {shelterLabel} declined extra storage. Keep all {itemLabel} in your custody, use Direct Split, or contact the coordinator.
+        </p>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {plan && !stale ? (
+          <MagneticButton disabled={blocked} onClick={() => onAccept(plan)} variant="primary" className="!min-h-[44px]">
+            Accept split
+          </MagneticButton>
+        ) : (
+          <MagneticButton disabled={blocked || loading} onClick={() => void preview()} variant="primary" className="!min-h-[44px]">
+            {loading ? 'Loading split…' : stale || message ? 'Refresh split plan' : 'Preview split'}
+          </MagneticButton>
+        )}
+        {onRequestRelay && surplus > 0 && relayStatus !== 'requested' && (
+          <MagneticButton disabled={blocked} onClick={onRequestRelay} variant="secondary" className="!min-h-[44px]">
+            Request relay via {shelterLabel}
+          </MagneticButton>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export function RelayStorageControls({
+  blocked,
+  retained,
+  surplus,
+  itemLabel = 'supplies',
+  shelterLabel,
+  onConfirm,
+  onRefuse,
+}: {
+  blocked: boolean
+  retained: number
+  surplus: number
+  itemLabel?: string
+  shelterLabel: string
+  onConfirm: () => void
+  onRefuse: () => void
+}) {
+  return (
+    <div role="region" aria-label="Relay storage review" className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] p-3.5">
+      <p className="text-sm font-medium text-[var(--ink-primary)]">
+        Volunteer requested a relay handoff at {shelterLabel}: record <strong>{retained} {itemLabel}</strong> against your request and hold{' '}
+        <strong>{surplus} transferable {itemLabel}</strong> for another volunteer.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <MagneticButton disabled={blocked} onClick={onConfirm} variant="primary" className="!min-h-[44px]">
+          Accept {retained} + store {surplus} for relay
+        </MagneticButton>
+        <MagneticButton disabled={blocked} onClick={onRefuse} variant="secondary" className="!min-h-[44px]">
+          Decline extra storage
+        </MagneticButton>
+      </div>
     </div>
   )
 }

@@ -68,6 +68,9 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   receive: 'Shelter receipt confirmed',
   reviseRequest: 'Shelter request updated',
   acceptSplit: 'Split accepted · Both deliveries are in transit',
+  requestRelay: 'Relay storage requested at original shelter',
+  confirmRelay: 'Shelter confirmed delivery and relay storage',
+  refuseRelay: 'Temporary storage declined · Stock stays in volunteer custody',
 }
 
 function App({ signOut }: { signOut?: () => void }) {
@@ -182,7 +185,9 @@ function App({ signOut }: { signOut?: () => void }) {
       return
     }
     if (!snapshot || !route) return
-    const targetBundleId = action.type === 'receive' ? route.deliveryBundleId : route.bundleId
+    const targetBundleId = action.type === 'register' || action.type === 'request'
+      ? route.bundleId
+      : (route.deliveryBundleId ?? route.bundleId)
     if (!targetBundleId) return
     submitCloud({
       action: action.type,
@@ -218,6 +223,21 @@ function App({ signOut }: { signOut?: () => void }) {
       shelterId: plan.sourceShelterId,
       destinationShelterId: plan.destinationShelterId,
     })
+  }
+
+  const requestRelay = () => {
+    if (!snapshot || !route) return
+    submitCloud({ action: 'requestRelay', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId })
+  }
+
+  const confirmRelay = () => {
+    if (!snapshot || !route) return
+    submitCloud({ action: 'confirmRelay', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId })
+  }
+
+  const refuseRelay = () => {
+    if (!snapshot || !route) return
+    submitCloud({ action: 'refuseRelay', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId })
   }
 
   const retry = () => {
@@ -263,6 +283,9 @@ function App({ signOut }: { signOut?: () => void }) {
             onReviseRequest={reviseRequest}
             onPreviewSplit={previewSplit}
             onAcceptSplit={acceptSplit}
+            onRequestRelay={requestRelay}
+            onConfirmRelay={confirmRelay}
+            onRefuseRelay={refuseRelay}
             onRetry={retry}
             onReset={reset}
             onOpenCommand={() => setCommandOpen(true)}

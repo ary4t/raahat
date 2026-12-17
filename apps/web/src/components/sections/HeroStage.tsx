@@ -20,7 +20,7 @@ import { InlineStickerBadge, MaskedWord, RotatingPowerWord } from '../ui/Kinetic
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 import { MicroBurst } from '../ui/MicroBurst.tsx'
 import { SvgUnderline } from '../ui/SvgUnderline.tsx'
-import { ReviseRequestForm, SplitControls } from './DispatchPlanControls.tsx'
+import { RelayStorageControls, ReviseRequestForm, SplitControls } from './DispatchPlanControls.tsx'
 
 type StageTab = 'Live Dispatch' | 'Field Ledger' | 'Custody Rules'
 type WorkspaceRole = 'Collection point' | 'Shelter' | 'Volunteer'
@@ -105,6 +105,9 @@ interface HeroStageProps {
   onReviseRequest: (quantity: number) => void
   onPreviewSplit: (bundleId: string, shelterId: string) => Promise<SplitPreviewResult>
   onAcceptSplit: (plan: SplitPlan) => void
+  onRequestRelay?: () => void
+  onConfirmRelay?: () => void
+  onRefuseRelay?: () => void
   onRetry: () => void
   onReset: () => void
   onOpenCommand: () => void
@@ -124,6 +127,9 @@ export function HeroStage({
   onReviseRequest,
   onPreviewSplit,
   onAcceptSplit,
+  onRequestRelay,
+  onConfirmRelay,
+  onRefuseRelay,
   onRetry,
   onReset,
   onOpenCommand,
@@ -149,6 +155,10 @@ export function HeroStage({
   const assignedElsewhere = Boolean(route?.bundleAtAnotherShelter)
   const surplus = route?.surplusInTransit ?? 0
   const isSplitDelivery = route?.deliveryBundleId != null && route.deliveryBundleId !== bundleId
+  const relayHeldQty = route?.relayHeldQuantity ?? 0
+  const heldAtShelterName = route?.heldAtShelterId
+    ? snapshot?.shelters.find(item => item.id === route.heldAtShelterId)?.name ?? `Shelter ${route.heldAtShelterId}`
+    : null
   const allowedRoles = WORKSPACE_ROLES.filter(({ role: workspace }) =>
     !cloudMode || (workspace === 'Collection point' ? snapshot?.canRegister
       : workspace === 'Volunteer' ? snapshot?.canVolunteer : shelter?.canManage))
@@ -580,10 +590,16 @@ export function HeroStage({
                           </span>
                         </div>
 
-                        {route && (route.overcommitted > 0 || surplus > 0) && (
+                        {route && (route.overcommitted > 0 || surplus > 0 || relayHeldQty > 0 || route.relayStatus === 'refused') && (
                           <div role="status" className="mt-3 space-y-1 rounded-[8px] bg-[var(--tint-amber)] p-3 text-sm">
                             {route.overcommitted > 0 && <p>{route.overcommitted} {itemShortName(bundle?.item)} committed beyond shelter demand.</p>}
                             {surplus > 0 && <p>{surplus} surplus {itemShortName(bundle?.item)} are still with the volunteer.</p>}
+                            {route.relayStatus === 'refused' && surplus > 0 && (
+                              <p>Temporary relay storage declined by {shelterName}. Surplus remains with volunteer for coordinator review or direct split.</p>
+                            )}
+                            {relayHeldQty > 0 && (
+                              <p>Holding {relayHeldQty} transferable {itemShortName(bundle?.item)} at {shelterName} for relay pickup.</p>
+                            )}
                           </div>
                         )}
                         <fieldset
@@ -865,6 +881,18 @@ export function HeroStage({
                                   </>
                                 )}
 
+                                {cloudMode && shelter?.canManage && bundle?.status === 'in transit'
+                                  && route?.relayStatus === 'requested' && surplus > 0 && onConfirmRelay && onRefuseRelay && (
+                                  <RelayStorageControls
+                                    blocked={busy || retrying}
+                                    retained={bundle.quantity - surplus}
+                                    surplus={surplus}
+                                    itemLabel={itemShortName(bundle.item)}
+                                    shelterLabel={shelterName}
+                                    onConfirm={onConfirmRelay}
+                                    onRefuse={onRefuseRelay}
+                                  />
+                                )}
                                 {cloudMode && shelter?.canManage && request && (
                                   <ReviseRequestForm
                                     key={`${shelter.id}-${demand.requested}`}
@@ -1006,10 +1034,11 @@ export function HeroStage({
                                   <div className="space-y-4">
                                     <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5 text-[14px]">
                                       <div className="font-semibold text-[var(--ink-primary)]">
-                                        Route: {cloudMode ? bundleId : 'Community collection point'} → {shelterName}
+                                        Route: {heldAtShelterName ? `${heldAtShelterName} (relay stock)` : cloudMode ? (route?.deliveryBundleId ?? bundleId) : 'Community collection point'} → {shelterName}
                                       </div>
                                       <div className="mt-1 text-[13px] text-[var(--ink-secondary)]">
-                                        Yard bundle: <strong>{bundle.quantity} {itemShortName(bundle.item)}</strong> · Shelter need:{' '}
+                                        {heldAtShelterName ? 'Relay bundle at shelter' : 'Yard bundle'}:{' '}
+                                        <strong>{bundle.quantity} {itemShortName(bundle.item)}</strong> · Shelter need:{' '}
                                         <strong>{demand.needed} {itemShortName(request.item)}</strong>
                                       </div>
                                     </div>
@@ -1090,9 +1119,13 @@ export function HeroStage({
                                         version={snapshot.version}
                                         blocked={busy || retrying}
                                         itemLabel={itemShortName(bundle?.item)}
+                                        surplus={surplus}
+                                        shelterLabel={shelterName}
+                                        relayStatus={route.relayStatus ?? null}
                                         shelterName={id => snapshot.shelters.find(item => item.id === id)?.name ?? id}
                                         onPreview={() => onPreviewSplit(route.bundleId, route.shelterId)}
                                         onAccept={onAcceptSplit}
+                                        onRequestRelay={onRequestRelay}
                                       />
                                     )}
                                     {canOpen('Shelter') && surplus === 0 && (

@@ -356,3 +356,86 @@ test('handler accepts Amplify Gen 2 top-level fieldName events as well as info.f
   })
   assert.equal(prev.code, 'INVALID_TRANSITION')
 })
+
+test('relay through shelter A transfers 15 surplus to shelter B with second volunteer and preserves all 20 units', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read } = client()
+  await prepareSplit(event)
+
+  // Only assigned volunteer can request relay; Shelter A cannot self-approve before request
+  assert.equal((await runCommand(event(volunteer2, 'requestRelay', 7))).code, 'FORBIDDEN')
+  assert.equal((await runCommand(event(managerA, 'confirmRelay', 7))).code, 'INVALID_TRANSITION')
+
+  assert.equal((await runCommand(event(volunteer1, 'requestRelay', 7))).code, 'OK')
+  assert.equal(route(await read(managerA)).relayStatus, 'requested')
+  // Volunteer cannot confirm storage; Shelter B cannot confirm Shelter A storage
+  assert.equal((await runCommand(event(volunteer1, 'confirmRelay', 8))).code, 'FORBIDDEN')
+  assert.equal((await runCommand(event(managerB, 'confirmRelay', 8))).code, 'FORBIDDEN')
+
+  // Shelter A accepts 5 for its request + 15 transferable storage; Volunteer 1 is released from custody
+  assert.equal((await runCommand(event(managerA, 'confirmRelay', 8))).code, 'OK')
+  const stored = await read(volunteer1)
+  assert.equal(route(stored).demand.received, 5)
+  assert.equal(route(stored).demand.needed, 0)
+  assert.equal(route(stored).assignedToMe, false)
+  assert.equal(route(stored).relayHeldQuantity, 15)
+
+  const relayViewB = route(await read(volunteer2), 'BR-001', 'B')
+  assert.equal(relayViewB.deliveryBundleId, 'BR-001-RELAY')
+  assert.equal(relayViewB.heldAtShelterId, 'A')
+  assert.deepEqual(relayViewB.state.bundle, { item: 'BLANKET', status: 'available', quantity: 15 })
+
+  // Two volunteers race to claim the 15 held at Shelter A; only one wins
+  table.waitForTwoClaims(9)
+  const [claim1, claim2] = await Promise.all([
+    runCommand(event(volunteer1, 'claim', 9, 'BR-001-RELAY', 'B')),
+    runCommand(event(volunteer2, 'claim', 9, 'BR-001-RELAY', 'B')),
+  ])
+  assert.deepEqual([claim1.code, claim2.code].sort(), ['CONFLICT', 'OK'])
+  const relayOwner = claim1.ok ? volunteer1 : volunteer2
+
+  // Reserved stock remains held at A until pickup is confirmed
+  assert.equal(route(await read(managerA)).relayHeldQuantity, 15)
+  assert.equal(route(await read(relayOwner), 'BR-001', 'B').state.bundle.status, 'reserved')
+  assert.equal(route(await read(relayOwner), 'BR-001', 'B').heldAtShelterId, 'A')
+
+  // Pickup moves relay stock into transit and clears storage at A
+  assert.equal((await runCommand(event(relayOwner, 'pickup', 10, 'BR-001-RELAY', 'B'))).code, 'OK')
+  assert.equal(route(await read(managerA)).relayHeldQuantity, 0)
+  assert.equal(route(await read(relayOwner), 'BR-001', 'B').state.bundle.status, 'in transit')
+
+  // Shelter B confirms receipt independently -> A=5, B=15, total=20
+  assert.equal((await runCommand(event(managerB, 'receive', 11, 'BR-001-RELAY', 'B'))).code, 'OK')
+  const done = await read(coordinator)
+  assert.deepEqual(route(done).demand, { requested: 5, incoming: 0, received: 5, needed: 0 })
+  assert.deepEqual(route(done, 'BR-001', 'B').demand, { requested: 18, incoming: 0, received: 15, needed: 3 })
+})
+
+test('shelter A refusal keeps surplus in volunteer custody and destination change releases relay reservation', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read, preview } = client()
+  await prepareSplit(event)
+
+  // Case 1: Shelter A declines temporary storage -> Volunteer 1 keeps 20 in transit; direct split still allowed
+  assert.equal((await runCommand(event(volunteer1, 'requestRelay', 7))).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'refuseRelay', 8))).code, 'OK')
+  const afterRefusal = await read(coordinator)
+  assert.equal(route(afterRefusal).relayStatus, 'refused')
+  assert.deepEqual(route(afterRefusal).state.bundle, { item: 'BLANKET', status: 'in transit', quantity: 20 })
+  assert.equal(route(afterRefusal).surplusInTransit, 15)
+  assert.equal((await preview()).code, 'OK')
+
+  // Case 2: If A accepts storage on a fresh relay request, reducing B below 15 releases relay claim back to A
+  assert.equal((await runCommand(event(volunteer1, 'requestRelay', 9))).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'confirmRelay', 10))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'claim', 11, 'BR-001-RELAY', 'B'))).code, 'OK')
+  assert.equal((await runCommand(event(managerB, 'reviseRequest', 12, 'BR-001', 'B', 10))).code, 'OK')
+
+  const afterBShrink = await read(volunteer2)
+  const releasedRoute = route(afterBShrink, 'BR-001', 'B')
+  assert.equal(releasedRoute.heldAtShelterId, 'A')
+  assert.deepEqual(releasedRoute.state.bundle, { item: 'BLANKET', status: 'available', quantity: 15 })
+  assert.equal(route(afterBShrink).relayHeldQuantity, 15)
+})

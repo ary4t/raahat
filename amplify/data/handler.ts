@@ -2,15 +2,17 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import type { Schema } from './resource'
 import {
-  applyCommand, canCommand, dispatchGroups, dispatchSnapshot, emptyLedger, findTarget, normalizeLedger,
-  type CommandName, type Identity, type Ledger, type StoredLedger,
+  applyCommand, canCommand, dispatchGroups, dispatchSnapshot, emptyLedger, findShelter, findTarget, normalizeLedger,
+  proposeSplit, type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
 } from '../../src/dispatch-ledger.ts'
 
 type Receipt = { fingerprint: string; run: StoredLedger }
 type QueryHandler = Schema['getRun']['functionHandler']
 type CommandHandler = Schema['runCommand']['functionHandler']
+type PreviewHandler = Schema['previewSplit']['functionHandler']
 type QueryEvent = Parameters<QueryHandler>[0]
 type CommandEvent = Parameters<CommandHandler>[0]
+type PreviewEvent = Parameters<PreviewHandler>[0]
 
 const table = process.env.RUN_TABLE!
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -31,12 +33,13 @@ async function readLedger() {
   return normalizeLedger(await read<StoredLedger>(runKey))
 }
 
-function response(ledger: Ledger, caller: Identity | null, code = 'OK', message = '') {
+function response(ledger: Ledger, caller: Identity | null, code = 'OK', message = '', plan: SplitPlan | null = null) {
   return {
     ok: code === 'OK',
     code,
     message,
     snapshot: JSON.stringify(dispatchSnapshot(ledger, caller)),
+    plan,
   }
 }
 
@@ -48,16 +51,36 @@ export const getRun = (async (event: QueryEvent) => {
   return response(await readLedger(), caller)
 }) satisfies QueryHandler
 
+export const previewSplit = (async (event: PreviewEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller?.groups.includes('Volunteer')) {
+    return response(emptyLedger, null, 'FORBIDDEN', 'Only the assigned volunteer can preview a split.')
+  }
+  const { bundleId, shelterId } = event.arguments
+  const target = findTarget(bundleId, shelterId)
+  const ledger = await readLedger()
+  if (!target) return response(ledger, caller, 'INVALID_INPUT', 'Choose a valid bundle and shelter.')
+  const result = proposeSplit(ledger, caller, target)
+  return result.ok
+    ? response(ledger, caller, 'OK', '', result.plan)
+    : response(ledger, caller, result.code, result.message)
+}) satisfies PreviewHandler
+
 export const runCommand = (async (event: CommandEvent) => {
   const caller = identityOf(event.identity)
-  const { operationId, action, version, bundleId, shelterId } = event.arguments
+  const { operationId, action, version, bundleId, shelterId, requestedTotal, destinationShelterId } = event.arguments
   const name = action as CommandName
   const target = findTarget(bundleId ?? 'BR-001', shelterId ?? 'A')
   if (!caller || !caller.groups.some(group => dispatchGroups.includes(group))) {
     return response(emptyLedger, null, 'FORBIDDEN', 'Sign in with an assigned demo role.')
   }
-  if (!target || !/^[a-zA-Z0-9-]{16,64}$/.test(operationId) || !Number.isSafeInteger(version) || version < 0) {
+  if (!target || !/^[a-zA-Z0-9-]{16,64}$/.test(operationId) || !Number.isSafeInteger(version) || version < 0
+    || (name !== 'reviseRequest' && requestedTotal != null)) {
     return response(await readLedger(), caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
+  }
+  const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId)
+  if (name === 'acceptSplit' ? !destination : destinationShelterId != null) {
+    return response(await readLedger(), caller, 'INVALID_INPUT', 'Use a valid destination when accepting a split.')
   }
   if (!canCommand(caller, name, target.shelterId)) {
     return response(await readLedger(), caller, 'FORBIDDEN', 'This action requires the assigned demo role.')
@@ -65,7 +88,10 @@ export const runCommand = (async (event: CommandEvent) => {
 
   const receiptKey = `COMMAND#${caller.sub}#${operationId}`
   const baseFingerprint = `${name}:${version}`
-  const fingerprint = `${baseFingerprint}:${target.bundleId}:${target.shelterId}`
+  const routeFingerprint = `${baseFingerprint}:${target.bundleId}:${target.shelterId}`
+  const fingerprint = name === 'reviseRequest' ? `${routeFingerprint}:${requestedTotal}`
+    : name === 'acceptSplit' ? `${routeFingerprint}:${destination}`
+    : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)
     if (!receipt) return undefined
@@ -82,7 +108,7 @@ export const runCommand = (async (event: CommandEvent) => {
   if (current.version !== version) {
     return await replay() ?? response(current, caller, 'CONFLICT', 'The run changed. Review the latest stock and try again.')
   }
-  const result = applyCommand(current, caller, name, target, new Date().toISOString())
+  const result = applyCommand(current, caller, name, target, new Date().toISOString(), requestedTotal, destination)
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger
 
@@ -122,6 +148,11 @@ export const runCommand = (async (event: CommandEvent) => {
   }
 }) satisfies CommandHandler
 
-export async function handler(event: QueryEvent | CommandEvent) {
-  return event.info.fieldName === 'getRun' ? getRun(event as QueryEvent) : runCommand(event as CommandEvent)
+export async function handler(event: QueryEvent | CommandEvent | PreviewEvent) {
+  switch (event.info.fieldName) {
+    case 'getRun': return getRun(event as QueryEvent)
+    case 'previewSplit': return previewSplit(event as PreviewEvent)
+    case 'runCommand': return runCommand(event as CommandEvent)
+    default: throw new Error('Unknown dispatch operation')
+  }
 }

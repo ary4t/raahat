@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
-import { getRun, runCommand } from '../amplify/data/handler.ts'
+import { getRun, handler, runCommand } from '../amplify/data/handler.ts'
 import { applyAction, initialState } from '../src/workflow.ts'
 
 const coordinator = { sub: 'coordinator', groups: ['Coordinator'] }
@@ -58,9 +58,14 @@ function client() {
   let commandCount = 0
   return {
     read: async identity => JSON.parse((await getRun({ identity })).snapshot),
-    event: (identity, action, version, bundleId = 'BR-001', shelterId = 'A') => ({
+    preview: (identity = volunteer1) => handler({
+      identity, info: { fieldName: 'previewSplit' }, arguments: { bundleId: 'BR-001', shelterId: 'A' },
+    }),
+    event: (identity, action, version, bundleId = 'BR-001', shelterId = 'A', requestedTotal) => ({
       identity,
-      arguments: { action, version, bundleId, shelterId, operationId: `dispatch-test-command-${++commandCount}` },
+      arguments: {
+        action, version, bundleId, shelterId, requestedTotal, operationId: `dispatch-test-command-${++commandCount}`,
+      },
     }),
   }
 }
@@ -149,4 +154,182 @@ test('two volunteers see one owner and one event after claiming the same bundle'
   assert.deepEqual(views.map(view => view.assignedToMe), outcomes.map(result => result.ok))
   assert.deepEqual(views[0].state, views[1].state)
   assert.equal(views[0].state.events.filter(entry => entry.label.includes('claimed')).length, 1)
+})
+
+test('an in-transit demand revision preserves custody and blocks an oversized receipt', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read } = client()
+  for (const command of [
+    event(coordinator, 'register', 0),
+    event(managerA, 'request', 1),
+    event(volunteer1, 'claim', 2),
+    event(volunteer1, 'pickup', 3),
+  ]) assert.equal((await runCommand(command)).code, 'OK')
+
+  const revise = (manager, quantity, version = 4) => event(manager, 'reviseRequest', version, 'BR-001', 'A', quantity)
+  assert.equal((await runCommand(revise(managerB, 5))).code, 'FORBIDDEN')
+  for (const invalid of [undefined, -1, 1.5]) {
+    assert.equal((await runCommand(revise(managerA, invalid))).code, 'INVALID_INPUT')
+  }
+
+  const revision = revise(managerA, 5)
+  table.loseNextResponse()
+  assert.equal((await runCommand(revision)).code, 'OK')
+  assert.equal((await runCommand(revision)).code, 'OK')
+  assert.equal((await runCommand({
+    ...revision, arguments: { ...revision.arguments, requestedTotal: 6 },
+  })).code, 'INVALID_INPUT')
+
+  const updated = route(await read(volunteer1))
+  assert.equal(updated.state.bundle.status, 'in transit')
+  assert.equal(updated.state.bundle.quantity, 20)
+  assert.equal(updated.assignedToMe, true)
+  assert.deepEqual(updated.demand, { requested: 5, incoming: 20, received: 0, needed: 0 })
+  assert.equal(updated.overcommitted, 15)
+  assert.equal(updated.surplusInTransit, 15)
+  assert.equal(updated.state.events.filter(entry => entry.label.startsWith('Request revised')).length, 1)
+  assert.equal((await runCommand(event(managerA, 'receive', 4))).code, 'CONFLICT')
+  assert.equal((await runCommand(event(managerA, 'receive', 5))).code, 'INVALID_TRANSITION')
+  assert.equal((await runCommand(revise(managerA, 0, 5))).code, 'OK')
+  assert.equal(route(await read(volunteer1)).surplusInTransit, 20)
+  assert.equal((await runCommand(revise(managerA, 20, 6))).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'receive', 7))).code, 'OK')
+  assert.equal((await runCommand(revise(managerA, 19, 8))).code, 'INVALID_INPUT')
+  assert.equal(route(await read(managerA)).demand.received, 20)
+})
+
+test('a revision releases reservations that no longer fit and keeps collected stock assigned', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read } = client()
+  for (const command of [
+    event(coordinator, 'register', 0),
+    event(coordinator, 'register', 1, 'BR-002'),
+    event(managerA, 'request', 2),
+    event(managerA, 'reviseRequest', 3, 'BR-001', 'A', 40),
+    event(volunteer1, 'claim', 4),
+    event(volunteer2, 'claim', 5, 'BR-002'),
+    event(volunteer2, 'pickup', 6, 'BR-002'),
+    event(managerA, 'reviseRequest', 7, 'BR-001', 'A', 20),
+  ]) assert.equal((await runCommand(command)).code, 'OK')
+
+  const updated = await read(volunteer1)
+  const released = route(updated)
+  const collected = route(updated, 'BR-002')
+  assert.equal(released.state.bundle.status, 'available')
+  assert.equal(released.assignedToMe, false)
+  assert.equal(released.state.events.at(-1).label, 'Reservation released after the shelter request changed')
+  assert.equal(collected.state.bundle.status, 'in transit')
+  assert.equal(collected.surplusInTransit, 0)
+  assert.equal(collected.overcommitted, 0)
+  assert.equal(collected.demand.incoming, 20)
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 7))).code, 'CONFLICT')
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 8))).code, 'FORBIDDEN')
+  assert.equal((await runCommand(event(managerA, 'receive', 8, 'BR-002'))).code, 'OK')
+})
+
+async function prepareSplit(event) {
+  for (const command of [
+    event(coordinator, 'register', 0),
+    event(managerA, 'request', 1),
+    event(managerB, 'request', 2, 'BR-001', 'B'),
+    event(managerB, 'reviseRequest', 3, 'BR-001', 'B', 18),
+    event(volunteer1, 'claim', 4),
+    event(volunteer1, 'pickup', 5),
+    event(managerA, 'reviseRequest', 6, 'BR-001', 'A', 5),
+  ]) assert.equal((await runCommand(command)).code, 'OK')
+}
+
+function acceptEvent(event, plan, identity = volunteer1) {
+  const command = event(identity, 'acceptSplit', plan.version, plan.bundleId, plan.sourceShelterId)
+  command.info = { fieldName: 'runCommand' }
+  command.arguments.destinationShelterId = plan.destinationShelterId
+  return command
+}
+
+test('a preview reserves no stock and acceptance makes two independently receivable deliveries', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read, preview } = client()
+  await prepareSplit(event)
+
+  const before = new Map(table.items)
+  const proposed = await preview()
+  assert.deepEqual(proposed.plan, {
+    version: 7, bundleId: 'BR-001', sourceShelterId: 'A', sourceQuantity: 5,
+    destinationShelterId: 'B', destinationQuantity: 15,
+  })
+  assert.equal(proposed.code, 'OK')
+  assert.equal((await preview(volunteer2)).code, 'FORBIDDEN')
+  assert.equal((await preview(managerA)).code, 'FORBIDDEN')
+  assert.deepEqual(table.items, before)
+  assert.equal(route(await read(managerB), 'BR-001', 'B').demand.needed, 18)
+  assert.equal((await handler(acceptEvent(event, proposed.plan, volunteer2))).code, 'FORBIDDEN')
+  const wrongDestination = acceptEvent(event, { ...proposed.plan, destinationShelterId: 'A' })
+  assert.equal((await handler(wrongDestination)).code, 'INVALID_INPUT')
+  assert.deepEqual(table.items, before)
+
+  const acceptance = acceptEvent(event, proposed.plan)
+  table.loseNextResponse()
+  assert.equal((await handler(acceptance)).code, 'OK')
+  assert.equal((await handler(acceptance)).code, 'OK')
+  assert.equal((await handler({
+    ...acceptance, arguments: { ...acceptance.arguments, destinationShelterId: 'A' },
+  })).code, 'INVALID_INPUT')
+  const accepted = await read(volunteer1)
+  const first = route(accepted)
+  const second = route(accepted, 'BR-001', 'B')
+  assert.equal(accepted.version, 8)
+  assert.equal(first.deliveryBundleId, 'BR-001-A')
+  assert.equal(second.deliveryBundleId, 'BR-001-B')
+  assert.equal(first.state.bundle.quantity + second.state.bundle.quantity, 20)
+  assert.equal(first.state.bundle.status, 'in transit')
+  assert.equal(second.state.bundle.status, 'in transit')
+  assert.equal(first.assignedToMe && second.assignedToMe, true)
+  assert.equal(first.demand.incoming, 5)
+  assert.equal(second.demand.incoming, 15)
+  assert.equal(second.demand.needed, 3)
+  assert.equal(route(await read(managerB), 'BR-001', 'A'), undefined)
+  const stored = table.items.get('RUN#BR-001')
+  assert.deepEqual(stored.bundles['BR-001'].childIds, ['BR-001-A', 'BR-001-B'])
+  assert.equal(stored.events.filter(entry => entry.event.label.startsWith('Split accepted')).length, 2)
+
+  assert.equal((await runCommand(event(managerA, 'receive', 8))).code, 'INVALID_TRANSITION')
+  assert.equal((await runCommand(event(managerA, 'receive', 8, second.deliveryBundleId, 'B'))).code, 'FORBIDDEN')
+  assert.equal((await runCommand(event(managerA, 'receive', 8, second.deliveryBundleId, 'A'))).code, 'INVALID_TRANSITION')
+  assert.equal((await runCommand(event(managerA, 'receive', 8, first.deliveryBundleId))).code, 'OK')
+  const halfway = await read(volunteer1)
+  assert.equal(route(halfway).demand.received, 5)
+  assert.equal(route(halfway, 'BR-001', 'B').state.bundle.status, 'in transit')
+  assert.equal((await runCommand(event(managerB, 'receive', 9, second.deliveryBundleId, 'B'))).code, 'OK')
+  const finished = await read(volunteer1)
+  assert.deepEqual(route(finished).demand, { requested: 5, incoming: 0, received: 5, needed: 0 })
+  assert.deepEqual(route(finished, 'BR-001', 'B').demand, { requested: 18, incoming: 0, received: 15, needed: 3 })
+})
+
+test('changed destination demand rejects the stale plan and keeps all 20 blankets in custody', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read, preview } = client()
+  await prepareSplit(event)
+  const offered = await preview()
+  assert.equal(offered.code, 'OK')
+  assert.equal((await runCommand(event(managerB, 'reviseRequest', 7, 'BR-001', 'B', 12))).code, 'OK')
+  const before = new Map(table.items)
+  assert.equal((await handler(acceptEvent(event, offered.plan))).code, 'CONFLICT')
+  assert.equal((await preview()).code, 'NO_MATCH')
+  assert.equal((await handler(acceptEvent(event, { ...offered.plan, version: 8 }))).code, 'NO_MATCH')
+  assert.deepEqual(table.items, before)
+
+  const active = await read(volunteer1)
+  assert.deepEqual(route(active).state.bundle, { item: 'BLANKET', status: 'in transit', quantity: 20 })
+  assert.equal(route(active).assignedToMe, true)
+  assert.equal(route(active).surplusInTransit, 15)
+  assert.equal(route(active, 'BR-001', 'B').demand.incoming, 0)
+
+  assert.equal((await runCommand(event(managerB, 'reviseRequest', 8, 'BR-001', 'B', 18))).code, 'OK')
+  const refreshed = await preview()
+  assert.equal(refreshed.plan.version, 9)
+  assert.equal((await handler(acceptEvent(event, refreshed.plan))).code, 'OK')
 })

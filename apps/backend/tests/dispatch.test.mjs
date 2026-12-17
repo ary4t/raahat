@@ -333,3 +333,26 @@ test('changed destination demand rejects the stale plan and keeps all 20 blanket
   assert.equal(refreshed.plan.version, 9)
   assert.equal((await handler(acceptEvent(event, refreshed.plan))).code, 'OK')
 })
+
+test('handler accepts Amplify Gen 2 top-level fieldName events as well as info.fieldName', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const initial = await handler({ fieldName: 'getRun', identity: coordinator })
+  assert.equal(initial.code, 'OK')
+  assert.equal(JSON.parse(initial.snapshot).version, 0)
+
+  const reg = await handler({
+    fieldName: 'runCommand',
+    identity: coordinator,
+    arguments: { operationId: 'amplify-top-level-01', version: 0, action: 'register', bundleId: 'BR-001', shelterId: 'A' },
+  })
+  assert.equal(reg.code, 'OK')
+  assert.equal(JSON.parse(reg.snapshot).version, 1)
+
+  const prev = await handler({
+    fieldName: 'previewSplit',
+    identity: volunteer1,
+    arguments: { bundleId: 'BR-001', shelterId: 'A' },
+  })
+  assert.equal(prev.code, 'INVALID_TRANSITION')
+})

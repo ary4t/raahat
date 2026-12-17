@@ -148,8 +148,14 @@ export const runCommand = (async (event: CommandEvent) => {
   }
 }) satisfies CommandHandler
 
-export async function handler(event: QueryEvent | CommandEvent | PreviewEvent) {
-  switch (event.info.fieldName) {
+type DispatchEvent = (QueryEvent | CommandEvent | PreviewEvent) & {
+  fieldName?: string
+  info?: { fieldName?: string }
+}
+
+export async function handler(event: DispatchEvent) {
+  const fieldName = event.fieldName ?? event.info?.fieldName
+  switch (fieldName) {
     case 'getRun': return getRun(event as QueryEvent)
     case 'previewSplit': return previewSplit(event as PreviewEvent)
     case 'runCommand': return runCommand(event as CommandEvent)

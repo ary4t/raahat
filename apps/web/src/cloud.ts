@@ -7,6 +7,7 @@ const config = outputs['../amplify_outputs.json'] as Parameters<typeof Amplify.c
 
 export interface Snapshot {
   version: number
+  damagedTotal?: number
   canRegister: boolean
   canVolunteer: boolean
   shelters: Array<{ id: string; name: string; canManage: boolean }>
@@ -26,6 +27,7 @@ export interface DispatchRoute {
   heldAtShelterId?: string | null
   relayStatus?: 'requested' | 'refused' | 'stored' | null
   relayHeldQuantity?: number
+  returnReason?: string | null
 }
 
 export interface SplitPlan {
@@ -46,6 +48,8 @@ export type CloudIntent = {
   | { action: 'reviseRequest'; requestedTotal: number }
   | { action: 'acceptSplit'; destinationShelterId: string }
   | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' }
+  | { action: 'reportFailedHandoff'; returnReason: string }
+  | { action: 'verifyReturn'; returnedQuantity: number }
 )
 
 export type CloudCommand = CloudIntent & { operationId: string }
@@ -95,9 +99,10 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
     async send(command: CloudCommand) {
       const result = await client.graphql<{ runCommand: WireResult }>({
         query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $bundleId: String!,
-          $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String) {
+          $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String, $returnReason: String, $returnedQuantity: Int) {
           runCommand(operationId: $operationId, version: $version, action: $action, bundleId: $bundleId,
-            shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId) { ${fields} }
+            shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
+            returnReason: $returnReason, returnedQuantity: $returnedQuantity) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

@@ -71,6 +71,8 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   requestRelay: 'Relay storage requested at original shelter',
   confirmRelay: 'Shelter confirmed delivery and relay storage',
   refuseRelay: 'Temporary storage declined · Stock stays in volunteer custody',
+  reportFailedHandoff: 'Failed handoff reported · Return pending at yard',
+  verifyReturn: 'Physical return verified at collection yard',
 }
 
 function App({ signOut }: { signOut?: () => void }) {
@@ -89,7 +91,10 @@ function App({ signOut }: { signOut?: () => void }) {
   const route = snapshot?.routes.find(item =>
     item.bundleId === selectedRoute?.bundleId && item.shelterId === selectedRoute?.shelterId
   ) ?? snapshot?.routes.find(item => item.assignedToMe
-    && (item.state.bundle?.status === 'reserved' || item.state.bundle?.status === 'in transit'))
+    && (item.state.bundle?.status === 'reserved'
+      || item.state.bundle?.status === 'in transit'
+      || item.state.bundle?.status === 'return-pending'))
+    ?? snapshot?.routes.find(item => item.state.bundle?.status === 'return-pending')
     ?? snapshot?.routes[0]
   const state = route?.state ?? localState
   const bundleId = route?.bundleId ?? 'BR-001'
@@ -240,6 +245,38 @@ function App({ signOut }: { signOut?: () => void }) {
     submitCloud({ action: 'refuseRelay', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId })
   }
 
+  const reportFailedHandoff = (returnReason: string) => {
+    if (!cloud) {
+      act({ type: 'reportFailedHandoff', reason: returnReason })
+      return
+    }
+    if (!snapshot || !route) return
+    const targetBundleId = route.deliveryBundleId ?? route.bundleId
+    submitCloud({
+      action: 'reportFailedHandoff',
+      version: snapshot.version,
+      bundleId: targetBundleId,
+      shelterId: route.shelterId,
+      returnReason,
+    })
+  }
+
+  const verifyReturn = (returnedQuantity: number) => {
+    if (!cloud) {
+      act({ type: 'verifyReturn', returnedQuantity })
+      return
+    }
+    if (!snapshot || !route) return
+    const targetBundleId = route.deliveryBundleId ?? route.bundleId
+    submitCloud({
+      action: 'verifyReturn',
+      version: snapshot.version,
+      bundleId: targetBundleId,
+      shelterId: route.shelterId,
+      returnedQuantity,
+    })
+  }
+
   const retry = () => {
     if (pending.current) void send(pending.current)
   }
@@ -286,6 +323,8 @@ function App({ signOut }: { signOut?: () => void }) {
             onRequestRelay={requestRelay}
             onConfirmRelay={confirmRelay}
             onRefuseRelay={refuseRelay}
+            onReportFailedHandoff={reportFailedHandoff}
+            onVerifyReturn={verifyReturn}
             onRetry={retry}
             onReset={reset}
             onOpenCommand={() => setCommandOpen(true)}

@@ -7,35 +7,49 @@ export type Item =
   | 'WARM_DRINK'
   | `JACKET:${'CHILD' | 'ADULT'}:${'S' | 'M' | 'L'}`
   | 'MEDICAL_KIT'
-type StockState = 'available' | 'reserved' | 'in transit' | 'delivered'
+type StockState = 'available' | 'reserved' | 'in transit' | 'return-pending' | 'damaged' | 'delivered'
 type Actor = 'Coordinator' | 'Shelter manager' | 'Volunteer'
 
 export interface DemoState {
   bundle: { item: Item; quantity: number; status: StockState } | null
   request: { item: Item; requested: number } | null
+  damaged?: number
   events: ReadonlyArray<{ actor: Actor; label: string; at: string }>
 }
 
-export const initialState: DemoState = { bundle: null, request: null, events: [] }
+export const initialState: DemoState = { bundle: null, request: null, damaged: 0, events: [] }
 
 export type Action =
   | { type: 'register'; item: Item; quantity: number }
   | { type: 'request'; item: Item; quantity: number }
   | { type: 'claim' | 'release' | 'pickup' | 'receive' }
+  | { type: 'reportFailedHandoff'; reason?: string }
+  | { type: 'verifyReturn'; returnedQuantity?: number }
 
 type Result = { ok: true; state: DemoState } | { ok: false; message: string }
 
 const validQuantity = (quantity: number) => Number.isSafeInteger(quantity) && quantity > 0
 
-export function counts({ bundle, request }: DemoState) {
+export function counts({ bundle, request, damaged = 0 }: DemoState) {
   const quantityIn = (status: StockState) => bundle?.status === status ? bundle.quantity : 0
   const available = quantityIn('available')
   const reserved = quantityIn('reserved')
   const inTransit = quantityIn('in transit')
+  const returnPending = quantityIn('return-pending')
   const received = quantityIn('delivered')
   const incoming = reserved + inTransit
   const requested = request?.requested ?? 0
-  return { available, reserved, inTransit, received, incoming, requested, needed: Math.max(0, requested - received - incoming) }
+  return {
+    available,
+    reserved,
+    inTransit,
+    returnPending,
+    damaged,
+    received,
+    incoming,
+    requested,
+    needed: Math.max(0, requested - received - incoming),
+  }
 }
 
 export function applyAction(state: DemoState, action: Action, at: string): Result {
@@ -50,7 +64,7 @@ export function applyAction(state: DemoState, action: Action, at: string): Resul
     case 'register':
       if (bundle) return fail('This demo already has a bundle.')
       if (!validQuantity(action.quantity)) return fail('Enter a positive whole quantity.')
-      return commit({ bundle: { item: action.item, quantity: action.quantity, status: 'available' } }, 'Coordinator', 'Checked stock registered')
+      return commit({ bundle: { item: action.item, quantity: action.quantity, status: 'available' }, damaged: 0 }, 'Coordinator', 'Checked stock registered')
     case 'request':
       if (request) return fail('This demo already has a request.')
       if (!validQuantity(action.quantity)) return fail('Enter a positive whole quantity.')
@@ -69,5 +83,31 @@ export function applyAction(state: DemoState, action: Action, at: string): Resul
     case 'receive':
       if (bundle?.status !== 'in transit') return fail('Confirm pickup before recording receipt.')
       return commit({ bundle: { ...bundle, status: 'delivered' } }, 'Shelter manager', 'Shelter confirmed receipt')
+    case 'reportFailedHandoff': {
+      if (bundle?.status !== 'in transit') return fail('Only an in-transit bundle can report a failed handoff.')
+      const reason = (action.reason ?? 'Shelter closed').trim()
+      if (!reason) return fail('Enter a short reason for the failed handoff.')
+      return commit({ bundle: { ...bundle, status: 'return-pending' } }, 'Volunteer', `Failed handoff reported: ${reason}`)
+    }
+    case 'verifyReturn': {
+      if (bundle?.status !== 'return-pending') return fail('Only a return-pending bundle can be verified.')
+      const usable = action.returnedQuantity ?? bundle.quantity
+      if (!Number.isSafeInteger(usable) || usable < 0 || usable > bundle.quantity) {
+        return fail(`Enter returned usable units between 0 and ${bundle.quantity}.`)
+      }
+      const lost = bundle.quantity - usable
+      return commit(
+        {
+          bundle: usable > 0
+            ? { ...bundle, quantity: usable, status: 'available' }
+            : { ...bundle, quantity: 0, status: 'damaged' },
+          damaged: (state.damaged ?? 0) + lost,
+        },
+        'Coordinator',
+        lost > 0
+          ? `Return verified: ${usable} usable returned, ${lost} damaged`
+          : `Return verified: ${usable} returned to available stock`,
+      )
+    }
   }
 }

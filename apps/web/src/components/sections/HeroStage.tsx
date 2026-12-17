@@ -20,7 +20,7 @@ import { InlineStickerBadge, MaskedWord, RotatingPowerWord } from '../ui/Kinetic
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 import { MicroBurst } from '../ui/MicroBurst.tsx'
 import { SvgUnderline } from '../ui/SvgUnderline.tsx'
-import { RelayStorageControls, ReviseRequestForm, SplitControls } from './DispatchPlanControls.tsx'
+import { FailedHandoffForm, RelayStorageControls, ReviseRequestForm, SplitControls, VerifyReturnForm } from './DispatchPlanControls.tsx'
 
 type StageTab = 'Live Dispatch' | 'Field Ledger' | 'Custody Rules'
 type WorkspaceRole = 'Collection point' | 'Shelter' | 'Volunteer'
@@ -108,6 +108,8 @@ interface HeroStageProps {
   onRequestRelay?: () => void
   onConfirmRelay?: () => void
   onRefuseRelay?: () => void
+  onReportFailedHandoff?: (reason: string) => void
+  onVerifyReturn?: (returnedQuantity: number) => void
   onRetry: () => void
   onReset: () => void
   onOpenCommand: () => void
@@ -130,6 +132,8 @@ export function HeroStage({
   onRequestRelay,
   onConfirmRelay,
   onRefuseRelay,
+  onReportFailedHandoff,
+  onVerifyReturn,
   onRetry,
   onReset,
   onOpenCommand,
@@ -222,7 +226,11 @@ export function HeroStage({
           ? 'Step 3 · Confirm pickup'
           : bundle.status === 'in transit'
             ? 'Step 4 · Confirm receipt'
-            : 'Run complete'
+            : bundle.status === 'return-pending'
+              ? 'Return pending verification'
+              : bundle.status === 'damaged'
+                ? 'Written off · Damaged'
+                : 'Run complete'
 
   const flowSteps: Array<{
     id: string
@@ -243,7 +251,8 @@ export function HeroStage({
     { id: '4', label: 'Confirm receipt', done: bundle?.status === 'delivered', active: bundle?.status === 'in transit', targetRole: 'Shelter' },
   ]
 
-  const conservedTotal = totals.available + totals.reserved + totals.inTransit + totals.received
+  const damagedTotal = snapshot?.damagedTotal ?? totals.damaged ?? 0
+  const conservedTotal = totals.available + totals.reserved + totals.inTransit + (totals.returnPending ?? 0) + totals.received
   const canClaimMatch = Boolean(
     bundle?.status === 'available' &&
       request &&
@@ -528,6 +537,20 @@ export function HeroStage({
                         )
                       })}
                     </div>
+                    {((totals.returnPending ?? 0) > 0 || damagedTotal > 0) && (
+                      <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-mono tabular-nums">
+                        {(totals.returnPending ?? 0) > 0 && (
+                          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3 py-1 font-semibold text-[var(--tertiary)]">
+                            Return pending: {totals.returnPending} {itemShortName(bundle?.item)}
+                          </span>
+                        )}
+                        {damagedTotal > 0 && (
+                          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--error-bg)] px-3 py-1 font-semibold text-[var(--error-ink)]">
+                            Damaged / written off: {damagedTotal}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     {/* 3-Column Dispatch Engine */}
                     <div className="grid grid-cols-1 gap-4 lg:grid-cols-[220px_minmax(0,1.4fr)_minmax(260px,1fr)]">
@@ -733,6 +756,21 @@ export function HeroStage({
                                       <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
                                         {cloudMode ? 'Claimed by a volunteer.' : 'Claimed by Arya. Awaiting pickup confirmation.'}
                                       </div>
+                                    )}
+                                    {bundle.status === 'return-pending' && onVerifyReturn && (
+                                      <VerifyReturnForm
+                                        key={`${route?.deliveryBundleId ?? bundleId}-${bundle.quantity}`}
+                                        total={bundle.quantity}
+                                        itemLabel={itemShortName(bundle.item)}
+                                        returnReason={route?.returnReason}
+                                        blocked={busy || retrying}
+                                        onVerify={onVerifyReturn}
+                                      />
+                                    )}
+                                    {bundle.status === 'damaged' && (
+                                      <p role="status" className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--error-bg)] px-3.5 py-2.5 text-[14px] text-[var(--error-ink)]">
+                                        All returned units were verified as damaged and removed from available inventory.
+                                      </p>
                                     )}
                                     <div className="flex flex-wrap gap-2">
                                       {!request && canOpen('Shelter') && (
@@ -1131,6 +1169,43 @@ export function HeroStage({
                                     {canOpen('Shelter') && surplus === 0 && (
                                       <MagneticButton onClick={() => setRole('Shelter')} variant="primary" className="!min-h-[44px]">
                                         Next: Confirm receipt at shelter →
+                                      </MagneticButton>
+                                    )}
+                                    {(!cloudMode || route?.assignedToMe) && onReportFailedHandoff && (
+                                      <FailedHandoffForm
+                                        blocked={busy || retrying}
+                                        onReport={onReportFailedHandoff}
+                                      />
+                                    )}
+                                  </div>
+                                )}
+
+                                {bundle?.status === 'return-pending' && (
+                                  <div className="space-y-3">
+                                    <div role="status" className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                      <strong>Custody preserved · Return pending ({bundle.quantity} {itemShortName(bundle.item)})</strong>
+                                      {route?.returnReason && <span> · {route.returnReason}</span>}
+                                      <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">
+                                        Stock stays in volunteer custody until the coordinator verifies its physical return and condition at the collection point.
+                                      </p>
+                                    </div>
+                                    {canOpen('Collection point') && (
+                                      <MagneticButton onClick={() => setRole('Collection point')} variant="primary" className="!min-h-[44px]">
+                                        Next: Verify return at collection point →
+                                      </MagneticButton>
+                                    )}
+                                  </div>
+                                )}
+
+                                {bundle?.status === 'damaged' && (
+                                  <div className="space-y-3">
+                                    <p role="status" className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--error-bg)] px-3.5 py-2.5 text-[14px] font-medium text-[var(--error-ink)]">
+                                      Returned stock was marked damaged and written off from available inventory.
+                                    </p>
+                                    {!cloudMode && (
+                                      <MagneticButton onClick={handleReset} variant="secondary" className="!min-h-[44px]">
+                                        <RotateCcw className="h-4 w-4" strokeWidth={1.75} />
+                                        <span>Start another run</span>
                                       </MagneticButton>
                                     )}
                                   </div>

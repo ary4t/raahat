@@ -191,3 +191,147 @@ export function RelayStorageControls({
     </div>
   )
 }
+
+const FAILURE_REASONS = ['Shelter closed', 'Access blocked', 'Refused delivery', 'Damaged in transit'] as const
+
+export function FailedHandoffForm({
+  blocked,
+  onReport,
+}: {
+  blocked: boolean
+  onReport: (reason: string) => void
+}) {
+  const [reason, setReason] = useState('Shelter closed')
+  const [error, setError] = useState('')
+  const id = useId()
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (blocked) return
+    const trimmed = reason.trim()
+    if (!trimmed) {
+      setError('Enter why the delivery could not be completed.')
+      return
+    }
+    setError('')
+    onReport(trimmed)
+  }
+
+  return (
+    <form noValidate onSubmit={submit} className="space-y-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+      <div className="text-[13px] font-semibold text-[var(--ink-primary)]">Could not hand off at shelter?</div>
+      <div className="flex flex-wrap gap-1.5">
+        {FAILURE_REASONS.map(preset => (
+          <button
+            key={preset}
+            type="button"
+            onClick={() => {
+              setReason(preset)
+              setError('')
+            }}
+            className={`min-h-[32px] rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-semibold cursor-pointer transition-colors ${
+              reason === preset
+                ? 'border-[var(--accent-coral)] bg-[var(--tint-peach)] text-[var(--accent-coral)]'
+                : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-secondary)] hover:border-[var(--border-strong)]'
+            }`}
+          >
+            {preset}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <label htmlFor={id} className="sr-only">Failure reason</label>
+        <input
+          id={id}
+          name="returnReason"
+          type="text"
+          maxLength={120}
+          value={reason}
+          onChange={e => {
+            setReason(e.target.value)
+            setError('')
+          }}
+          placeholder="Reason (e.g. Shelter closed)"
+          className="min-h-[42px] min-w-[200px] flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm text-[var(--ink-primary)]"
+        />
+        <button
+          type="submit"
+          disabled={blocked}
+          className="min-h-[42px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3.5 py-2 text-sm font-semibold text-[var(--ink-primary)] cursor-pointer transition-colors hover:border-[var(--accent-coral)] hover:text-[var(--accent-coral)] disabled:opacity-50"
+        >
+          Report failed handoff
+        </button>
+      </div>
+      {error && <p role="alert" className="text-sm text-[var(--error-ink)]">{error}</p>}
+    </form>
+  )
+}
+
+export function VerifyReturnForm({
+  total,
+  itemLabel = 'supplies',
+  returnReason,
+  blocked,
+  onVerify,
+}: {
+  total: number
+  itemLabel?: string
+  returnReason?: string | null
+  blocked: boolean
+  onVerify: (usableQuantity: number) => void
+}) {
+  const [draft, setDraft] = useState(String(total))
+  const [error, setError] = useState('')
+  const id = useId()
+  const usable = Number(draft)
+  const valid = draft.trim() !== '' && Number.isSafeInteger(usable) && usable >= 0 && usable <= total
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (blocked) return
+    if (!valid) {
+      setError(`Enter usable returned units between 0 and ${total}.`)
+      return
+    }
+    setError('')
+    onVerify(usable)
+  }
+
+  return (
+    <form noValidate onSubmit={submit} className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] p-3.5">
+      <div className="space-y-1">
+        <p className="text-sm font-semibold text-[var(--ink-primary)]">
+          Return pending ({total} {itemLabel}) · {returnReason || 'Failed handoff'}
+        </p>
+        <p className="text-[13px] text-[var(--ink-secondary)]">
+          Inspect physical condition at the collection point before returning stock to available inventory.
+        </p>
+      </div>
+      <label htmlFor={id} className="block text-[13px] font-semibold text-[var(--ink-primary)]">
+        Usable {itemLabel} returned (0 – {total})
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          id={id}
+          name="returnedQuantity"
+          type="number"
+          min={0}
+          max={total}
+          step={1}
+          value={draft}
+          onChange={e => {
+            setDraft(e.target.value)
+            setError('')
+          }}
+          className="w-28 min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-2 tabular-nums text-[var(--ink-primary)]"
+        />
+        <MagneticButton type="submit" disabled={blocked} variant="primary" className="!min-h-[44px]">
+          Verify physical return
+        </MagneticButton>
+      </div>
+      <p role={error ? 'alert' : 'status'} className={`text-sm tabular-nums ${error ? 'text-[var(--error-ink)]' : 'text-[var(--ink-secondary)]'}`}>
+        {error || `Damaged / written off: ${valid ? total - usable : 0} ${itemLabel}`}
+      </p>
+    </form>
+  )
+}

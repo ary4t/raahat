@@ -15,7 +15,10 @@ export type ShelterId = typeof shelters[number]['id']
 type SplitBundleId = `${RootBundleId}-${ShelterId}`
 type RelayBundleId = `${RootBundleId}-RELAY`
 export type BundleId = RootBundleId | SplitBundleId | RelayBundleId
-export type CommandName = Action['type'] | 'reviseRequest' | 'acceptSplit' | 'requestRelay' | 'confirmRelay' | 'refuseRelay'
+export type CommandName =
+  | 'register' | 'request' | 'claim' | 'release' | 'pickup' | 'receive'
+  | 'reviseRequest' | 'acceptSplit' | 'requestRelay' | 'confirmRelay' | 'refuseRelay'
+  | 'reportFailedHandoff' | 'verifyReturn'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
@@ -35,12 +38,14 @@ type Bundle = NonNullable<DemoState['bundle']> & {
   childIds?: [SplitBundleId, SplitBundleId | RelayBundleId]
   heldAtShelterId?: ShelterId
   relayStatus?: RelayStatus
+  returnReason?: string
 }
 
 export interface Ledger {
   version: number
   bundles: Partial<Record<BundleId, Bundle>>
   requests: Partial<Record<ShelterId, NonNullable<DemoState['request']>>>
+  damagedTotal?: number
   events: Array<{ bundleId?: BundleId; shelterId?: ShelterId; event: ScopedEvents[number] }>
 }
 
@@ -52,7 +57,10 @@ export const dispatchGroups = ['Coordinator', 'Volunteer', ...shelters.map(shelt
 
 export function normalizeLedger(stored: StoredLedger | undefined): Ledger {
   if (!stored) return emptyLedger
-  if ('bundles' in stored) return stored
+  if ('bundles' in stored) {
+    const { pk: _pk, ...rest } = stored as Ledger & { pk?: string }
+    return rest
+  }
   const { version, state, owner } = stored
   return {
     version,
@@ -87,7 +95,8 @@ function manages(caller: Identity, shelterId: ShelterId) {
 
 export function canCommand(caller: Identity, action: CommandName, shelterId: ShelterId) {
   switch (action) {
-    case 'register': return caller.groups.includes('Coordinator')
+    case 'register':
+    case 'verifyReturn': return caller.groups.includes('Coordinator')
     case 'request':
     case 'reviseRequest':
     case 'confirmRelay':
@@ -97,6 +106,7 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
     case 'release':
     case 'pickup':
     case 'requestRelay':
+    case 'reportFailedHandoff':
     case 'acceptSplit': return caller.groups.includes('Volunteer')
     default: return false
   }
@@ -116,7 +126,7 @@ function demandFor(ledger: Ledger, shelterId: ShelterId) {
   for (const { bundle } of activeBundles(ledger)) {
     if (bundle.shelterId !== shelterId || bundle.item !== request?.item) continue
     if (bundle.status === 'delivered') received += bundle.quantity
-    else incoming += bundle.quantity
+    else if (bundle.status === 'reserved' || bundle.status === 'in transit') incoming += bundle.quantity
   }
   const requested = request?.requested ?? 0
   return { incoming, received, requested, needed: Math.max(0, requested - incoming - received) }
@@ -181,6 +191,7 @@ function routeFor(ledger: Ledger, caller: Identity, bundleId: RootBundleId, shel
       : null,
     relayStatus: visible ? (record.relayStatus ?? parent?.relayStatus ?? null) : (parent?.relayStatus ?? null),
     relayHeldQuantity: relayHeld ? relayHeld.bundle.quantity : 0,
+    returnReason: visible ? (record.returnReason ?? null) : null,
     assignedToMe: Boolean(visible && record.owner === caller.sub),
     bundleAtAnotherShelter: Boolean(!visible && record && (caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer'))),
   }
@@ -193,6 +204,7 @@ export function dispatchSnapshot(ledger: Ledger, caller: Identity | null) {
   const originalRoute = routes.find(route => route.bundleId === 'BR-001' && route.shelterId === 'A')
   return {
     version: ledger.version,
+    damagedTotal: ledger.damagedTotal ?? 0,
     state: originalRoute?.state ?? initialState,
     assignedToMe: originalRoute?.assignedToMe ?? false,
     canRegister: caller?.groups.includes('Coordinator') ?? false,
@@ -463,9 +475,101 @@ function refuseRelay(ledger: Ledger, target: Target, at: string): Result {
   }
 }
 
+function reportFailedHandoff(
+  ledger: Ledger, caller: Identity, target: Target, returnReason: string | null | undefined, at: string,
+): Result {
+  const bundle = ledger.bundles[target.bundleId]
+  if (!bundle || bundle.childIds || bundle.status !== 'in transit' || bundle.shelterId !== target.shelterId) {
+    return reject('INVALID_TRANSITION', 'Report a failed handoff only for an active bundle in transit.')
+  }
+  if (bundle.owner !== caller.sub) return reject('FORBIDDEN', 'Only the assigned volunteer can report a failed handoff.')
+  const reason = (returnReason ?? '').trim()
+  if (!reason || reason.length > 120) {
+    return reject('INVALID_INPUT', 'Enter a short reason for the failed handoff.')
+  }
+  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [target.bundleId]: {
+          ...bundle,
+          status: 'return-pending',
+          returnReason: reason,
+        },
+      },
+      requests: ledger.requests,
+      ...(ledger.damagedTotal ? { damagedTotal: ledger.damagedTotal } : {}),
+      events: [...ledger.events, {
+        bundleId: target.bundleId,
+        shelterId: target.shelterId,
+        event: { actor: 'Volunteer', label: `Failed handoff reported: ${reason} (${bundle.quantity} return-pending)`, at },
+      }],
+    },
+  }
+}
+
+function verifyReturn(
+  ledger: Ledger, target: Target, returnedQuantity: number | null | undefined, at: string,
+): Result {
+  const bundle = ledger.bundles[target.bundleId]
+  if (!bundle || bundle.childIds || bundle.status !== 'return-pending') {
+    return reject('INVALID_TRANSITION', 'Only return-pending stock can be verified at the yard.')
+  }
+  if (returnedQuantity == null || !Number.isSafeInteger(returnedQuantity) || returnedQuantity < 0 || returnedQuantity > bundle.quantity) {
+    return reject('INVALID_INPUT', `Enter returned usable units between 0 and ${bundle.quantity}.`)
+  }
+  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+
+  const damagedDelta = bundle.quantity - returnedQuantity
+  const nextBundle: Bundle = returnedQuantity > 0
+    ? {
+        item: bundle.item,
+        quantity: returnedQuantity,
+        status: 'available',
+        owner: null,
+        shelterId: null,
+        ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
+      }
+    : {
+        item: bundle.item,
+        quantity: 0,
+        status: 'damaged',
+        owner: null,
+        shelterId: null,
+        ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
+      }
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [target.bundleId]: nextBundle,
+      },
+      requests: ledger.requests,
+      damagedTotal: (ledger.damagedTotal ?? 0) + damagedDelta,
+      events: [...ledger.events, {
+        bundleId: target.bundleId,
+        ...(bundle.shelterId ? { shelterId: bundle.shelterId } : {}),
+        event: {
+          actor: 'Coordinator',
+          label: damagedDelta > 0
+            ? `Return verified: ${returnedQuantity} usable returned, ${damagedDelta} damaged`
+            : `Return verified: all ${returnedQuantity} returned to available stock`,
+          at,
+        },
+      }],
+    },
+  }
+}
+
 export function applyCommand(
   ledger: Ledger, caller: Identity, action: CommandName, target: Target, at: string,
   requestedTotal?: number | null, destinationShelterId?: ShelterId,
+  returnReason?: string | null, returnedQuantity?: number | null,
 ): Result {
   const { bundleId, shelterId } = target
   if (!canCommand(caller, action, shelterId)) return reject('FORBIDDEN', 'This action requires the assigned demo role.')
@@ -477,6 +581,8 @@ export function applyCommand(
   if (action === 'requestRelay') return requestRelay(ledger, caller, target, at)
   if (action === 'confirmRelay') return confirmRelay(ledger, target, at)
   if (action === 'refuseRelay') return refuseRelay(ledger, target, at)
+  if (action === 'reportFailedHandoff') return reportFailedHandoff(ledger, caller, target, returnReason, at)
+  if (action === 'verifyReturn') return verifyReturn(ledger, target, returnedQuantity, at)
 
   const bundle = ledger.bundles[bundleId]
   const requestOnly = action === 'request'
@@ -573,6 +679,7 @@ export function applyCommand(
       requests: requestOnly && result.state.request
         ? { ...ledger.requests, [shelterId]: result.state.request }
         : ledger.requests,
+      ...(ledger.damagedTotal ? { damagedTotal: ledger.damagedTotal } : {}),
       events: [...ledger.events, entry],
     },
   }

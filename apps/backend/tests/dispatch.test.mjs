@@ -439,3 +439,71 @@ test('shelter A refusal keeps surplus in volunteer custody and destination chang
   assert.deepEqual(releasedRoute.state.bundle, { item: 'BLANKET', status: 'available', quantity: 15 })
   assert.equal(route(afterBShrink).relayHeldQuantity, 15)
 })
+
+test('partial split failure preserves custody in return-pending and verifies physical return with idempotency', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read, preview } = client()
+  await prepareSplit(event)
+
+  const proposed = await preview()
+  const acceptCmd = event(volunteer1, 'acceptSplit', proposed.plan.version, proposed.plan.bundleId, proposed.plan.sourceShelterId)
+  acceptCmd.arguments.destinationShelterId = proposed.plan.destinationShelterId
+  assert.equal((await runCommand(acceptCmd)).code, 'OK')
+
+  // Shelter A receives its 5 units cleanly
+  assert.equal((await runCommand(event(managerA, 'receive', 8, 'BR-001-A', 'A'))).code, 'OK')
+
+  // Only assigned volunteer can report failed handoff for BR-001-B (15 units); empty reason rejected
+  const unauthFail = event(volunteer2, 'reportFailedHandoff', 9, 'BR-001-B', 'B')
+  unauthFail.arguments.returnReason = 'Shelter closed'
+  assert.equal((await runCommand(unauthFail)).code, 'FORBIDDEN')
+
+  const blankFail = event(volunteer1, 'reportFailedHandoff', 9, 'BR-001-B', 'B')
+  blankFail.arguments.returnReason = '   '
+  assert.equal((await runCommand(blankFail)).code, 'INVALID_INPUT')
+
+  const failedB = event(volunteer1, 'reportFailedHandoff', 9, 'BR-001-B', 'B')
+  failedB.arguments.returnReason = 'Shelter closed'
+  assert.equal((await runCommand(failedB)).code, 'OK')
+
+  // Custody remains with volunteer1 in return-pending; Shelter B incoming drops back to 0 (needed: 18)
+  const pendingSnap = await read(volunteer1)
+  const routeB = route(pendingSnap, 'BR-001', 'B')
+  assert.deepEqual(routeB.state.bundle, { item: 'BLANKET', status: 'return-pending', quantity: 15 })
+  assert.equal(routeB.assignedToMe, true)
+  assert.equal(routeB.returnReason, 'Shelter closed')
+  assert.deepEqual(routeB.demand, { requested: 18, incoming: 0, received: 0, needed: 18 })
+
+  // Non-coordinator cannot verify return; coordinator invalid quantity rejected
+  const volVerify = event(volunteer1, 'verifyReturn', 10, 'BR-001-B', 'B')
+  volVerify.arguments.returnedQuantity = 15
+  assert.equal((await runCommand(volVerify)).code, 'FORBIDDEN')
+
+  const badVerify = event(coordinator, 'verifyReturn', 10, 'BR-001-B', 'B')
+  badVerify.arguments.returnedQuantity = 16
+  assert.equal((await runCommand(badVerify)).code, 'INVALID_INPUT')
+
+  // Coordinator verifies return (12 usable, 3 damaged) with lost response -> retry same operationId is idempotent!
+  const verifyCmd = event(coordinator, 'verifyReturn', 10, 'BR-001-B', 'B')
+  verifyCmd.fieldName = 'runCommand'
+  verifyCmd.arguments.returnedQuantity = 12
+  table.loseNextResponse()
+  assert.equal((await handler(verifyCmd)).code, 'OK')
+  assert.equal((await handler(verifyCmd)).code, 'OK')
+
+  // Duplicate verifyReturn with a NEW operationId is rejected cleanly
+  const dupVerify = event(coordinator, 'verifyReturn', 10, 'BR-001-B', 'B')
+  dupVerify.arguments.returnedQuantity = 12
+  assert.equal((await runCommand(dupVerify)).code, 'CONFLICT')
+
+  const dupNewVer = event(coordinator, 'verifyReturn', 11, 'BR-001-B', 'B')
+  dupNewVer.arguments.returnedQuantity = 12
+  assert.equal((await runCommand(dupNewVer)).code, 'INVALID_TRANSITION')
+
+  // Total conserved: A received 5 + BR-001-B available 12 + damagedTotal 3 = 20
+  const finalSnap = await read(coordinator)
+  assert.equal(finalSnap.damagedTotal, 3)
+  assert.deepEqual(route(finalSnap, 'BR-001', 'A').demand.received, 5)
+  assert.deepEqual(route(finalSnap, 'BR-001', 'B').state.bundle, { item: 'BLANKET', status: 'available', quantity: 12 })
+})

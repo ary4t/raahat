@@ -75,3 +75,21 @@ test('releasing a reservation restores available stock and unmet demand', () => 
   assert.equal(counts(released).needed, 20)
   assert.equal(commit(released, { type: 'claim' }).bundle.status, 'reserved')
 })
+
+test('failed handoff enters return-pending and physical return verification conserves usable and damaged units', () => {
+  const transit = commit(commit(setup(), { type: 'claim' }), { type: 'pickup' })
+  const pending = commit(transit, { type: 'reportFailedHandoff', reason: 'Shelter closed' })
+  assert.equal(pending.bundle.status, 'return-pending')
+  assert.equal(counts(pending).returnPending, 20)
+  assert.equal(counts(pending).incoming, 0)
+  assert.equal(counts(pending).needed, 20)
+
+  assert.equal(applyAction(pending, { type: 'receive' }, at).ok, false)
+  assert.equal(applyAction(pending, { type: 'verifyReturn', returnedQuantity: 21 }, at).ok, false)
+
+  const verified = commit(pending, { type: 'verifyReturn', returnedQuantity: 17 })
+  assert.equal(verified.bundle.status, 'available')
+  assert.equal(counts(verified).available, 17)
+  assert.equal(counts(verified).damaged, 3)
+  assert.equal(counts(verified).returnPending, 0)
+})

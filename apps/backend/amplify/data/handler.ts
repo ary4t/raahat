@@ -68,14 +68,16 @@ export const previewSplit = (async (event: PreviewEvent) => {
 
 export const runCommand = (async (event: CommandEvent) => {
   const caller = identityOf(event.identity)
-  const { operationId, action, version, bundleId, shelterId, requestedTotal, destinationShelterId } = event.arguments
+  const { operationId, action, version, bundleId, shelterId, requestedTotal, destinationShelterId, returnReason, returnedQuantity } = event.arguments
   const name = action as CommandName
   const target = findTarget(bundleId ?? 'BR-001', shelterId ?? 'A')
   if (!caller || !caller.groups.some(group => dispatchGroups.includes(group))) {
     return response(emptyLedger, null, 'FORBIDDEN', 'Sign in with an assigned demo role.')
   }
   if (!target || !/^[a-zA-Z0-9-]{16,64}$/.test(operationId) || !Number.isSafeInteger(version) || version < 0
-    || (name !== 'reviseRequest' && requestedTotal != null)) {
+    || (name !== 'reviseRequest' && requestedTotal != null)
+    || (name !== 'reportFailedHandoff' && returnReason != null)
+    || (name !== 'verifyReturn' && returnedQuantity != null)) {
     return response(await readLedger(), caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
   const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId)
@@ -91,6 +93,8 @@ export const runCommand = (async (event: CommandEvent) => {
   const routeFingerprint = `${baseFingerprint}:${target.bundleId}:${target.shelterId}`
   const fingerprint = name === 'reviseRequest' ? `${routeFingerprint}:${requestedTotal}`
     : name === 'acceptSplit' ? `${routeFingerprint}:${destination}`
+    : name === 'reportFailedHandoff' ? `${routeFingerprint}:${(returnReason ?? '').trim()}`
+    : name === 'verifyReturn' ? `${routeFingerprint}:${returnedQuantity}`
     : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)
@@ -108,7 +112,8 @@ export const runCommand = (async (event: CommandEvent) => {
   if (current.version !== version) {
     return await replay() ?? response(current, caller, 'CONFLICT', 'The run changed. Review the latest stock and try again.')
   }
-  const result = applyCommand(current, caller, name, target, new Date().toISOString(), requestedTotal, destination)
+  const result = applyCommand(current, caller, name, target, new Date().toISOString(),
+    requestedTotal, destination, returnReason, returnedQuantity)
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger
 

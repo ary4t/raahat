@@ -1,6 +1,6 @@
 # Raahat
 
-**Get donated blankets from a collection point to people who need them, even when demand changes mid-route.**
+**Get donated relief supplies from a collection point to night shelters that need them, even when demand changes mid-route.**
 
 Raahat is a winter relief dispatch prototype for [WeMakeDevs Winter Hacks](https://www.wemakedevs.org/aws/winter). A coordinator registers stock, a volunteer claims and collects it, and the shelter confirms what actually arrived.
 
@@ -10,11 +10,11 @@ Raahat is a winter relief dispatch prototype for [WeMakeDevs Winter Hacks](https
 
 | Flow | What you can verify |
 | --- | --- |
-| Local web demo | Register, request, claim, pick up and confirm receipt for a 20-blanket run. |
+| Local web demo | Register, request, claim, pick up and confirm receipt across winter relief categories (blankets, thermal mats, hot meals, ration kits, jackets, medical kits). |
 | Backend dispatch | Scoped Cognito roles, concurrent claim protection and retry-safe writes. |
-| Backend rerouting | Revise shelter demand in transit, preview and accept a split, and confirm each shelter’s portion independently. |
+| Web & API rerouting | Revise shelter demand in transit, preview and accept a split with stale-plan refresh, and confirm each shelter’s delivery independently. |
 
-The current web workspace covers the single-route flow. Demand revision and split delivery are available through the backend API. The live AWS walkthrough and web controls for split delivery are pending.
+The web workspace now covers both single-route runs and mid-route demand revision / split deliveries. Live AWS sandbox deployment and end-to-end AWS walkthrough are next (M5).
 
 ## Run locally
 
@@ -25,7 +25,7 @@ npm ci
 npm run dev
 ```
 
-Open the URL Vite prints. In **Live Dispatch**, register 20 blankets at the collection point, request 20 at the shelter, claim and collect as a volunteer, then confirm receipt at the shelter. The run ends with **20 received and zero incoming**. Refreshing resets the simulation.
+Open the URL Vite prints. In **Live Dispatch**, choose a supply category and quantity (e.g. 20 blankets, meal packs, or jackets) at the collection point, open a matching request at the shelter, claim and collect as a volunteer, then confirm receipt at the shelter. The run ends with **all units received and zero incoming**. Refreshing resets the simulation.
 
 ```sh
 npm test          # Shared workflow and backend handler tests
@@ -85,4 +85,4 @@ Submit once per team on the event’s submission form by **Sunday, December 20, 
 
 ## Credits
 
-Developed for the Winter Hacks Blanket Run brief. OpenAI Codex assisted with development and documentation. Attribution from the frontend is preserved in [the Motion Primitives license notice](apps/web/MOTION-PRIMITIVES-LICENSE.md).
+Developed for [WeMakeDevs Winter Hacks](https://www.wemakedevs.org/aws/winter) (Winter & Festive Season open brief on AWS). AI coding assistants (OpenAI Codex and Antigravity) assisted with development and documentation. Attribution from the frontend is preserved in [the Motion Primitives license notice](apps/web/MOTION-PRIMITIVES-LICENSE.md).

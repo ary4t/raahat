@@ -1,0 +1,17 @@
+# Local environment and AWS configuration
+.env
+.env.*
+.aws/
+.amplify/
+amplify_outputs.json
+amplify_outputs.*.json
+cdk.out/
+
+# Dependencies and generated frontend output
+node_modules/
+dist/
+.vite/
+coverage/
+*.log
+*.tsbuildinfo
+.DS_Store

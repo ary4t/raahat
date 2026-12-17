@@ -1,0 +1,22 @@
+# Local project notes
+/milestone.md
+
+# Local configuration and credentials
+.env
+.env.*
+.aws/
+
+# Generated AWS and Vite files
+.amplify/
+amplify_outputs.json
+amplify_outputs.*.json
+cdk.out/
+.vite/
+dist/
+
+# Local dependencies and test output
+node_modules/
+coverage/
+*.tsbuildinfo
+*.log
+.DS_Store

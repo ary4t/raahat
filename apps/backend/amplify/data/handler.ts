@@ -264,7 +264,7 @@ export const runCommand = (async (event: CommandEvent) => {
     || (name !== 'openNextShift' && (nextShiftId != null || shiftLabel != null))
     || (name !== 'closeShift' && physicalCount != null)
     || (name !== 'setPilotMode' && pilotMode != null)
-    || (!['receive', 'overridePriority', 'updateShelterStatus', 'declineException', 'declineDetour', 'resolveDiscrepancy', 'acknowledgePartialRemaining', 'closeShift', 'acceptPledgeIntake'].includes(name) && reason != null)) {
+    || (!['receive', 'overridePriority', 'updateShelterStatus', 'declineException', 'declineDetour', 'resolveDiscrepancy', 'acknowledgePartialRemaining', 'closeShift', 'acceptPledgeIntake', 'escalateShiftHandover', 'recordUnverifiedPhoneReport'].includes(name) && reason != null)) {
     return response(current, caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
   const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId, current)
@@ -308,6 +308,7 @@ export const runCommand = (async (event: CommandEvent) => {
     : name === 'pledgeDonation' ? `${routeFingerprint}:${item ?? 'BLANKET'}:${quantity ?? 0}:${pledgeId ?? ''}`
     : name === 'acceptPledgeIntake' ? `${routeFingerprint}:${pledgeId ?? ''}:${acceptedQuantity ?? ''}:${(reason ?? '').trim()}`
     : name === 'expirePledge' ? `${routeFingerprint}:${pledgeId ?? ''}`
+    : name === 'escalateShiftHandover' || name === 'recordUnverifiedPhoneReport' ? `${routeFingerprint}:${(reason ?? '').trim()}`
     : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)

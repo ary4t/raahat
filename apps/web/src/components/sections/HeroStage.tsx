@@ -186,6 +186,9 @@ interface HeroStageProps {
   onAcceptPledgeIntake?: (pledgeId: string, acceptedQuantity: number, reason?: string) => void
   onExpirePledge?: (pledgeId: string) => void
   onGetPledgeStatus?: (pledgeId: string) => Promise<import('../../cloud.ts').DonorPledgeStatusResult | null>
+  onAcceptShiftHandover?: () => void
+  onEscalateShiftHandover?: (reason?: string) => void
+  onRecordPhoneReport?: (bundleId: string, summary: string) => void
   onSwitchShift?: (shiftId: string) => void
   onPageEvents?: (nextOffset: number) => void
   onSyncNow?: () => void
@@ -249,6 +252,9 @@ export function HeroStage({
   onAcceptPledgeIntake,
   onExpirePledge,
   onGetPledgeStatus,
+  onAcceptShiftHandover,
+  onEscalateShiftHandover,
+  onRecordPhoneReport,
   onSwitchShift,
   onPageEvents,
   onSyncNow,
@@ -1827,6 +1833,9 @@ export function HeroStage({
                           onSetPilotMode={onSetPilotMode}
                           onInviteMember={onInviteMember}
                           onRevokeMember={onRevokeMember}
+                          onAcceptShiftHandover={onAcceptShiftHandover}
+                          onEscalateShiftHandover={onEscalateShiftHandover}
+                          onRecordPhoneReport={onRecordPhoneReport}
                         />
                       </div>
                     )}

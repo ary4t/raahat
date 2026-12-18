@@ -78,6 +78,9 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   pledgeDonation: 'Server-linked donor promise recorded awaiting yard intake',
   acceptPledgeIntake: 'Donor drop-off checked into yard stock and unused commitment closed',
   expirePledge: 'Expired no-show pledge released back to open shelter demand',
+  acceptShiftHandover: 'Incoming coordinator accepted shift carry-forward responsibility',
+  escalateShiftHandover: 'Unanswered shift handover escalated once to supervisor',
+  recordUnverifiedPhoneReport: 'Unverified phone report logged without moving physical inventory',
 }
 
 interface DispatchWorkspaceProps {
@@ -780,6 +783,38 @@ function DispatchWorkspaceInner({
     return cloud.getDonorPledgeStatus(pledgeId, activeOrgId, activeShiftId)
   }
 
+  const acceptShiftHandoverAction = () => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'acceptShiftHandover',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+    })
+  }
+
+  const escalateShiftHandoverAction = (reason?: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'escalateShiftHandover',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
+  }
+
+  const recordUnverifiedPhoneReportAction = (bundleId: string, summary: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'recordUnverifiedPhoneReport',
+      version: snapshot.version,
+      bundleId,
+      shelterId: route.shelterId,
+      reason: summary,
+    })
+  }
+
   const syncNow = () => {
     if (pending.current) void send(pending.current)
     else void refreshNow()
@@ -892,6 +927,9 @@ function DispatchWorkspaceInner({
           onAcceptPledgeIntake={acceptPledgeIntakeAction}
           onExpirePledge={expirePledgeAction}
           onGetPledgeStatus={fetchPledgeStatusAction}
+          onAcceptShiftHandover={acceptShiftHandoverAction}
+          onEscalateShiftHandover={escalateShiftHandoverAction}
+          onRecordPhoneReport={recordUnverifiedPhoneReportAction}
           onSwitchShift={shiftId => {
             setActiveShiftId(shiftId)
             setEventOffset(0)

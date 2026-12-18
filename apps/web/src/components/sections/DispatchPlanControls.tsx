@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type FormEvent } from 'react'
 import { itemShortLabel, type Urgency } from '@raahat/workflow'
-import type { MatchRanking, ReconciliationSummary, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
+import type { DispatchException, MatchRanking, ReconciliationSummary, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 
 const URGENCY_OPTIONS: Array<{ value: Urgency; label: string }> = [
@@ -316,16 +316,19 @@ export function VerifyReturnForm({
   total,
   itemLabel = 'supplies',
   returnReason,
+  disputedStatus = null,
   blocked,
   onVerify,
 }: {
   total: number
   itemLabel?: string
   returnReason?: string | null
+  disputedStatus?: 'awaiting_driver_ack' | 'driver_confirmed' | 'disputed' | null
   blocked: boolean
-  onVerify: (usableQuantity: number) => void
+  onVerify: (usableQuantity: number, evidenceNote?: string) => void
 }) {
   const [draft, setDraft] = useState(String(total))
+  const [evidenceNote, setEvidenceNote] = useState('')
   const [error, setError] = useState('')
   const id = useId()
   const usable = Number(draft)
@@ -334,12 +337,20 @@ export function VerifyReturnForm({
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (blocked) return
+    if (disputedStatus === 'awaiting_driver_ack') {
+      setError('Assigned driver must acknowledge the remaining count before yard check-in.')
+      return
+    }
+    if (disputedStatus === 'disputed' && !evidenceNote.trim()) {
+      setError('Enter verification evidence note before closing disputed units.')
+      return
+    }
     if (!valid) {
       setError(`Enter usable returned units between 0 and ${total}.`)
       return
     }
     setError('')
-    onVerify(usable)
+    onVerify(usable, evidenceNote.trim() || undefined)
   }
 
   return (
@@ -349,7 +360,9 @@ export function VerifyReturnForm({
           Return pending ({total} {itemLabel}) · {returnReason || 'Failed handoff'}
         </p>
         <p className="text-[13px] text-[var(--ink-secondary)]">
-          Inspect physical condition at the collection point before returning stock to available inventory.
+          {disputedStatus === 'awaiting_driver_ack'
+            ? 'Blocked until assigned driver acknowledges units still in hand or flags a discrepancy.'
+            : 'Inspect physical condition at the collection point before returning stock to available inventory.'}
         </p>
       </div>
       <label htmlFor={id} className="block text-[13px] font-semibold text-[var(--ink-primary)]">
@@ -370,7 +383,17 @@ export function VerifyReturnForm({
           }}
           className="w-28 min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-2 tabular-nums text-[var(--ink-primary)]"
         />
-        <MagneticButton type="submit" disabled={blocked} variant="primary" className="!min-h-[44px]">
+        {disputedStatus && (
+          <input
+            type="text"
+            value={evidenceNote}
+            onChange={e => { setEvidenceNote(e.target.value); setError('') }}
+            placeholder="Verification evidence note"
+            aria-label="Verification evidence note"
+            className="min-h-[44px] flex-1 min-w-[160px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm"
+          />
+        )}
+        <MagneticButton type="submit" disabled={blocked || disputedStatus === 'awaiting_driver_ack'} variant="primary" className="!min-h-[44px]">
           Verify physical return
         </MagneticButton>
       </div>
@@ -552,8 +575,9 @@ export function MatchRankingsPanel({
   canOverride: boolean
   blocked: boolean
   onSelectShelter: (shelterId: string) => void
-  onOverride?: (bundleId: string, shelterId: string) => void
+  onOverride?: (bundleId: string, shelterId: string, priorityReason?: string) => void
 }) {
+  const [overrideReason, setOverrideReason] = useState('')
   if (rankings.length === 0) return null
   return (
     <div className="space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
@@ -562,9 +586,19 @@ export function MatchRankingsPanel({
           Smart match ranking · {bundleId}
         </span>
         <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
-          Ranked by Urgency → Distance
+          Filtered by item, capacity &amp; open hours · Urgency → Distance
         </span>
       </div>
+      {canOverride && onOverride && (
+        <input
+          type="text"
+          value={overrideReason}
+          onChange={e => setOverrideReason(e.target.value)}
+          placeholder="Optional priority reason (recorded on ledger if pinning)"
+          aria-label="Coordinator priority reason"
+          className="min-h-[36px] w-full rounded-[7px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 py-1 text-[12px]"
+        />
+      )}
       <div className="space-y-1.5">
         {rankings.map(item => (
           <div
@@ -612,7 +646,10 @@ export function MatchRankingsPanel({
                 <button
                   type="button"
                   disabled={blocked}
-                  onClick={() => onOverride(bundleId, item.shelterId)}
+                  onClick={() => {
+                    onOverride(bundleId, item.shelterId, overrideReason.trim() || undefined)
+                    setOverrideReason('')
+                  }}
                   className="min-h-[32px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
                 >
                   Pin priority
@@ -850,6 +887,312 @@ export function ReconciliationPanel({
           Total damaged / written off across yard checks: {damagedTotal} units
         </div>
       )}
+    </section>
+  )
+}
+
+export function ShelterReadinessControls({
+  temporarilyClosed,
+  acceptingUntil,
+  lastConfirmedAt,
+  gateNotes,
+  blocked,
+  onUpdate,
+}: {
+  temporarilyClosed?: boolean
+  acceptingUntil?: string | null
+  lastConfirmedAt?: string | null
+  gateNotes?: string | null
+  blocked: boolean
+  onUpdate: (patch: { temporarilyClosed?: boolean; acceptingUntil?: string | null; gateNotes?: string | null }) => void
+}) {
+  const [untilDraft, setUntilDraft] = useState(acceptingUntil ?? '06:00 IST')
+  const [gateDraft, setGateDraft] = useState(gateNotes ?? '')
+  return (
+    <div className="space-y-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
+          Night-shift readiness &amp; gate hours
+        </span>
+        <span className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold ${
+          temporarilyClosed
+            ? 'bg-[var(--error-bg)] text-[var(--error-ink)]'
+            : 'bg-[var(--tint-mint)] text-[var(--accent-mint)]'
+        }`}>
+          {temporarilyClosed ? 'Temporarily closed' : 'Open & accepting'}
+        </span>
+      </div>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <input
+          type="text"
+          value={untilDraft}
+          onChange={e => setUntilDraft(e.target.value)}
+          placeholder="Accepting until (e.g. 06:00 IST)"
+          aria-label="Accepting until time"
+          className="min-h-[38px] rounded-[7px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 py-1 text-[12.5px]"
+        />
+        <input
+          type="text"
+          value={gateDraft}
+          onChange={e => setGateDraft(e.target.value)}
+          placeholder="Gate landmark & night entry notes"
+          aria-label="Gate notes for courier"
+          className="min-h-[38px] rounded-[7px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 py-1 text-[12.5px]"
+        />
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
+          {lastConfirmedAt ? `Confirmed at ${lastConfirmedAt.slice(11, 16)} UTC` : 'Not confirmed yet this shift'}
+        </span>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={blocked}
+            onClick={() => onUpdate({ temporarilyClosed: false, acceptingUntil: untilDraft, gateNotes: gateDraft })}
+            className="min-h-[36px] rounded-[7px] bg-[var(--primary)] px-3 py-1 text-[12px] font-semibold text-[var(--on-primary)] cursor-pointer disabled:opacity-60"
+          >
+            Confirm open &amp; ready
+          </button>
+          <button
+            type="button"
+            disabled={blocked}
+            onClick={() => onUpdate({ temporarilyClosed: !temporarilyClosed, gateNotes: gateDraft })}
+            className="min-h-[36px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1 text-[12px] font-semibold text-[var(--ink-primary)] cursor-pointer disabled:opacity-60"
+          >
+            {temporarilyClosed ? 'Reopen shelter' : 'Mark temporarily closed'}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function PartialReceiptControls({
+  maxQuantity,
+  itemLabel,
+  blocked,
+  onPartialReceive,
+}: {
+  maxQuantity: number
+  itemLabel: string
+  blocked: boolean
+  onPartialReceive: (acceptedQuantity: number) => void
+}) {
+  const [accepted, setAccepted] = useState(String(Math.max(1, maxQuantity - 1)))
+  const [error, setError] = useState('')
+  if (maxQuantity < 2) return null
+  const num = Number(accepted)
+  const valid = Number.isSafeInteger(num) && num >= 1 && num < maxQuantity
+
+  return (
+    <form
+      noValidate
+      onSubmit={e => {
+        e.preventDefault()
+        if (blocked) return
+        if (!valid) {
+          setError(`Enter partial accepted units between 1 and ${maxQuantity - 1}.`)
+          return
+        }
+        setError('')
+        onPartialReceive(num)
+      }}
+      className="space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5"
+    >
+      <div className="text-[13px] font-semibold text-[var(--ink-primary)]">
+        Can accept only part of {maxQuantity} {itemLabel}?
+      </div>
+      <p className="text-[12px] text-[var(--ink-secondary)]">
+        Record what the shelter accepts now; the rest stays with the driver awaiting acknowledgement.
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          type="number"
+          min={1}
+          max={maxQuantity - 1}
+          value={accepted}
+          onChange={e => { setAccepted(e.target.value); setError('') }}
+          aria-label="Partial accepted quantity"
+          className="w-24 min-h-[40px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1 tabular-nums text-sm"
+        />
+        <button
+          type="submit"
+          disabled={blocked}
+          className="min-h-[40px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-[12.5px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+        >
+          Accept {valid ? num : '—'} &amp; leave {valid ? maxQuantity - num : '—'} with driver
+        </button>
+      </div>
+      {error && <p role="alert" className="text-[12.5px] text-[var(--error-ink)]">{error}</p>}
+    </form>
+  )
+}
+
+export function AckPartialCustodyControls({
+  quantity,
+  itemLabel,
+  blocked,
+  onAck,
+}: {
+  quantity: number
+  itemLabel: string
+  blocked: boolean
+  onAck: (missingQuantity?: number, note?: string) => void
+}) {
+  const [missingDraft, setMissingDraft] = useState('0')
+  const [note, setNote] = useState('')
+  const [error, setError] = useState('')
+  const missingNum = Number(missingDraft)
+  const validMissing = Number.isSafeInteger(missingNum) && missingNum >= 0 && missingNum <= quantity
+
+  return (
+    <div className="space-y-2.5 rounded-[10px] border border-[var(--accent-coral)]/30 bg-[var(--tint-amber)] p-3.5">
+      <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+        Driver acknowledgement required for remaining {quantity} {itemLabel}
+      </div>
+      <p className="text-[12.5px] text-[var(--ink-secondary)]">
+        Confirm all {quantity} units are still in your custody, or record missing/disputed units with evidence (missing items are never marked available or damaged).
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="text-[12px] font-medium text-[var(--ink-secondary)]">
+          Missing
+          <input
+            type="number"
+            min={0}
+            max={quantity}
+            value={missingDraft}
+            onChange={e => { setMissingDraft(e.target.value); setError('') }}
+            className="ml-1.5 w-20 min-h-[38px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 tabular-nums text-sm"
+          />
+        </label>
+        <input
+          type="text"
+          value={note}
+          onChange={e => { setNote(e.target.value); setError('') }}
+          placeholder="Evidence / discrepancy note"
+          aria-label="Evidence note"
+          className="min-h-[38px] flex-1 min-w-[160px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1 text-sm"
+        />
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <MagneticButton
+          disabled={blocked || !validMissing}
+          onClick={() => {
+            if (!validMissing) {
+              setError(`Enter missing units between 0 and ${quantity}.`)
+              return
+            }
+            if (missingNum > 0 && !note.trim()) {
+              setError('Enter an evidence note before reporting missing units.')
+              return
+            }
+            setError('')
+            onAck(missingNum, note.trim() || undefined)
+          }}
+          variant="primary"
+          className="!min-h-[42px]"
+        >
+          {missingNum > 0 ? `Report ${missingNum} missing & keep ${quantity - missingNum}` : `Acknowledge ${quantity} in hand`}
+        </MagneticButton>
+      </div>
+      {error && <p role="alert" className="text-[12.5px] text-[var(--error-ink)]">{error}</p>}
+    </div>
+  )
+}
+
+export function ExceptionQueuePanel({
+  exceptions,
+  blocked,
+  onAckException,
+  onNotify,
+}: {
+  exceptions: DispatchException[]
+  blocked: boolean
+  onAckException?: (id: string, decision: 'acknowledged' | 'declined', bundleId: string, shelterId: string | null) => void
+  onNotify?: (text: string, tone?: 'success' | 'info') => void
+}) {
+  if (exceptions.length === 0) return null
+  const summaryText = exceptions.map(ex => ex.privacySafeSummary).join('\n')
+  const copySummary = () => {
+    void navigator.clipboard?.writeText(summaryText)
+    onNotify?.('Copied privacy-safe shift handoff summary', 'info')
+  }
+  return (
+    <section
+      aria-label="Night-shift exception queue"
+      className="space-y-3 rounded-[12px] border border-[var(--accent-coral)]/25 bg-[var(--surface-container-low)] p-4 text-left"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+        <div>
+          <h3 className="text-[14px] font-bold text-[var(--ink-primary)]">
+            Night-shift exception queue ({exceptions.length})
+          </h3>
+          <p className="text-[12px] text-[var(--ink-secondary)]">
+            Deduplicated by trip &amp; revision · Unacknowledged items escalate once to Coordinator
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={copySummary}
+          className="min-h-[34px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1 font-mono text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+        >
+          Copy handoff summary
+        </button>
+      </div>
+      <div className="space-y-2">
+        {exceptions.map(ex => (
+          <div
+            key={ex.id}
+            className="flex flex-wrap items-start justify-between gap-3 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3 text-[12.5px]"
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-mono text-[11px] font-bold text-[var(--primary)]">{ex.bundleId}</span>
+                <span className={`rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold ${
+                  ex.status === 'escalated'
+                    ? 'bg-[var(--error-bg)] text-[var(--error-ink)]'
+                    : ex.status === 'acknowledged'
+                      ? 'bg-[var(--tint-mint)] text-[var(--accent-mint)]'
+                      : ex.status === 'declined'
+                        ? 'bg-[var(--surface-container-high)] text-[var(--ink-secondary)]'
+                        : 'bg-[var(--tint-amber)] text-[var(--tertiary)]'
+                }`}>
+                  {ex.escalatedToCoordinator ? 'Escalated to coordinator' : ex.status}
+                </span>
+                <span className="font-mono text-[11px] text-[var(--ink-tertiary)] tabular-nums">
+                  {ex.ageMinutes}m · Owner: {ex.responsibleActor}
+                </span>
+              </div>
+              <div className="font-semibold text-[var(--ink-primary)]">{ex.whatChanged}</div>
+              <div className="text-[12px] text-[var(--ink-secondary)]">
+                Holder: {ex.holder} · Next: {ex.nextAction}
+              </div>
+            </div>
+            {onAckException && ex.status !== 'acknowledged' && (
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  disabled={blocked}
+                  onClick={() => onAckException(ex.id, 'acknowledged', ex.bundleId, ex.shelterId)}
+                  className="min-h-[34px] rounded-[6px] bg-[var(--primary)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--on-primary)] cursor-pointer disabled:opacity-60"
+                >
+                  Acknowledge
+                </button>
+                {ex.status !== 'declined' && (
+                  <button
+                    type="button"
+                    disabled={blocked}
+                    onClick={() => onAckException(ex.id, 'declined', ex.bundleId, ex.shelterId)}
+                    className="min-h-[34px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer disabled:opacity-60"
+                  >
+                    Decline
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
     </section>
   )
 }

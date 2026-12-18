@@ -5,6 +5,10 @@ import {
   applyCommand, canCommand, dispatchGroups, dispatchSnapshot, emptyLedger, findShelter, findTarget, normalizeLedger,
   proposeSplit, publicDiscoverySnapshot, type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
 } from '../../src/dispatch-ledger.ts'
+import {
+  applyShiftCommand, createEmptyShiftStore, readShiftEventsPage, readShiftWorkspace, receiptStorageKey, resolveMember,
+  type CompactOperationReceipt, type ShiftCommand, type ShiftStore,
+} from '../../src/shift-ledger.ts'
 
 type Receipt = { fingerprint: string; run: StoredLedger; code?: string; message?: string }
 type QueryHandler = Schema['getRun']['functionHandler']
@@ -15,10 +19,15 @@ type QueryEvent = Parameters<QueryHandler>[0]
 type PublicDiscoveryEvent = Parameters<PublicDiscoveryHandler>[0]
 type CommandEvent = Parameters<CommandHandler>[0]
 type PreviewEvent = Parameters<PreviewHandler>[0]
+type ShiftEventsQueryHandler = Schema['getShiftEvents']['functionHandler']
+type ShiftCommandHandler = Schema['runShiftCommand']['functionHandler']
+type ShiftEventsQueryEvent = Parameters<ShiftEventsQueryHandler>[0]
+type ShiftCommandEvent = Parameters<ShiftCommandHandler>[0]
 
 const table = process.env.RUN_TABLE!
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
 const runKey = 'RUN#BR-001'
+const shiftStoreKey = 'SHIFT_STORE#GLOBAL'
 
 function identityOf(value: unknown): Identity | null {
   if (typeof value !== 'object' || value === null || !('sub' in value) || !('groups' in value)) return null
@@ -40,7 +49,9 @@ function response(ledger: Ledger, caller: Identity | null, code = 'OK', message 
     ok: code === 'OK' || code === 'CLAIM_RELEASED',
     code,
     message,
-    snapshot: JSON.stringify(dispatchSnapshot(ledger, caller)),
+    snapshot: JSON.stringify(dispatchSnapshot(ledger, caller, new Date().toISOString(), {
+      exceptionEscalationMinutes: process.env.EXCEPTION_ESCALATION_MINUTES,
+    })),
     plan,
   }
 }
@@ -83,6 +94,8 @@ export const runCommand = (async (event: CommandEvent) => {
   const {
     operationId, action, version, bundleId, shelterId, requestedTotal, destinationShelterId,
     returnReason, returnedQuantity, item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity,
+    receivedQuantity, missingQuantity, temporarilyClosed, acceptingUntil, gateNotes, priorityReason,
+    exceptionId, exceptionDecision,
   } = event.arguments
   const name = action as CommandName
   if (!caller || !caller.groups.some(group => dispatchGroups.includes(group))) {
@@ -92,13 +105,18 @@ export const runCommand = (async (event: CommandEvent) => {
   const target = findTarget(bundleId ?? 'BR-001', shelterId ?? 'A', current)
   if (!target || !/^[a-zA-Z0-9-]{16,64}$/.test(operationId) || !Number.isSafeInteger(version) || version < 0
     || (name !== 'reviseRequest' && requestedTotal != null)
-    || (name !== 'reportFailedHandoff' && returnReason != null)
+    || (name !== 'reportFailedHandoff' && name !== 'ackPartialCustody' && name !== 'ackException' && name !== 'verifyReturn' && returnReason != null)
     || (name !== 'verifyReturn' && returnedQuantity != null)
     || (name !== 'register' && name !== 'request' && (item != null || quantity != null))
     || (name !== 'request' && name !== 'reviseRequest' && urgency != null)
     || (name !== 'addPoint' && name !== 'addShelter' && hubName != null)
     || (name !== 'addShelter' && (distanceKm != null || managerGroup != null))
-    || (name !== 'repackBundle' && splitQuantity != null)) {
+    || (name !== 'repackBundle' && splitQuantity != null)
+    || (name !== 'partialReceive' && receivedQuantity != null)
+    || (name !== 'ackPartialCustody' && missingQuantity != null)
+    || (name !== 'updateShelterStatus' && (temporarilyClosed != null || acceptingUntil != null || gateNotes != null))
+    || (name !== 'overridePriority' && priorityReason != null)
+    || (name !== 'ackException' && (exceptionId != null || exceptionDecision != null))) {
     return response(current, caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
   const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId, current)
@@ -122,6 +140,11 @@ export const runCommand = (async (event: CommandEvent) => {
     : name === 'addPoint' ? `${routeFingerprint}:${(hubName ?? '').trim()}`
     : name === 'addShelter' ? `${routeFingerprint}:${(hubName ?? '').trim()}:${distanceKm ?? 1.8}:${managerGroup ?? 'ShelterManager'}`
     : name === 'repackBundle' ? `${routeFingerprint}:${splitQuantity}`
+    : name === 'partialReceive' ? `${routeFingerprint}:${receivedQuantity}`
+    : name === 'ackPartialCustody' ? `${routeFingerprint}:${missingQuantity ?? 0}:${(returnReason ?? '').trim()}`
+    : name === 'updateShelterStatus' ? `${routeFingerprint}:${temporarilyClosed ?? ''}:${acceptingUntil ?? ''}:${(gateNotes ?? '').trim()}`
+    : name === 'overridePriority' ? `${routeFingerprint}:${(priorityReason ?? '').trim()}`
+    : name === 'ackException' ? `${routeFingerprint}:${exceptionId ?? ''}:${exceptionDecision ?? ''}:${(returnReason ?? '').trim()}`
     : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)
@@ -142,6 +165,10 @@ export const runCommand = (async (event: CommandEvent) => {
     requestedTotal, destination, returnReason, returnedQuantity, {
       requestedTotal, destinationShelterId: destination, returnReason, returnedQuantity,
       item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity,
+      receivedQuantity, missingQuantity, temporarilyClosed, acceptingUntil, gateNotes, priorityReason,
+      exceptionId, exceptionDecision,
+      reservationTtlMinutes: process.env.RESERVATION_TTL_MINUTES,
+      exceptionEscalationMinutes: process.env.EXCEPTION_ESCALATION_MINUTES,
     })
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger
@@ -190,7 +217,128 @@ export const runCommand = (async (event: CommandEvent) => {
   }
 }) satisfies CommandHandler
 
-type DispatchEvent = (QueryEvent | PublicDiscoveryEvent | CommandEvent | PreviewEvent) & {
+async function readShiftStore(): Promise<ShiftStore> {
+  const stored = await read<ShiftStore & { pk?: string }>(shiftStoreKey)
+  if (!stored) return createEmptyShiftStore()
+  const { pk: _pk, ...rest } = stored
+  return rest
+}
+
+export const getShiftEvents = (async (event: ShiftEventsQueryEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', eventsJson: '[]', nextCursor: null, totalCount: 0 }
+  }
+  const store = await readShiftStore()
+  const page = readShiftEventsPage(store, caller.sub, {
+    orgIdHint: event.arguments.orgIdHint ?? undefined,
+    shiftId: event.arguments.shiftId ?? undefined,
+    cursor: event.arguments.cursor ?? undefined,
+    limit: event.arguments.limit ?? undefined,
+  })
+  if (!page.ok) {
+    return { ok: false, code: page.code, eventsJson: '[]', nextCursor: null, totalCount: 0 }
+  }
+  return {
+    ok: true,
+    code: 'OK',
+    eventsJson: JSON.stringify(page.events),
+    nextCursor: page.nextCursor,
+    totalCount: page.totalCount,
+  }
+}) satisfies ShiftEventsQueryHandler
+
+export const runShiftCommand = (async (event: ShiftCommandEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Authentication required.', workspaceJson: 'null', receiptJson: null }
+  }
+  const store = await readShiftStore()
+  let parsedCommand: ShiftCommand
+  try {
+    parsedCommand = JSON.parse(event.arguments.commandJson) as ShiftCommand
+  } catch {
+    return { ok: false, code: 'INVALID_INPUT', message: 'Invalid command payload.', workspaceJson: 'null', receiptJson: null }
+  }
+  const member = resolveMember(store, caller.sub, event.arguments.orgIdHint ?? undefined)
+  if (!member) {
+    return { ok: false, code: 'FORBIDDEN', message: 'No active organization membership.', workspaceJson: 'null', receiptJson: null }
+  }
+  const compactKey = receiptStorageKey(member.orgId, caller.sub, event.arguments.operationId)
+  const existingReceipt = await read<CompactOperationReceipt & { pk?: string }>(compactKey)
+  if (existingReceipt) {
+    const { pk: _pk, ...receiptOnly } = existingReceipt
+    return {
+      ok: true,
+      code: receiptOnly.code,
+      message: receiptOnly.message,
+      workspaceJson: JSON.stringify(readShiftWorkspace(store, caller.sub, member.orgId)),
+      receiptJson: JSON.stringify(receiptOnly),
+    }
+  }
+
+  const applied = applyShiftCommand(
+    store,
+    caller.sub,
+    { ...parsedCommand, operationId: event.arguments.operationId, expectedVersion: event.arguments.expectedVersion },
+    new Date().toISOString(),
+    member.orgId,
+  )
+  if (!applied.ok) {
+    return {
+      ok: false,
+      code: applied.code,
+      message: applied.message,
+      workspaceJson: JSON.stringify(readShiftWorkspace(store, caller.sub, member.orgId)),
+      receiptJson: null,
+    }
+  }
+
+  const expectedVer = event.arguments.expectedVersion
+  try {
+    await db.send(new TransactWriteCommand({
+      TransactItems: [
+        {
+          Put: {
+            TableName: table,
+            Item: { pk: shiftStoreKey, ...applied.store },
+            ...(expectedVer === 0 ? { ConditionExpression: 'attribute_not_exists(pk)' } : {
+              ConditionExpression: '#version = :expected',
+              ExpressionAttributeNames: { '#version': 'version' },
+              ExpressionAttributeValues: { ':expected': expectedVer },
+            }),
+          },
+        },
+        {
+          Put: {
+            TableName: table,
+            Item: { pk: compactKey, ...applied.receipt },
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+      ],
+    }))
+    return {
+      ok: true,
+      code: applied.receipt.code,
+      message: applied.receipt.message,
+      workspaceJson: JSON.stringify(readShiftWorkspace(applied.store, caller.sub, member.orgId)),
+      receiptJson: JSON.stringify(applied.receipt),
+    }
+  } catch {
+    return {
+      ok: false,
+      code: 'CONFLICT',
+      message: 'Shift ledger changed concurrently; refresh before retrying.',
+      workspaceJson: JSON.stringify(readShiftWorkspace(await readShiftStore(), caller.sub, member.orgId)),
+      receiptJson: null,
+    }
+  }
+}) satisfies ShiftCommandHandler
+
+type DispatchEvent = (
+  QueryEvent | PublicDiscoveryEvent | CommandEvent | PreviewEvent | ShiftEventsQueryEvent | ShiftCommandEvent
+) & {
   fieldName?: string
   info?: { fieldName?: string }
 }
@@ -202,6 +350,8 @@ export async function handler(event: DispatchEvent) {
     case 'getRun': return getRun(event as QueryEvent)
     case 'previewSplit': return previewSplit(event as PreviewEvent)
     case 'runCommand': return runCommand(event as CommandEvent)
+    case 'getShiftEvents': return getShiftEvents(event as ShiftEventsQueryEvent)
+    case 'runShiftCommand': return runShiftCommand(event as ShiftCommandEvent)
     default: throw new Error('Unknown dispatch operation')
   }
 }

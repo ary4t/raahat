@@ -7,6 +7,16 @@ import {
   applyShelterRevision,
   computeRemainingOpen,
 } from '../src/lib/platform-invariants.ts'
+import {
+  clearScopedDispatchStorage,
+  commandFingerprint,
+  loadScopedDraft,
+  loadScopedPendingCommand,
+  loadScopedSnapshotCache,
+  saveScopedDraft,
+  saveScopedPendingCommand,
+  saveScopedSnapshotCache,
+} from '../src/lib/dispatch-recovery.ts'
 
 test('donation, NGO/transit staging, and partial receipt conserve units and enforce single-use OTP', () => {
   let req = {
@@ -116,4 +126,54 @@ test('updated shelter requirement bumps version, blocks below received, and reje
   const freshCommit = applyDonorPromise(revised.req, 3, 3)
   assert.equal(freshCommit.ok, true)
   assert.equal(computeRemainingOpen(freshCommit.req), 0)
+})
+
+test('M9B scoped dispatch recovery isolates cache/pending commands across shared-phone users and wipes on sign-out', () => {
+  const store = new Map()
+  const memStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, val) => store.set(key, String(val)),
+    removeItem: key => store.delete(key),
+  }
+
+  const snapA = { version: 7, canRegister: false, canVolunteer: true, shelters: [], routes: [] }
+  const cmdA = {
+    action: 'pickup',
+    version: 7,
+    bundleId: 'BR-001',
+    shelterId: 'A',
+    operationId: 'op-1234-5678-9012-3456',
+  }
+
+  saveScopedSnapshotCache('vol-1', 'RUN#BR-001', snapA, 1700000000000, memStorage)
+  saveScopedPendingCommand('vol-1', 'RUN#BR-001', cmdA, 1700000001000, memStorage)
+  saveScopedDraft('vol-1', 'RUN#BR-001', 'Gate 2 landmark verified', memStorage)
+
+  // Reload as same user restores cache, draft, and exact operationId + unchanged fingerprint
+  const loadedSnapA = loadScopedSnapshotCache('vol-1', 'RUN#BR-001', memStorage)
+  assert.equal(loadedSnapA.snapshot.version, 7)
+  const loadedPendingA = loadScopedPendingCommand('vol-1', 'RUN#BR-001', memStorage)
+  assert.equal(loadedPendingA.command.operationId, 'op-1234-5678-9012-3456')
+  assert.equal(loadedPendingA.fingerprint, commandFingerprint(cmdA))
+  assert.equal(loadScopedDraft('vol-1', 'RUN#BR-001', memStorage), 'Gate 2 landmark verified')
+
+  // Second user logging in on the same device sees zero cached trip, zero pending command, zero draft
+  assert.equal(loadScopedSnapshotCache('vol-2', 'RUN#BR-001', memStorage), null)
+  assert.equal(loadScopedPendingCommand('vol-2', 'RUN#BR-001', memStorage), null)
+  assert.equal(loadScopedDraft('vol-2', 'RUN#BR-001', memStorage), '')
+
+  // Different run key also stays isolated
+  assert.equal(loadScopedSnapshotCache('vol-1', 'RUN#SHIFT-2', memStorage), null)
+
+  // Tampered pending command input (fingerprint mismatch) is rejected instead of replayed
+  const keyPendingA = 'raahat-dispatch-pending-v2:vol-1'
+  const rawTampered = JSON.parse(memStorage.getItem(keyPendingA))
+  rawTampered.command.bundleId = 'BR-999'
+  memStorage.setItem(keyPendingA, JSON.stringify(rawTampered))
+  assert.equal(loadScopedPendingCommand('vol-1', 'RUN#BR-001', memStorage), null)
+
+  // Sign-out wipes scoped cache, pending record, and draft cleanly
+  clearScopedDispatchStorage('vol-1', memStorage)
+  assert.equal(loadScopedSnapshotCache('vol-1', 'RUN#BR-001', memStorage), null)
+  assert.equal(loadScopedDraft('vol-1', 'RUN#BR-001', memStorage), '')
 })

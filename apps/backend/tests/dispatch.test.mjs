@@ -3,6 +3,7 @@ import { mock, test } from 'node:test'
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import { getRun, handler, runCommand } from '../amplify/data/handler.ts'
 import { applyAction, initialState } from '@raahat/workflow'
+import { applyCommand, dispatchSnapshot } from '../src/dispatch-ledger.ts'
 
 const coordinator = { sub: 'coordinator', groups: ['Coordinator'] }
 const managerA = { sub: 'manager-a', groups: ['ShelterManager'] }
@@ -911,4 +912,158 @@ test('getPublicDiscovery exposes approved shelter needs without private owner or
   assert.equal(rawText.includes('events'), false)
   assert.equal(rawText.includes('claimVersion'), false)
   assert.equal(rawText.includes('returnReason'), false)
+})
+
+test('configurable trial TTL preserves relay stock at Shelter A and flags late in-transit custody without auto-release', { timeout: 3000 }, async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event } = client()
+
+  // Set up relay stock (15 units) held at Shelter A for Shelter B
+  for (const cmd of [
+    event(coordinator, 'register', 0),
+    event(managerA, 'request', 1),
+    event(volunteer1, 'claim', 2),
+    event(volunteer1, 'pickup', 3),
+    event(managerA, 'reviseRequest', 4, 'BR-001', 'A', 5),
+  ]) assert.equal((await runCommand(cmd)).code, 'OK')
+  const reqB = event(managerB, 'request', 5, 'BR-001', 'B')
+  reqB.arguments.quantity = 18
+  assert.equal((await runCommand(reqB)).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'requestRelay', 6))).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'confirmRelay', 7))).code, 'OK')
+
+  // Apply configurable 15-minute trial expiry directly on BR-001-RELAY claim and race pickup vs expiry
+  const storedBefore = table.items.get('RUN#BR-001')
+  const claimedAt = '2026-12-18T10:00:00.000Z'
+  const claimed = applyCommand(storedBefore, volunteer2, 'claim', { bundleId: 'BR-001-RELAY', shelterId: 'B' }, claimedAt, undefined, undefined, undefined, undefined, {
+    reservationTtlMinutes: 15,
+  })
+  assert.equal(claimed.ok, true)
+  assert.equal(claimed.ledger.bundles['BR-001-RELAY'].claimExpiresAt, '2026-12-18T10:15:00.000Z')
+  assert.equal(claimed.ledger.bundles['BR-001-RELAY'].heldAtShelterId, 'A')
+
+  // Pickup at 10:15:00Z loses the expiry race cleanly with CLAIM_RELEASED and preserves heldAtShelterId: 'A'
+  const expiredPickup = applyCommand(claimed.ledger, volunteer2, 'pickup', { bundleId: 'BR-001-RELAY', shelterId: 'B' }, '2026-12-18T10:15:00.000Z')
+  assert.equal(expiredPickup.ok, true)
+  assert.equal(expiredPickup.code, 'CLAIM_RELEASED')
+  assert.equal(expiredPickup.ledger.bundles['BR-001-RELAY'].status, 'available')
+  assert.equal(expiredPickup.ledger.bundles['BR-001-RELAY'].heldAtShelterId, 'A')
+
+  // Re-running expireReservation afterwards produces INVALID_TRANSITION (exactly one release outcome)
+  const secondExpire = applyCommand(expiredPickup.ledger, coordinator, 'expireReservation', { bundleId: 'BR-001-RELAY', shelterId: 'B' }, '2026-12-18T10:16:00.000Z')
+  assert.equal(secondExpire.ok, false)
+
+  // Collected in-transit bundle records pickedUpAt, flags late after 45m for human escalation, and never auto-expires
+  const reClaimed = applyCommand(expiredPickup.ledger, volunteer2, 'claim', { bundleId: 'BR-001-RELAY', shelterId: 'B' }, '2026-12-18T10:20:00.000Z')
+  assert.equal(reClaimed.ok, true)
+  const picked = applyCommand(reClaimed.ledger, volunteer2, 'pickup', { bundleId: 'BR-001-RELAY', shelterId: 'B' }, '2026-12-18T10:25:00.000Z')
+  assert.equal(picked.ok, true)
+  assert.equal(picked.ledger.bundles['BR-001-RELAY'].pickedUpAt, '2026-12-18T10:25:00.000Z')
+
+  const lateSnap = dispatchSnapshot(picked.ledger, coordinator, '2026-12-18T11:20:00.000Z')
+  const relayRoute = lateSnap.routes.find(r => r.deliveryBundleId === 'BR-001-RELAY' && r.shelterId === 'B')
+  assert.equal(relayRoute.inTransitLate, true)
+  assert.equal(relayRoute.inTransitMinutes, 55)
+
+  const refuseExpireInTransit = applyCommand(picked.ledger, coordinator, 'expireReservation', { bundleId: 'BR-001-RELAY', shelterId: 'B' }, '2026-12-18T11:20:00.000Z')
+  assert.equal(refuseExpireInTransit.ok, false)
+})
+
+test('M9C excludes closed critical shelter with reason, escalates missed exception once, and enforces partial receipt custody', { timeout: 3000 }, async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event } = client()
+
+  // Register 20 blankets at BR-001; A requests 20, B requests 18 (CRITICAL)
+  assert.equal((await runCommand(event(coordinator, 'register', 0))).code, 'OK')
+  const reqA = event(managerA, 'request', 1, 'BR-001', 'A')
+  reqA.arguments.quantity = 20
+  assert.equal((await runCommand(reqA)).code, 'OK')
+  const reqB = event(managerB, 'request', 2, 'BR-001', 'B')
+  reqB.arguments.quantity = 18
+  reqB.arguments.urgency = 'CRITICAL'
+  assert.equal((await runCommand(reqB)).code, 'OK')
+
+  // Mark Shelter B temporarily closed -> CRITICAL shelter B must be excluded with explicit reason & blocked on claim/override
+  const closeB = event(managerB, 'updateShelterStatus', 3, 'BR-001', 'B')
+  closeB.arguments.temporarilyClosed = true
+  closeB.arguments.gateNotes = 'Gate locked for fumigation until 05:00'
+  assert.equal((await runCommand(closeB)).code, 'OK')
+
+  const snapClosed = dispatchSnapshot(table.items.get('RUN#BR-001'), volunteer1, '2026-12-19T02:00:00.000Z')
+  const rankingB = snapClosed.routes[0].matchRankings.find(r => r.shelterId === 'B')
+  assert.equal(rankingB.eligible, false)
+  assert.match(rankingB.reason, /Excluded · Shelter temporarily closed/i)
+  assert.equal((await runCommand(event(volunteer1, 'claim', 4, 'BR-001', 'B'))).code, 'INVALID_TRANSITION')
+
+  // Reopen Shelter B with accepting-until window, claim/pickup 20 for A, revise A down to 5, then split 5 to A and 15 to B
+  const reopenB = event(managerB, 'updateShelterStatus', 4, 'BR-001', 'B')
+  reopenB.arguments.temporarilyClosed = false
+  reopenB.arguments.acceptingUntil = '2026-12-19T06:00:00.000Z'
+  assert.equal((await runCommand(reopenB)).code, 'OK')
+
+  // Split 20 blankets: 5 at A, 15 in transit to B (requested 18)
+  const stored4 = table.items.get('RUN#BR-001')
+  const cClaim = applyCommand(stored4, volunteer1, 'claim', { bundleId: 'BR-001', shelterId: 'A' }, '2026-12-19T02:05:00.000Z')
+  assert.equal(cClaim.ok, true)
+  const cPick = applyCommand(cClaim.ledger, volunteer1, 'pickup', { bundleId: 'BR-001', shelterId: 'A' }, '2026-12-19T02:10:00.000Z')
+  assert.equal(cPick.ok, true)
+  const cRevA = applyCommand(cPick.ledger, managerA, 'reviseRequest', { bundleId: 'BR-001', shelterId: 'A' }, '2026-12-19T02:11:00.000Z', 5)
+  assert.equal(cRevA.ok, true)
+  const cSplit = applyCommand(cRevA.ledger, volunteer1, 'acceptSplit', { bundleId: 'BR-001', shelterId: 'A' }, '2026-12-19T02:12:00.000Z', undefined, 'B')
+  assert.equal(cSplit.ok, true)
+  const cRecvA = applyCommand(cSplit.ledger, managerA, 'receive', { bundleId: 'BR-001-A', shelterId: 'A' }, '2026-12-19T02:20:00.000Z')
+  assert.equal(cRecvA.ok, true)
+
+  // Check missed_arrival exception escalates once to Coordinator after 45m+ without acknowledgement
+  const lateSnap = dispatchSnapshot(cRecvA.ledger, coordinator, '2026-12-19T03:05:00.000Z', {
+    exceptionEscalationMinutes: 30,
+  })
+  const missedEx = lateSnap.exceptions.find(e => e.kind === 'missed_arrival' && e.bundleId === 'BR-001-B')
+  assert.ok(missedEx)
+  assert.equal(missedEx.status, 'escalated')
+  assert.equal(missedEx.escalatedToCoordinator, true)
+  assert.equal(missedEx.responsibleActor, 'Coordinator')
+  assert.equal(lateSnap.exceptions.filter(e => e.id === missedEx.id).length, 1)
+
+  // Pilot partial receipt at B: B accepts only 12 of 15 -> 5 at A + 12 at B + 3 with volunteer1 = 20, and B still needs 6
+  const partB = applyCommand(cRecvA.ledger, managerB, 'partialReceive', { bundleId: 'BR-001-B', shelterId: 'B' }, '2026-12-19T03:10:00.000Z', undefined, undefined, undefined, undefined, {
+    receivedQuantity: 12,
+  })
+  assert.equal(partB.ok, true)
+  const snapPartial = dispatchSnapshot(partB.ledger, volunteer1, '2026-12-19T03:11:00.000Z')
+  const demandB = snapPartial.reconciliation.shelterNeeds.find(s => s.shelterId === 'B')
+  assert.equal(demandB.received, 12)
+  assert.equal(demandB.needed, 6)
+  const group1 = snapPartial.reconciliation.groups[0]
+  assert.equal(group1.states.delivered, 17) // 5 at A + 12 at B
+  assert.equal(group1.states.returnPending, 3) // 3 still with driver
+
+  // Second account (coordinator / volunteer2) CANNOT close unresolved 3 before volunteer1 acknowledges or without evidence
+  const unauthAck = applyCommand(partB.ledger, volunteer2, 'ackPartialCustody', { bundleId: 'BR-001-B-HOLD', shelterId: 'B' }, '2026-12-19T03:12:00.000Z')
+  assert.equal(unauthAck.ok, false)
+  assert.equal(unauthAck.code, 'FORBIDDEN')
+  const prematureVerify = applyCommand(partB.ledger, coordinator, 'verifyReturn', { bundleId: 'BR-001-B-HOLD', shelterId: 'B' }, '2026-12-19T03:12:30.000Z', undefined, undefined, undefined, 3)
+  assert.equal(prematureVerify.ok, false)
+
+  // Driver acknowledges 2 in hand and reports 1 missing with evidence -> missingTotal = 1 (never marked available or damaged!)
+  const driverDispute = applyCommand(partB.ledger, volunteer1, 'ackPartialCustody', { bundleId: 'BR-001-B-HOLD', shelterId: 'B' }, '2026-12-19T03:13:00.000Z', undefined, undefined, '1 torn bag fell during gate transfer', undefined, {
+    missingQuantity: 1,
+  })
+  assert.equal(driverDispute.ok, true)
+  assert.equal(driverDispute.ledger.missingTotal, 1)
+  assert.equal(driverDispute.ledger.damagedTotal ?? 0, 0)
+  assert.equal(driverDispute.ledger.bundles['BR-001-B-HOLD'].quantity, 2)
+
+  // Coordinator cannot verify return of remaining 2 without evidence note on disputed bundle; with evidence note it returns 2 usable
+  const noEvidence = applyCommand(driverDispute.ledger, coordinator, 'verifyReturn', { bundleId: 'BR-001-B-HOLD', shelterId: 'B' }, '2026-12-19T03:15:00.000Z', undefined, undefined, undefined, 2)
+  assert.equal(noEvidence.ok, false)
+  const verifiedDispute = applyCommand(driverDispute.ledger, coordinator, 'verifyReturn', { bundleId: 'BR-001-B-HOLD', shelterId: 'B' }, '2026-12-19T03:16:00.000Z', undefined, undefined, 'Counted 2 intact blankets at depot', 2)
+  assert.equal(verifiedDispute.ok, true)
+  const finalSnap = dispatchSnapshot(verifiedDispute.ledger, coordinator, '2026-12-19T03:16:00.000Z')
+  assert.equal(finalSnap.missingTotal, 1)
+  assert.equal(finalSnap.damagedTotal, 0)
+  assert.equal(finalSnap.reconciliation.groups[0].states.available, 2)
+  assert.equal(finalSnap.reconciliation.groups[0].states.delivered, 17)
 })

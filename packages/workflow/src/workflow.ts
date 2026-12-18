@@ -27,11 +27,21 @@ export const ITEM_CATALOG: ReadonlyArray<{
 ]
 
 export const URGENCY_WEIGHT: Record<Urgency, number> = { CRITICAL: 3, HIGH: 2, NORMAL: 1 }
-export const RESERVATION_TTL_MS = 45 * 60 * 1000
+export const DEFAULT_RESERVATION_MINUTES = 45
+export const RESERVATION_TTL_MS = DEFAULT_RESERVATION_MINUTES * 60 * 1000
+export const IN_TRANSIT_ESCALATION_MS = 45 * 60 * 1000
 
-export function computeClaimExpiry(claimedAtIso: string): string | undefined {
+export function resolveReservationTtlMs(minutesOverride?: string | number | null): number {
+  if (minutesOverride == null || minutesOverride === '') return RESERVATION_TTL_MS
+  const parsed = typeof minutesOverride === 'number' ? minutesOverride : Number(String(minutesOverride).trim())
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 24 * 60) return RESERVATION_TTL_MS
+  return parsed * 60 * 1000
+}
+
+export function computeClaimExpiry(claimedAtIso: string, ttlMs: number = RESERVATION_TTL_MS): string | undefined {
   const claimedMs = Date.parse(claimedAtIso)
-  return Number.isFinite(claimedMs) ? new Date(claimedMs + RESERVATION_TTL_MS).toISOString() : undefined
+  const effectiveTtl = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : RESERVATION_TTL_MS
+  return Number.isFinite(claimedMs) ? new Date(claimedMs + effectiveTtl).toISOString() : undefined
 }
 
 export function isReservationExpired(expiresAtIso: string | undefined, nowIso: string): boolean {
@@ -39,6 +49,26 @@ export function isReservationExpired(expiresAtIso: string | undefined, nowIso: s
   const expiresMs = Date.parse(expiresAtIso)
   const nowMs = Date.parse(nowIso)
   return Number.isFinite(expiresMs) && Number.isFinite(nowMs) && nowMs >= expiresMs
+}
+
+export function computeInTransitElapsedMinutes(pickedUpAtIso: string | undefined, nowIso: string): number {
+  if (!pickedUpAtIso) return 0
+  const pickedMs = Date.parse(pickedUpAtIso)
+  const nowMs = Date.parse(nowIso)
+  if (!Number.isFinite(pickedMs) || !Number.isFinite(nowMs) || nowMs <= pickedMs) return 0
+  return Math.floor((nowMs - pickedMs) / 60_000)
+}
+
+export function isInTransitLate(
+  pickedUpAtIso: string | undefined,
+  nowIso: string,
+  thresholdMs: number = IN_TRANSIT_ESCALATION_MS,
+): boolean {
+  if (!pickedUpAtIso) return false
+  const pickedMs = Date.parse(pickedUpAtIso)
+  const nowMs = Date.parse(nowIso)
+  const limit = Number.isFinite(thresholdMs) && thresholdMs > 0 ? thresholdMs : IN_TRANSIT_ESCALATION_MS
+  return Number.isFinite(pickedMs) && Number.isFinite(nowMs) && nowMs - pickedMs >= limit
 }
 
 export function isValidItem(value: string): value is Item {

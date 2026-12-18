@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { fetchAuthSession, getCurrentUser, signOut as amplifySignOut } from 'aws-amplify/auth'
 import { Hub } from 'aws-amplify/utils'
 import { cloud } from '../cloud.ts'
+import { clearScopedDispatchStorage } from './dispatch-recovery.ts'
 
 export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated'
 export type DemoRole = 'volunteer' | 'shelter' | 'coordinator'
@@ -161,8 +162,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [cloudMode, refreshAuth])
 
   const signOut = useCallback(async () => {
+    const signedOutUserId = user?.userId
     if (cloudMode) {
       await amplifySignOut()
+      clearScopedDispatchStorage(signedOutUserId)
       setUser(null)
       setStatus('unauthenticated')
       setOnboardingProfile(null)
@@ -173,10 +176,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch {
       // Ignore storage errors.
     }
+    clearScopedDispatchStorage(signedOutUserId)
     setUser(null)
     setStatus('unauthenticated')
     setOnboardingProfile(null)
-  }, [cloudMode])
+  }, [cloudMode, user?.userId])
 
   const signInLocalDemo = useCallback(
     (role: DemoRole, email?: string, options?: { approvedDemo?: boolean }) => {

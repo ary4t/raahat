@@ -55,8 +55,50 @@ const schema = a.schema({
       distanceKm: a.float(),
       managerGroup: a.string(),
       splitQuantity: a.integer(),
+      receivedQuantity: a.integer(),
+      missingQuantity: a.integer(),
+      temporarilyClosed: a.boolean(),
+      acceptingUntil: a.string(),
+      gateNotes: a.string(),
+      priorityReason: a.string(),
+      exceptionId: a.string(),
+      exceptionDecision: a.string(),
     })
     .returns(a.ref('DispatchResult'))
+    .authorization(allow => [allow.groups(dispatchGroups)])
+    .handler(a.handler.function(dispatch)),
+  ShiftPageResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    eventsJson: a.string().required(),
+    nextCursor: a.integer(),
+    totalCount: a.integer().required(),
+  }),
+  ShiftCommandResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    workspaceJson: a.string().required(),
+    receiptJson: a.string(),
+  }),
+  getShiftEvents: a.query()
+    .arguments({
+      orgIdHint: a.string(),
+      shiftId: a.string(),
+      cursor: a.integer(),
+      limit: a.integer(),
+    })
+    .returns(a.ref('ShiftPageResult'))
+    .authorization(allow => [allow.groups(dispatchGroups)])
+    .handler(a.handler.function(dispatch)),
+  runShiftCommand: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      expectedVersion: a.integer().required(),
+      orgIdHint: a.string(),
+      commandJson: a.string().required(),
+    })
+    .returns(a.ref('ShiftCommandResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])
     .handler(a.handler.function(dispatch)),
 })

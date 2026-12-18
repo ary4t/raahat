@@ -33,13 +33,17 @@ import { MagneticButton } from '../ui/MagneticButton.tsx'
 import { MicroBurst } from '../ui/MicroBurst.tsx'
 import { SvgUnderline } from '../ui/SvgUnderline.tsx'
 import {
+  AckPartialCustodyControls,
+  ExceptionQueuePanel,
   FailedHandoffForm,
   MatchRankingsPanel,
   NetworkExpansionControls,
   OrphanSurplusControls,
+  PartialReceiptControls,
   ReconciliationPanel,
   RelayStorageControls,
   ReviseRequestForm,
+  ShelterReadinessControls,
   SplitControls,
   VerifyReturnForm,
   YardRepackForm,
@@ -132,6 +136,8 @@ interface HeroStageProps {
   syncDegraded?: boolean
   lastSyncedAt?: number | null
   pendingAction?: string | null
+  offlineDraft?: string
+  onChangeOfflineDraft?: (note: string) => void
   onAct: (action: Action) => void
   onSelectRoute: (bundleId: string, shelterId: string) => void
   onReviseRequest: (quantity: number, urgency?: Urgency) => void
@@ -141,10 +147,14 @@ interface HeroStageProps {
   onConfirmRelay?: () => void
   onRefuseRelay?: () => void
   onReportFailedHandoff?: (reason: string) => void
-  onVerifyReturn?: (returnedQuantity: number) => void
+  onVerifyReturn?: (returnedQuantity: number, evidenceNote?: string) => void
   onAddPoint?: (hubName: string) => void
   onAddShelter?: (hubName: string, distanceKm: number, managerGroup: 'ShelterManager' | 'ShelterManagerB') => void
-  onOverridePriority?: (bundleId: string, shelterId: string) => void
+  onOverridePriority?: (bundleId: string, shelterId: string, priorityReason?: string) => void
+  onUpdateShelterStatus?: (patch: { temporarilyClosed?: boolean; acceptingUntil?: string | null; gateNotes?: string | null }) => void
+  onAckException?: (id: string, decision: 'acknowledged' | 'declined', bundleId: string, shelterId: string | null) => void
+  onPartialReceive?: (acceptedQuantity: number) => void
+  onAckPartialCustody?: (missingQuantity?: number, note?: string) => void
   onRouteToBuffer?: () => void
   onRepackBundle?: (splitQuantity: number) => void
   onExpireReservation?: () => void
@@ -167,6 +177,8 @@ export function HeroStage({
   syncDegraded = false,
   lastSyncedAt = null,
   pendingAction = null,
+  offlineDraft = '',
+  onChangeOfflineDraft,
   onAct,
   onSelectRoute,
   onReviseRequest,
@@ -180,6 +192,10 @@ export function HeroStage({
   onAddPoint,
   onAddShelter,
   onOverridePriority,
+  onUpdateShelterStatus,
+  onAckException,
+  onPartialReceive,
+  onAckPartialCustody,
   onRouteToBuffer,
   onRepackBundle,
   onExpireReservation,
@@ -325,6 +341,7 @@ export function HeroStage({
   ]
 
   const damagedTotal = snapshot?.damagedTotal ?? totals.damaged ?? 0
+  const missingTotal = snapshot?.missingTotal ?? 0
   const conservedTotal = totals.available + totals.reserved + totals.inTransit + (totals.returnPending ?? 0) + totals.received
   const canClaimMatch = Boolean(
     bundle?.status === 'available' &&
@@ -514,26 +531,121 @@ export function HeroStage({
                     className="min-w-0 space-y-5"
                   >
                     <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[12px] font-mono tabular-nums text-[var(--ink-secondary)]">
-                      <span className="inline-flex items-center gap-1.5">
-                        {!isOnline || syncDegraded ? (
-                          <WifiOff className="h-3.5 w-3.5 text-[var(--accent-coral)]" strokeWidth={1.75} />
-                        ) : (
-                          <Clock className="h-3.5 w-3.5 text-[var(--primary)]" strokeWidth={1.75} />
-                        )}
-                        {cloudMode ? formatSyncAge(lastSyncedAt, nowMs) : 'Local interactive engine · Instant'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${
+                            !cloudMode
+                              ? 'border-[var(--border-subtle)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                              : !isOnline || syncDegraded
+                                ? 'border-[var(--accent-coral)]/30 bg-[var(--tint-amber)] text-[var(--accent-coral)]'
+                                : pendingAction || retrying
+                                  ? 'border-[var(--primary)]/30 bg-[var(--tint-sky)] text-[var(--primary)]'
+                                  : 'border-[var(--accent-mint)]/30 bg-[var(--tint-mint)] text-[var(--accent-mint)]'
+                          }`}
+                        >
+                          {!isOnline || syncDegraded ? (
+                            <WifiOff className="h-3 w-3" strokeWidth={1.75} />
+                          ) : (
+                            <Clock className="h-3 w-3" strokeWidth={1.75} />
+                          )}
+                          {!cloudMode
+                            ? 'Local engine'
+                            : !isOnline || syncDegraded
+                              ? 'Offline · Cached plan'
+                              : pendingAction || retrying
+                                ? 'Reconciling'
+                                : 'Connected'}
+                        </span>
+                        <span>
+                          {cloudMode
+                            ? `${formatSyncAge(lastSyncedAt, nowMs)}${snapshot ? ` · Last plan v${snapshot.version}` : ''}`
+                            : 'Instant local verification'}
+                        </span>
+                      </div>
                       {cloudMode && onSyncNow && (
                         <button
                           type="button"
                           onClick={onSyncNow}
                           disabled={busy}
-                          className="inline-flex min-h-[28px] items-center gap-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+                          className="inline-flex min-h-[34px] items-center gap-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-2.5 py-1 text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
                         >
                           <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} strokeWidth={1.75} />
                           Sync now
                         </button>
                       )}
                     </div>
+
+                    {/* Mobile-first My pickup / My delivery priority card (320-375px) */}
+                    {bundle && (
+                      <section
+                        aria-label="Mobile priority task"
+                        className="lg:hidden rounded-[12px] border border-[var(--primary)]/25 bg-[var(--surface-container-low)] p-3.5 text-left space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] font-bold uppercase tracking-wider text-[var(--primary)]">
+                            {bundle.status === 'reserved'
+                              ? 'My pickup'
+                              : bundle.status === 'in transit'
+                                ? 'My delivery'
+                                : bundle.status === 'return-pending'
+                                  ? 'My return check-in'
+                                  : 'Active route'}
+                          </span>
+                          <span className="font-mono text-[11px] text-[var(--ink-tertiary)] tabular-nums">
+                            {cloudMode ? formatSyncAge(lastSyncedAt, nowMs) : 'Local'}
+                          </span>
+                        </div>
+                        <div className="text-[14.5px] font-semibold text-[var(--ink-primary)] break-words">
+                          {bundle.quantity} {itemShortName(bundle.item)} → {shelterName}
+                        </div>
+                        {error && (
+                          <div role="alert" className="rounded-[8px] bg-[var(--error-bg)] px-3 py-2 text-[12.5px] font-medium text-[var(--error-ink)] break-words">
+                            {error}
+                          </div>
+                        )}
+                        {cloudMode && (!isOnline || syncDegraded || retrying || pendingAction != null) && onSyncNow ? (
+                          <button
+                            type="button"
+                            onClick={onSyncNow}
+                            disabled={busy}
+                            className="flex min-h-[46px] w-full items-center justify-center rounded-[9px] bg-[var(--primary)] px-4 py-2.5 text-[14px] font-semibold text-[var(--on-primary)] cursor-pointer disabled:opacity-60"
+                          >
+                            {pendingAction || retrying ? 'Retry & reconcile action' : 'Check connection & sync'}
+                          </button>
+                        ) : bundle.status === 'available' && canClaimMatch && canOpen('Volunteer') ? (
+                          <button
+                            type="button"
+                            onClick={() => triggerAct({ type: 'claim' })}
+                            disabled={Boolean(cloudMode && (!isOnline || busy || retrying))}
+                            className="flex min-h-[46px] w-full items-center justify-center rounded-[9px] bg-[var(--primary)] px-4 py-2.5 text-[14px] font-semibold text-[var(--on-primary)] cursor-pointer disabled:opacity-60"
+                          >
+                            Claim {bundle.quantity} {itemShortName(bundle.item)}
+                          </button>
+                        ) : bundle.status === 'reserved' && (!cloudMode || route?.assignedToMe) && canOpen('Volunteer') ? (
+                          <button
+                            type="button"
+                            onClick={() => triggerAct({ type: 'pickup' })}
+                            disabled={Boolean(cloudMode && (!isOnline || busy || retrying))}
+                            className="flex min-h-[46px] w-full items-center justify-center rounded-[9px] bg-[var(--primary)] px-4 py-2.5 text-[14px] font-semibold text-[var(--on-primary)] cursor-pointer disabled:opacity-60"
+                          >
+                            Confirm pickup
+                          </button>
+                        ) : bundle.status === 'in transit' && surplus === 0 && canOpen('Shelter') ? (
+                          <button
+                            type="button"
+                            onClick={() => triggerAct({ type: 'receive' })}
+                            disabled={Boolean(cloudMode && (!isOnline || busy || retrying))}
+                            className="flex min-h-[46px] w-full items-center justify-center rounded-[9px] bg-[var(--primary)] px-4 py-2.5 text-[14px] font-semibold text-[var(--on-primary)] cursor-pointer disabled:opacity-60"
+                          >
+                            Confirm delivery receipt
+                          </button>
+                        ) : (
+                          <div className="text-[12.5px] text-[var(--ink-secondary)]">
+                            {stageLabel} · Use the workspace tabs below for details.
+                          </div>
+                        )}
+                      </section>
+                    )}
 
                     {cloudMode && (!isOnline || syncDegraded || retrying || pendingAction != null) && (
                       <div
@@ -665,7 +777,7 @@ export function HeroStage({
                         )
                       })}
                     </div>
-                    {((totals.returnPending ?? 0) > 0 || damagedTotal > 0) && (
+                    {((totals.returnPending ?? 0) > 0 || damagedTotal > 0 || missingTotal > 0) && (
                       <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-mono tabular-nums">
                         {(totals.returnPending ?? 0) > 0 && (
                           <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3 py-1 font-semibold text-[var(--tertiary)]">
@@ -675,6 +787,11 @@ export function HeroStage({
                         {damagedTotal > 0 && (
                           <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--error-bg)] px-3 py-1 font-semibold text-[var(--error-ink)]">
                             Damaged / written off: {damagedTotal}
+                          </span>
+                        )}
+                        {missingTotal > 0 && (
+                          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--tint-peach)] px-3 py-1 font-semibold text-[var(--accent-coral)]">
+                            Missing / disputed: {missingTotal}
                           </span>
                         )}
                       </div>
@@ -941,10 +1058,11 @@ export function HeroStage({
                                     )}
                                     {bundle.status === 'return-pending' && onVerifyReturn && (
                                       <VerifyReturnForm
-                                        key={`${route?.deliveryBundleId ?? bundleId}-${bundle.quantity}`}
+                                        key={`${route?.deliveryBundleId ?? bundleId}-${bundle.quantity}-${route?.disputedStatus ?? 'none'}`}
                                         total={bundle.quantity}
                                         itemLabel={itemShortName(bundle.item)}
                                         returnReason={route?.returnReason}
+                                        disputedStatus={route?.disputedStatus ?? null}
                                         blocked={busy || retrying}
                                         onVerify={onVerifyReturn}
                                       />
@@ -1137,6 +1255,26 @@ export function HeroStage({
                                     shelterLabel={shelterName}
                                     onConfirm={onConfirmRelay}
                                     onRefuse={onRefuseRelay}
+                                  />
+                                )}
+                                {cloudMode && shelter?.canManage && onUpdateShelterStatus && (
+                                  <ShelterReadinessControls
+                                    key={`${shelter.id}-${shelter.temporarilyClosed ? 'c' : 'o'}-${shelter.lastConfirmedAt ?? ''}`}
+                                    temporarilyClosed={shelter.temporarilyClosed}
+                                    acceptingUntil={shelter.acceptingUntil}
+                                    lastConfirmedAt={shelter.lastConfirmedAt}
+                                    gateNotes={shelter.gateNotes}
+                                    blocked={busy || retrying}
+                                    onUpdate={onUpdateShelterStatus}
+                                  />
+                                )}
+                                {cloudMode && shelter?.canManage && bundle?.status === 'in transit'
+                                  && surplus === 0 && (!cloudMode || route?.deliveryBundleId) && bundle.quantity >= 2 && onPartialReceive && (
+                                  <PartialReceiptControls
+                                    maxQuantity={bundle.quantity}
+                                    itemLabel={itemShortName(bundle.item)}
+                                    blocked={busy || retrying}
+                                    onPartialReceive={onPartialReceive}
                                   />
                                 )}
                                 {cloudMode && shelter?.canManage && request && (
@@ -1346,6 +1484,16 @@ export function HeroStage({
 
                                 {bundle?.status === 'reserved' && (!cloudMode || route?.assignedToMe) && (
                                   <div className="space-y-4">
+                                    {(pointInfo?.pickupHours || shelter?.landmark || shelter?.gateNotes) && (
+                                      <div className="rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3 text-[12.5px] text-[var(--ink-secondary)] space-y-1">
+                                        {pointInfo?.pickupHours && (
+                                          <div><strong className="text-[var(--ink-primary)]">Pickup yard:</strong> {pointInfo.pickupHours} · {pointInfo.landmark} ({pointInfo.gateNotes})</div>
+                                        )}
+                                        {(shelter?.pickupHours || shelter?.landmark || shelter?.gateNotes) && (
+                                          <div><strong className="text-[var(--ink-primary)]">Shelter drop-off:</strong> {shelter.pickupHours ?? 'Night shift'} · {shelter.landmark ?? ''} {shelter.gateNotes ? `(${shelter.gateNotes})` : ''}</div>
+                                        )}
+                                      </div>
+                                    )}
                                     <p className="type-body max-w-[48ch] text-[var(--ink-secondary)]">
                                       Bundle claimed. Confirm pickup once all {bundle.quantity} {itemShortName(bundle.item)} are in your custody, or release if delayed.
                                       {route?.claimExpiresAt && (
@@ -1403,6 +1551,17 @@ export function HeroStage({
                                         In volunteer custody · Exempt from 45m reservation expiry timer
                                       </span>
                                     </p>
+                                    {route?.inTransitLate && (
+                                      <div
+                                        role="status"
+                                        className="rounded-[8px] border border-[var(--accent-coral)]/30 bg-[var(--tint-amber)] px-3.5 py-2.5 text-[13.5px] text-[var(--ink-primary)]"
+                                      >
+                                        <strong>Escalate late trip to coordinator</strong>
+                                        <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">
+                                          In transit for {route.inTransitMinutes ?? 45}+ mins. Contact the courier or report a failed handoff; collected stock is never auto-released.
+                                        </p>
+                                      </div>
+                                    )}
                                     {route?.assignedToMe && surplus > 0 && !isSplitDelivery && snapshot && orphanSurplus === 0 && (
                                       <SplitControls
                                         key={`${route.bundleId}-${route.shelterId}`}
@@ -1451,6 +1610,14 @@ export function HeroStage({
                                         Stock stays in volunteer custody until the coordinator verifies its physical return and condition at the collection point.
                                       </p>
                                     </div>
+                                    {cloudMode && route?.assignedToMe && route?.disputedStatus === 'awaiting_driver_ack' && onAckPartialCustody && (
+                                      <AckPartialCustodyControls
+                                        quantity={bundle.quantity}
+                                        itemLabel={itemShortName(bundle.item)}
+                                        blocked={busy || retrying}
+                                        onAck={onAckPartialCustody}
+                                      />
+                                    )}
                                     {canOpen('Collection point') && (
                                       <MagneticButton onClick={() => setRole('Collection point')} variant="primary" className="!min-h-[44px]">
                                         Next: Verify return at collection point →
@@ -1500,6 +1667,21 @@ export function HeroStage({
                           <MagneticButton onClick={onRetry} disabled={busy} variant="secondary" className="mt-3 !min-h-[44px]">
                             Retry last action
                           </MagneticButton>
+                        )}
+                        {onChangeOfflineDraft && (
+                          <div className="mt-4 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3">
+                            <label htmlFor="dispatch-offline-draft" className="block text-[12px] font-semibold text-[var(--ink-secondary)]">
+                              Offline shift draft note (saved to your sign-in only)
+                            </label>
+                            <textarea
+                              id="dispatch-offline-draft"
+                              rows={2}
+                              value={offlineDraft}
+                              onChange={event => onChangeOfflineDraft(event.target.value)}
+                              placeholder="Draft gate landmarks or handover counts while signal is weak; custody changes require live connection."
+                              className="mt-1.5 w-full rounded-[8px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 py-2 text-[13px] text-[var(--ink-primary)]"
+                            />
+                          </div>
                         )}
                       </div>
 
@@ -1601,6 +1783,14 @@ export function HeroStage({
                       damagedTotal={damagedTotal}
                       cloudMode={cloudMode}
                     />
+                    {cloudMode && snapshot?.exceptions && snapshot.exceptions.length > 0 && (
+                      <ExceptionQueuePanel
+                        exceptions={snapshot.exceptions}
+                        blocked={busy || retrying}
+                        onAckException={onAckException}
+                        onNotify={onNotify}
+                      />
+                    )}
                   </motion.div>
                 )}
 

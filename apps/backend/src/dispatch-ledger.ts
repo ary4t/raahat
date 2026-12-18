@@ -1,12 +1,15 @@
 import {
-  applyAction, computeClaimExpiry, initialState, isReservationExpired, isValidItem, isValidUrgency,
-  itemLabel, itemShortLabel, URGENCY_WEIGHT,
-  type Action, type DemoState, type Item, type Urgency,
+  applyAction, computeClaimExpiry, computeInTransitElapsedMinutes, initialState, isInTransitLate,
+  isReservationExpired, isValidItem, isValidUrgency, itemLabel, itemShortLabel, resolveReservationTtlMs,
+  URGENCY_WEIGHT, type Action, type DemoState, type Item, type Urgency,
 } from '@raahat/workflow'
 
 export interface HubPoint {
   id: string
   name: string
+  pickupHours?: string
+  landmark?: string
+  gateNotes?: string
 }
 
 export interface ShelterNode {
@@ -15,16 +18,80 @@ export interface ShelterNode {
   group: string
   distanceKm: number
   dynamic?: boolean
+  pickupHours?: string
+  landmark?: string
+  gateNotes?: string
+}
+
+export interface ShelterStatusMeta {
+  temporarilyClosed?: boolean
+  acceptingUntil?: string | null
+  lastConfirmedAt?: string | null
+  nextConfirmationDue?: string | null
+  gateNotes?: string | null
+  landmark?: string | null
+  pickupHours?: string | null
+}
+
+export interface ExceptionAckRecord {
+  status: 'acknowledged' | 'declined'
+  by: string
+  at: string
+  note?: string
+}
+
+export interface DispatchException {
+  id: string
+  kind: 'changed_trip' | 'unclaimed_critical' | 'expiring_relay' | 'missed_arrival' | 'pending_return' | 'partial_dispute'
+  bundleId: BundleId
+  shelterId: ShelterId | null
+  revision: number
+  whatChanged: string
+  holder: string
+  ageMinutes: number
+  responsibleActor: 'Volunteer' | 'Shelter manager' | 'Coordinator'
+  status: 'open' | 'acknowledged' | 'declined' | 'escalated'
+  escalatedToCoordinator: boolean
+  nextAction: string
+  privacySafeSummary: string
 }
 
 export const points: readonly HubPoint[] = [
-  { id: 'BR-001', name: 'Community collection point' },
-  { id: 'BR-002', name: 'Neighbourhood collection point' },
+  {
+    id: 'BR-001',
+    name: 'Community collection point',
+    pickupHours: '18:00 – 05:30 IST',
+    landmark: 'Opposite Gate 2 Night Yard',
+    gateNotes: 'Ask yard volunteer at Desk A for sealed bundle tag.',
+  },
+  {
+    id: 'BR-002',
+    name: 'Neighbourhood collection point',
+    pickupHours: '18:30 – 04:00 IST',
+    landmark: 'East Civic Depot Shed',
+    gateNotes: 'Side gate stays latched after midnight; ring depot bell.',
+  },
 ]
 
 export const shelters: readonly ShelterNode[] = [
-  { id: 'A', name: 'Community night shelter', group: 'ShelterManager', distanceKm: 1.4 },
-  { id: 'B', name: 'Neighbourhood night shelter', group: 'ShelterManagerB', distanceKm: 2.8 },
+  {
+    id: 'A',
+    name: 'Community night shelter',
+    group: 'ShelterManager',
+    distanceKm: 1.4,
+    pickupHours: 'Open 24h (night shift 19:00 – 07:00)',
+    landmark: 'Near Bus Bay 4 Pavilion',
+    gateNotes: 'Use East reception window for blanket handoff.',
+  },
+  {
+    id: 'B',
+    name: 'Neighbourhood night shelter',
+    group: 'ShelterManagerB',
+    distanceKm: 2.8,
+    pickupHours: 'Open 19:00 – 06:00',
+    landmark: 'Behind Community Clinic Hall',
+    gateNotes: 'Confirm gate attendance before detour after 23:00.',
+  },
 ]
 
 export type ShelterId = string
@@ -35,6 +102,7 @@ export type CommandName =
   | 'reportFailedHandoff' | 'verifyReturn'
   | 'addPoint' | 'addShelter' | 'overridePriority' | 'routeToBuffer' | 'repackBundle'
   | 'expireReservation'
+  | 'updateShelterStatus' | 'ackException' | 'partialReceive' | 'ackPartialCustody'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
@@ -80,18 +148,23 @@ function knownBundleIds(ledger: Ledger): BundleId[] {
   return list
 }
 
-type Bundle = NonNullable<DemoState['bundle']> & {
+type Bundle = Omit<NonNullable<DemoState['bundle']>, 'status'> & {
+  status: NonNullable<DemoState['bundle']>['status'] | 'missing'
   shelterId: ShelterId | null
   owner: string | null
   claimVersion?: number
   claimedAt?: string
   claimExpiresAt?: string
+  pickedUpAt?: string
   parentId?: BundleId
   childIds?: BundleId[]
   heldAtShelterId?: ShelterId
+  originShelterId?: ShelterId
   relayStatus?: RelayStatus
   returnReason?: string
   priorityShelterId?: ShelterId
+  priorityReason?: string
+  disputedStatus?: 'awaiting_driver_ack' | 'driver_confirmed' | 'disputed'
   bufferPool?: boolean
 }
 
@@ -100,8 +173,11 @@ export interface Ledger {
   bundles: Partial<Record<BundleId, Bundle>>
   requests: Partial<Record<ShelterId, NonNullable<DemoState['request']>>>
   damagedTotal?: number
+  missingTotal?: number
   extraPoints?: HubPoint[]
   extraShelters?: ShelterNode[]
+  shelterMeta?: Partial<Record<ShelterId, ShelterStatusMeta>>
+  exceptionsAck?: Partial<Record<string, ExceptionAckRecord>>
   events: Array<{ bundleId?: BundleId; shelterId?: ShelterId; event: ScopedEvents[number] }>
 }
 
@@ -114,8 +190,11 @@ export const dispatchGroups = ['Coordinator', 'Volunteer', ...shelters.map(shelt
 function ledgerMeta(ledger: Ledger) {
   return {
     ...(ledger.damagedTotal ? { damagedTotal: ledger.damagedTotal } : {}),
+    ...(ledger.missingTotal ? { missingTotal: ledger.missingTotal } : {}),
     ...(ledger.extraPoints?.length ? { extraPoints: ledger.extraPoints } : {}),
     ...(ledger.extraShelters?.length ? { extraShelters: ledger.extraShelters } : {}),
+    ...(ledger.shelterMeta && Object.keys(ledger.shelterMeta).length > 0 ? { shelterMeta: ledger.shelterMeta } : {}),
+    ...(ledger.exceptionsAck && Object.keys(ledger.exceptionsAck).length > 0 ? { exceptionsAck: ledger.exceptionsAck } : {}),
   }
 }
 
@@ -172,14 +251,20 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
     case 'reviseRequest':
     case 'confirmRelay':
     case 'refuseRelay':
+    case 'partialReceive':
     case 'receive': return manages(caller, shelterId, ledger)
+    case 'updateShelterStatus':
+      return caller.groups.includes('Coordinator') || manages(caller, shelterId, ledger)
     case 'claim':
     case 'release':
     case 'pickup':
     case 'requestRelay':
     case 'reportFailedHandoff':
+    case 'ackPartialCustody':
     case 'acceptSplit': return caller.groups.includes('Volunteer')
-    case 'expireReservation': return caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer')
+    case 'expireReservation':
+    case 'ackException':
+      return caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer') || manages(caller, shelterId, ledger)
     default: return false
   }
 }
@@ -208,10 +293,26 @@ function urgencyTag(urgency: Urgency) {
   return urgency === 'CRITICAL' ? 'Critical urgency' : urgency === 'HIGH' ? 'High urgency' : 'Normal urgency'
 }
 
+function shelterWindowCheck(ledger: Ledger, shelterId: ShelterId, nowIso: string): { open: true } | { open: false; reason: string } {
+  const meta = ledger.shelterMeta?.[shelterId]
+  if (meta?.temporarilyClosed) {
+    return { open: false, reason: 'Excluded · Shelter temporarily closed' }
+  }
+  if (meta?.acceptingUntil) {
+    const cutoffMs = Date.parse(meta.acceptingUntil)
+    const nowMs = Date.parse(nowIso)
+    if (Number.isFinite(cutoffMs) && Number.isFinite(nowMs) && nowMs >= cutoffMs) {
+      return { open: false, reason: 'Excluded · Accepting window closed' }
+    }
+  }
+  return { open: true }
+}
+
 function computeMatchRankings(
   ledger: Ledger,
   sheltersToCheck: ShelterNode[],
   bundle: Bundle | undefined,
+  nowIso: string = new Date().toISOString(),
 ): MatchRanking[] {
   if (!bundle || bundle.status !== 'available') return []
   const entries = sheltersToCheck.map(shelter => {
@@ -219,21 +320,24 @@ function computeMatchRankings(
     const demand = demandFor(ledger, shelter.id)
     const urgency: Urgency = req?.urgency ?? 'NORMAL'
     const overridden = bundle.priorityShelterId === shelter.id
+    const windowState = shelterWindowCheck(ledger, shelter.id, nowIso)
     let eligible = false
     let reason = ''
-    if (!req) {
-      reason = 'No open request at this shelter'
+    if (!windowState.open) {
+      reason = windowState.reason
+    } else if (!req) {
+      reason = 'Excluded · No open request at this shelter'
     } else if (bundle.heldAtShelterId === shelter.id) {
-      reason = 'Relay stock already stored at this shelter'
+      reason = 'Excluded · Relay stock already stored at this shelter'
     } else if (req.item !== bundle.item) {
-      reason = `Blocked · Item/size mismatch: requested ${itemLabel(req.item)} (yard holds ${itemLabel(bundle.item)})`
+      reason = `Excluded · Item/size mismatch: requested ${itemLabel(req.item)} (yard holds ${itemLabel(bundle.item)})`
     } else if (demand.needed < bundle.quantity) {
-      reason = `Blocked · Remaining need (${demand.needed}) < bundle (${bundle.quantity})`
+      reason = `Excluded · Remaining need (${demand.needed}) < bundle (${bundle.quantity})`
     } else {
       eligible = true
       reason = overridden
-        ? `Coordinator override · Exact match (${itemLabel(bundle.item)}) · ${urgencyTag(urgency)} · ${shelter.distanceKm} km away`
-        : `Exact match (${itemLabel(bundle.item)}) · ${urgencyTag(urgency)} · ${shelter.distanceKm} km away`
+        ? `Coordinator override${bundle.priorityReason ? ` (${bundle.priorityReason})` : ''} · Exact match (${itemLabel(bundle.item)}) · ${urgencyTag(urgency)} · ~${shelter.distanceKm} km est.`
+        : `Exact match (${itemLabel(bundle.item)}) · ${urgencyTag(urgency)} · ~${shelter.distanceKm} km est.`
     }
     return {
       shelterId: shelter.id,
@@ -272,9 +376,11 @@ function findBestSplitDestination(
   item: Item,
   quantity: number,
   priorityShelterId?: ShelterId,
+  nowIso: string = new Date().toISOString(),
 ): ShelterNode | undefined {
   const candidates = allShelters(ledger).filter(({ id }) => {
     if (id === sourceShelterId) return false
+    if (!shelterWindowCheck(ledger, id, nowIso).open) return false
     const req = ledger.requests[id]
     return req?.item === item && demandFor(ledger, id).needed >= quantity
   })
@@ -348,7 +454,9 @@ function routeFor(
     return childBundle?.shelterId && childBundle.shelterId !== shelterId
   }))
   const state: DemoState = {
-    bundle: visible ? { item: record.item, quantity: record.quantity, status: record.status } : null,
+    bundle: visible
+      ? { item: record.item, quantity: record.quantity, status: record.status === 'missing' ? 'damaged' : record.status }
+      : null,
     request: ledger.requests[shelterId] ?? null,
     events: ledger.events.filter(entry =>
       (!entry.bundleId || entry.bundleId === bundleId || entry.bundleId === deliveryId)
@@ -370,11 +478,18 @@ function routeFor(
     relayStatus: visible ? (record.relayStatus ?? parent?.relayStatus ?? null) : (parent?.relayStatus ?? null),
     relayHeldQuantity: relayHeld ? relayHeld.bundle.quantity : 0,
     returnReason: visible ? (record.returnReason ?? null) : null,
+    disputedStatus: visible ? (record.disputedStatus ?? null) : null,
     bufferPool: visible ? Boolean(record.bufferPool) : false,
     priorityShelterId: visible ? (record.priorityShelterId ?? null) : null,
+    priorityReason: visible ? (record.priorityReason ?? null) : null,
     claimExpiresAt: visible && record.status === 'reserved' ? (record.claimExpiresAt ?? null) : null,
     reservationExpired: Boolean(visible && record.status === 'reserved' && isReservationExpired(record.claimExpiresAt, nowIso)),
-    matchRankings: visible ? computeMatchRankings(ledger, visibleShelters, record) : [],
+    pickedUpAt: visible && record.status === 'in transit' ? (record.pickedUpAt ?? null) : null,
+    inTransitMinutes: visible && record.status === 'in transit'
+      ? computeInTransitElapsedMinutes(record.pickedUpAt, nowIso)
+      : 0,
+    inTransitLate: Boolean(visible && record.status === 'in transit' && isInTransitLate(record.pickedUpAt, nowIso)),
+    matchRankings: visible ? computeMatchRankings(ledger, visibleShelters, record, nowIso) : [],
     assignedToMe: Boolean(visible && record.owner === caller.sub),
     bundleAtAnotherShelter: Boolean(!visible && (record || childElsewhere) && (caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer'))),
   }
@@ -464,7 +579,7 @@ function computeReconciliation(
   for (const point of pointsList) {
     const rootBundle = ledger.bundles[point.id]
     const allLeaves = activeBundles(ledger).filter(({ id, bundle }) =>
-      (id === point.id || bundle.parentId === point.id)
+      (id === point.id || bundle.parentId === point.id || id.startsWith(`${point.id}-`))
       && (isNetworkWide || !bundle.shelterId || manages(caller, bundle.shelterId, ledger)
         || (bundle.heldAtShelterId != null && manages(caller, bundle.heldAtShelterId, ledger))))
     if (!rootBundle && allLeaves.length === 0) continue
@@ -484,7 +599,7 @@ function computeReconciliation(
       leaves.push({
         bundleId: id,
         quantity: bundle.quantity,
-        status: bundle.status,
+        status: bundle.status === 'missing' ? 'damaged' : bundle.status,
         holder,
         location,
         assignedToMe: bundle.owner === caller.sub,
@@ -558,13 +673,199 @@ function computeReconciliation(
   return { groups, shelterNeeds }
 }
 
-export function dispatchSnapshot(ledger: Ledger, caller: Identity | null, nowIso = new Date().toISOString()) {
+function computeExceptionQueue(
+  ledger: Ledger,
+  caller: Identity | null,
+  nowIso: string,
+  escalationMinutesOverride?: string | number | null,
+): DispatchException[] {
+  if (!caller) return []
+  const sheltersList = allShelters(ledger)
+  const thresholdMs = resolveDurationMsOrDefault(escalationMinutesOverride, 30)
+  const thresholdMin = Math.floor(thresholdMs / 60_000)
+  const nowMs = Date.parse(nowIso)
+  const seen = new Set<string>()
+  const queue: DispatchException[] = []
+  const shelterName = (id: ShelterId | null | undefined) =>
+    sheltersList.find(s => s.id === id)?.name ?? (id ? `Shelter ${id}` : 'Yard')
+
+  const pushException = (
+    kind: DispatchException['kind'],
+    bundleId: BundleId,
+    shelterId: ShelterId | null,
+    revision: number,
+    whatChanged: string,
+    holder: string,
+    sinceIso: string | undefined,
+    responsibleActor: DispatchException['responsibleActor'],
+    nextAction: string,
+    canSee: boolean,
+  ) => {
+    if (!canSee) return
+    const id = `${kind}:${bundleId}:${revision}`
+    if (seen.has(id)) return
+    seen.add(id)
+
+    const sinceMs = sinceIso ? Date.parse(sinceIso) : nowMs
+    const ageMinutes = Number.isFinite(sinceMs) && Number.isFinite(nowMs) && nowMs > sinceMs
+      ? Math.floor((nowMs - sinceMs) / 60_000)
+      : 0
+    const ack = ledger.exceptionsAck?.[id]
+    const timedOut = !ack && ageMinutes >= thresholdMin
+    const status: DispatchException['status'] = ack
+      ? ack.status
+      : timedOut
+        ? 'escalated'
+        : 'open'
+    const escalatedToCoordinator = status === 'escalated'
+    const effectiveActor: DispatchException['responsibleActor'] = escalatedToCoordinator
+      ? 'Coordinator'
+      : responsibleActor
+    const privacySafeSummary = `[${kind.toUpperCase()}] ${bundleId} · ${whatChanged} · Holder: ${holder} · Action: ${nextAction}`
+
+    queue.push({
+      id,
+      kind,
+      bundleId,
+      shelterId,
+      revision,
+      whatChanged,
+      holder,
+      ageMinutes,
+      responsibleActor: effectiveActor,
+      status,
+      escalatedToCoordinator,
+      nextAction,
+      privacySafeSummary,
+    })
+  }
+
+  const isNet = caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer')
+  const latestEventAt = ledger.events.at(-1)?.event.at
+
+  for (const { id, bundle } of activeBundles(ledger)) {
+    const canSee = isNet || !bundle.shelterId || manages(caller, bundle.shelterId, ledger)
+      || (bundle.heldAtShelterId != null && manages(caller, bundle.heldAtShelterId, ledger))
+    if (bundle.status === 'in transit' && bundle.shelterId) {
+      const retained = retainedQuantities(ledger, bundle.shelterId)[id] ?? 0
+      const surplus = bundle.quantity - retained
+      if (surplus > 0) {
+        pushException(
+          'changed_trip',
+          id,
+          bundle.shelterId,
+          bundle.claimVersion ?? ledger.version,
+          `${shelterName(bundle.shelterId)} reduced need; ${surplus} surplus in transit`,
+          bundle.owner === caller.sub ? 'Volunteer (you)' : 'Assigned volunteer',
+          bundle.pickedUpAt ?? latestEventAt,
+          'Volunteer',
+          'Preview split, request relay, or report failed handoff',
+          canSee,
+        )
+      }
+      if (isInTransitLate(bundle.pickedUpAt, nowIso)) {
+        pushException(
+          'missed_arrival',
+          id,
+          bundle.shelterId,
+          bundle.claimVersion ?? ledger.version,
+          `In transit past arrival check for ${shelterName(bundle.shelterId)}`,
+          bundle.owner === caller.sub ? 'Volunteer (you)' : 'Assigned volunteer',
+          bundle.pickedUpAt,
+          'Volunteer',
+          'Confirm receipt at shelter or escalate delay to coordinator',
+          canSee,
+        )
+      }
+    }
+    if (bundle.heldAtShelterId && (bundle.status === 'available' || bundle.status === 'reserved')) {
+      const expired = bundle.status === 'reserved' && isReservationExpired(bundle.claimExpiresAt, nowIso)
+      if (expired || bundle.status === 'available') {
+        pushException(
+          'expiring_relay',
+          id,
+          bundle.heldAtShelterId,
+          bundle.claimVersion ?? ledger.version,
+          expired
+            ? `Relay reservation expired at ${shelterName(bundle.heldAtShelterId)}`
+            : `Relay stock (${bundle.quantity} units) waiting pickup at ${shelterName(bundle.heldAtShelterId)}`,
+          `${shelterName(bundle.heldAtShelterId)} (relay storage)`,
+          bundle.claimExpiresAt ?? latestEventAt,
+          expired ? 'Coordinator' : 'Volunteer',
+          expired ? 'Release expired relay hold' : 'Claim transferable relay stock',
+          canSee,
+        )
+      }
+    }
+    if (bundle.status === 'return-pending') {
+      const kind: DispatchException['kind'] = bundle.disputedStatus ? 'partial_dispute' : 'pending_return'
+      pushException(
+        kind,
+        id,
+        bundle.originShelterId ?? bundle.shelterId,
+        bundle.claimVersion ?? ledger.version,
+        bundle.disputedStatus
+          ? `Partial receipt left ${bundle.quantity} units awaiting driver/evidence (${bundle.returnReason ?? 'dispute'})`
+          : `Pending yard return: ${bundle.quantity} units (${bundle.returnReason ?? 'failed handoff'})`,
+        bundle.owner === caller.sub ? 'Volunteer (you)' : 'Assigned volunteer',
+        latestEventAt,
+        bundle.disputedStatus === 'awaiting_driver_ack' ? 'Volunteer' : 'Coordinator',
+        bundle.disputedStatus === 'awaiting_driver_ack'
+          ? 'Driver must acknowledge remaining count in hand or flag missing'
+          : 'Inspect & verify physical return at collection yard',
+        canSee,
+      )
+    }
+  }
+
+  for (const shelter of sheltersList) {
+    const req = ledger.requests[shelter.id]
+    if (!req || req.urgency !== 'CRITICAL') continue
+    const demand = demandFor(ledger, shelter.id)
+    if (demand.needed <= 0) continue
+    const win = shelterWindowCheck(ledger, shelter.id, nowIso)
+    if (!win.open) continue
+    const hasReservedOrTransit = activeBundles(ledger).some(({ bundle }) =>
+      bundle.shelterId === shelter.id && (bundle.status === 'reserved' || bundle.status === 'in transit'))
+    if (!hasReservedOrTransit) {
+      const canSee = isNet || manages(caller, shelter.id, ledger)
+      pushException(
+        'unclaimed_critical',
+        `REQ-${shelter.id}`,
+        shelter.id,
+        ledger.version,
+        `Unclaimed CRITICAL need (${demand.needed} ${itemShortLabel(req.item)}) at ${shelter.name}`,
+        'No volunteer assigned',
+        latestEventAt,
+        'Volunteer',
+        'Claim matching bundle from collection yard',
+        canSee,
+      )
+    }
+  }
+
+  return queue
+}
+
+function resolveDurationMsOrDefault(minutesOverride: string | number | null | undefined, fallbackMin: number): number {
+  if (minutesOverride == null || minutesOverride === '') return fallbackMin * 60 * 1000
+  const parsed = typeof minutesOverride === 'number' ? minutesOverride : Number(String(minutesOverride).trim())
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 24 * 60) return fallbackMin * 60 * 1000
+  return parsed * 60 * 1000
+}
+
+export function dispatchSnapshot(
+  ledger: Ledger,
+  caller: Identity | null,
+  nowIso = new Date().toISOString(),
+  options?: { exceptionEscalationMinutes?: string | number | null },
+) {
   const sheltersList = allShelters(ledger)
   const pointsList = allPoints(ledger)
   const visibleShelters = caller ? sheltersList.filter(shelter => canViewShelter(caller, shelter.id, ledger)) : []
   const selectableYardChildren = knownBundleIds(ledger).filter(id => {
     const entry = ledger.bundles[id]
-    return entry && !entry.childIds && (id.endsWith('-BUFFER') || id.endsWith('-P1') || id.endsWith('-P2'))
+    return entry && !entry.childIds && (id.endsWith('-BUFFER') || id.endsWith('-P1') || id.endsWith('-P2') || id.endsWith('-HOLD'))
   })
   const dispatchBundles = [...pointsList.map(point => point.id), ...selectableYardChildren]
   const routes = caller ? visibleShelters.flatMap(({ id }) =>
@@ -573,19 +874,39 @@ export function dispatchSnapshot(ledger: Ledger, caller: Identity | null, nowIso
   return {
     version: ledger.version,
     damagedTotal: ledger.damagedTotal ?? 0,
+    missingTotal: ledger.missingTotal ?? 0,
     state: originalRoute?.state ?? initialState,
     assignedToMe: originalRoute?.assignedToMe ?? false,
     canRegister: caller?.groups.includes('Coordinator') ?? false,
     canVolunteer: caller?.groups.includes('Volunteer') ?? false,
-    points: pointsList.map(({ id, name }) => ({ id, name })),
-    shelters: visibleShelters.map(({ id, name, distanceKm }) => ({
+    points: pointsList.map(({ id, name, pickupHours, landmark, gateNotes }) => ({
       id,
       name,
-      distanceKm,
-      canManage: caller ? manages(caller, id, ledger) : false,
+      ...(pickupHours ? { pickupHours } : {}),
+      ...(landmark ? { landmark } : {}),
+      ...(gateNotes ? { gateNotes } : {}),
     })),
+    shelters: visibleShelters.map(({ id, name, distanceKm, pickupHours, landmark, gateNotes }) => {
+      const meta = ledger.shelterMeta?.[id]
+      const win = shelterWindowCheck(ledger, id, nowIso)
+      return {
+        id,
+        name,
+        distanceKm,
+        canManage: caller ? manages(caller, id, ledger) : false,
+        temporarilyClosed: Boolean(meta?.temporarilyClosed),
+        windowOpen: win.open,
+        acceptingUntil: meta?.acceptingUntil ?? null,
+        lastConfirmedAt: meta?.lastConfirmedAt ?? null,
+        nextConfirmationDue: meta?.nextConfirmationDue ?? null,
+        pickupHours: meta?.pickupHours ?? pickupHours ?? null,
+        landmark: meta?.landmark ?? landmark ?? null,
+        gateNotes: meta?.gateNotes ?? gateNotes ?? null,
+      }
+    }),
     routes,
     reconciliation: computeReconciliation(ledger, caller, visibleShelters, pointsList),
+    exceptions: computeExceptionQueue(ledger, caller, nowIso, options?.exceptionEscalationMinutes),
   }
 }
 
@@ -671,6 +992,11 @@ function reject(code: string, message: string): Rejection {
   return { ok: false, code, message }
 }
 
+const MAX_LEDGER_EVENTS = 10_000
+function ledgerFull(count: number): boolean {
+  return count > MAX_LEDGER_EVENTS
+}
+
 function reviseRequest(
   ledger: Ledger,
   shelterId: ShelterId,
@@ -736,7 +1062,7 @@ function reviseRequest(
       next.bundles[id] = rest
     }
   }
-  if (next.events.length > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(next.events.length)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
   return { ok: true, ledger: next }
 }
 
@@ -789,7 +1115,7 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
   }
   const isFullReroute = plan.sourceQuantity === 0
   const neededEvents = isFullReroute ? 1 : 2
-  if (ledger.events.length + neededEvents > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + neededEvents)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
 
   const parent = ledger.bundles[plan.bundleId]!
   const sourceId = splitBundleId(plan.bundleId, plan.sourceShelterId)
@@ -801,6 +1127,7 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
     owner: parent.owner,
     status: 'in transit',
     parentId: plan.bundleId,
+    ...(parent.pickedUpAt ? { pickedUpAt: parent.pickedUpAt } : {}),
     ...(claimVersion !== undefined ? { claimVersion } : {}),
   })
   if (isFullReroute) {
@@ -862,7 +1189,7 @@ function requestRelay(ledger: Ledger, caller: Identity, target: Target, at: stri
   if (sourceQuantity <= 0 || surplus <= 0) {
     return reject('INVALID_TRANSITION', 'A relay requires retained shelter demand and surplus stock in transit.')
   }
-  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
   return {
     ok: true,
     ledger: {
@@ -894,7 +1221,7 @@ function confirmRelay(ledger: Ledger, target: Target, at: string): Result {
   if (sourceQuantity <= 0 || surplus <= 0) {
     return reject('INVALID_TRANSITION', 'Relay quantities changed. Review demand before confirming storage.')
   }
-  if (ledger.events.length + 2 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 2)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
 
   const sourceId = splitBundleId(root.id, target.shelterId)
   const relayId = relayBundleId(root.id)
@@ -949,7 +1276,7 @@ function refuseRelay(ledger: Ledger, target: Target, at: string): Result {
     || bundle.status !== 'in transit' || bundle.relayStatus !== 'requested') {
     return reject('INVALID_TRANSITION', 'No relay storage request is waiting at this shelter.')
   }
-  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
   return {
     ok: true,
     ledger: {
@@ -981,7 +1308,7 @@ function reportFailedHandoff(
   if (!reason || reason.length > 120) {
     return reject('INVALID_INPUT', 'Enter a short reason for the failed handoff.')
   }
-  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
   return {
     ok: true,
     ledger: {
@@ -1006,16 +1333,28 @@ function reportFailedHandoff(
 }
 
 function verifyReturn(
-  ledger: Ledger, target: Target, returnedQuantity: number | null | undefined, at: string,
+  ledger: Ledger, target: Target, returnedQuantity: number | null | undefined, at: string, evidenceNote?: string | null,
 ): Result {
   const bundle = ledger.bundles[target.bundleId]
   if (!bundle || bundle.childIds || bundle.status !== 'return-pending') {
     return reject('INVALID_TRANSITION', 'Only return-pending stock can be verified at the yard.')
   }
+  if (bundle.disputedStatus === 'awaiting_driver_ack') {
+    return reject(
+      'INVALID_TRANSITION',
+      'The assigned driver must acknowledge the remaining count in hand before closing unresolved units.',
+    )
+  }
+  if (bundle.disputedStatus === 'disputed' && !(evidenceNote ?? '').trim()) {
+    return reject(
+      'INVALID_INPUT',
+      'A verification evidence note is required before closing disputed units.',
+    )
+  }
   if (returnedQuantity == null || !Number.isSafeInteger(returnedQuantity) || returnedQuantity < 0 || returnedQuantity > bundle.quantity) {
     return reject('INVALID_INPUT', `Enter returned usable units between 0 and ${bundle.quantity}.`)
   }
-  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
 
   const damagedDelta = bundle.quantity - returnedQuantity
   const nextBundle: Bundle = returnedQuantity > 0
@@ -1071,7 +1410,7 @@ function addPoint(ledger: Ledger, hubName: string | null | undefined, at: string
   if (existing.length >= 8) {
     return reject('DEMO_LIMIT', 'Maximum of 8 collection points supported in this run.')
   }
-  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
   const nextNum = existing.length + 1
   const nextId = `BR-${String(nextNum).padStart(3, '0')}`
   const extraPoints = [...(ledger.extraPoints ?? []), { id: nextId, name }]
@@ -1114,7 +1453,7 @@ function addShelter(
   if (existing.length >= 8) {
     return reject('DEMO_LIMIT', 'Maximum of 8 shelters supported in this run.')
   }
-  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
   const nextId = String.fromCharCode(65 + existing.length)
   const roundedDist = Math.round(dist * 10) / 10
   const extraShelters: ShelterNode[] = [
@@ -1137,16 +1476,23 @@ function addShelter(
   }
 }
 
-function overridePriority(ledger: Ledger, target: Target, at: string): Result {
+function overridePriority(
+  ledger: Ledger, target: Target, at: string, priorityReason?: string | null,
+): Result {
   const bundle = ledger.bundles[target.bundleId]
   if (!bundle || bundle.childIds || bundle.status !== 'available') {
     return reject('INVALID_TRANSITION', 'Priority override only applies to an available bundle.')
+  }
+  const win = shelterWindowCheck(ledger, target.shelterId, at)
+  if (!win.open) {
+    return reject('INVALID_TRANSITION', win.reason)
   }
   const req = ledger.requests[target.shelterId]
   if (!req || req.item !== bundle.item || demandFor(ledger, target.shelterId).needed < bundle.quantity) {
     return reject('INVALID_TRANSITION', 'Override requires an eligible shelter request that fits the full bundle.')
   }
-  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
+  const reason = (priorityReason ?? '').trim().slice(0, 120)
   const shelterName = allShelters(ledger).find(item => item.id === target.shelterId)?.name ?? target.shelterId
   return {
     ok: true,
@@ -1154,14 +1500,241 @@ function overridePriority(ledger: Ledger, target: Target, at: string): Result {
       version: ledger.version + 1,
       bundles: {
         ...ledger.bundles,
-        [target.bundleId]: { ...bundle, priorityShelterId: target.shelterId },
+        [target.bundleId]: {
+          ...bundle,
+          priorityShelterId: target.shelterId,
+          ...(reason ? { priorityReason: reason } : {}),
+        },
       },
       requests: ledger.requests,
       ...ledgerMeta(ledger),
       events: [...ledger.events, {
         bundleId: target.bundleId,
         shelterId: target.shelterId,
-        event: { actor: 'Coordinator', label: `Priority override: ${shelterName} pinned as #1 match`, at },
+        event: {
+          actor: 'Coordinator',
+          label: reason
+            ? `Priority override: ${shelterName} pinned as #1 match (${reason})`
+            : `Priority override: ${shelterName} pinned as #1 match`,
+          at,
+        },
+      }],
+    },
+  }
+}
+
+function updateShelterStatus(
+  ledger: Ledger,
+  shelterId: ShelterId,
+  at: string,
+  extra?: CommandArgs,
+): Result {
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
+  const existing = ledger.shelterMeta?.[shelterId] ?? {}
+  const nextClosed = extra?.temporarilyClosed !== undefined && extra?.temporarilyClosed !== null
+    ? Boolean(extra.temporarilyClosed)
+    : existing.temporarilyClosed
+  const nextUntil = extra?.acceptingUntil !== undefined ? extra.acceptingUntil : existing.acceptingUntil
+  const nextNotes = extra?.gateNotes !== undefined ? extra.gateNotes : existing.gateNotes
+  const nextDueMs = Date.parse(at)
+  const nextConfirmationDue = Number.isFinite(nextDueMs) ? new Date(nextDueMs + 2 * 60 * 60 * 1000).toISOString() : null
+  const shelterName = allShelters(ledger).find(item => item.id === shelterId)?.name ?? shelterId
+  const nextMeta: Partial<Record<ShelterId, ShelterStatusMeta>> = {
+    ...(ledger.shelterMeta ?? {}),
+    [shelterId]: {
+      ...existing,
+      temporarilyClosed: Boolean(nextClosed),
+      acceptingUntil: nextUntil ?? null,
+      lastConfirmedAt: at,
+      nextConfirmationDue,
+      ...(nextNotes !== undefined ? { gateNotes: nextNotes } : {}),
+    },
+  }
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      shelterMeta: nextMeta,
+      events: [...ledger.events, {
+        shelterId,
+        event: {
+          actor: 'Shelter manager',
+          label: nextClosed
+            ? `${shelterName} marked temporarily closed for night shift`
+            : `${shelterName} confirmed readiness${nextUntil ? ` (accepting until ${nextUntil})` : ''}`,
+          at,
+        },
+      }],
+    },
+  }
+}
+
+function ackException(
+  ledger: Ledger,
+  caller: Identity,
+  target: Target,
+  at: string,
+  extra?: CommandArgs,
+): Result {
+  const exceptionId = (extra?.exceptionId ?? '').trim()
+  const decision = extra?.exceptionDecision === 'declined' ? 'declined' : 'acknowledged'
+  if (!exceptionId) return reject('INVALID_INPUT', 'Specify an exception ID to acknowledge.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
+  const note = (extra?.returnReason ?? '').trim().slice(0, 120)
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      exceptionsAck: {
+        ...(ledger.exceptionsAck ?? {}),
+        [exceptionId]: {
+          status: decision,
+          by: caller.sub,
+          at,
+          ...(note ? { note } : {}),
+        },
+      },
+      events: [...ledger.events, {
+        bundleId: target.bundleId,
+        shelterId: target.shelterId,
+        event: {
+          actor: caller.groups.includes('Coordinator') ? 'Coordinator' : caller.groups.includes('Volunteer') ? 'Volunteer' : 'Shelter manager',
+          label: `Exception ${decision}: ${exceptionId}${note ? ` (${note})` : ''}`,
+          at,
+        },
+      }],
+    },
+  }
+}
+
+function partialReceive(
+  ledger: Ledger,
+  target: Target,
+  receivedQuantity: number | null | undefined,
+  at: string,
+): Result {
+  const bundle = ledger.bundles[target.bundleId]
+  if (!bundle || bundle.childIds || bundle.status !== 'in transit' || bundle.shelterId !== target.shelterId) {
+    return reject('INVALID_TRANSITION', 'Partial receipt requires an active in-transit bundle for this shelter.')
+  }
+  if (receivedQuantity == null || !Number.isSafeInteger(receivedQuantity) || receivedQuantity < 1 || receivedQuantity >= bundle.quantity) {
+    return reject('INVALID_INPUT', `Enter accepted quantity between 1 and ${bundle.quantity - 1}.`)
+  }
+  const retained = retainedQuantities(ledger, target.shelterId)[target.bundleId] ?? 0
+  if (receivedQuantity > retained) {
+    return reject('INVALID_INPUT', `Shelter only needs ${retained} from this delivery.`)
+  }
+  if (ledgerFull(ledger.events.length + 2)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
+
+  const remainder = bundle.quantity - receivedQuantity
+  const recvId = `${target.bundleId}-RECV`
+  const holdId = `${target.bundleId}-HOLD`
+  const shelterName = allShelters(ledger).find(s => s.id === target.shelterId)?.name ?? target.shelterId
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [target.bundleId]: { ...bundle, childIds: [recvId, holdId] },
+        [recvId]: {
+          item: bundle.item,
+          quantity: receivedQuantity,
+          shelterId: target.shelterId,
+          owner: null,
+          status: 'delivered',
+          parentId: target.bundleId,
+        },
+        [holdId]: {
+          item: bundle.item,
+          quantity: remainder,
+          shelterId: null,
+          originShelterId: target.shelterId,
+          owner: bundle.owner,
+          status: 'return-pending',
+          parentId: target.bundleId,
+          disputedStatus: 'awaiting_driver_ack',
+          returnReason: `Partial acceptance at ${shelterName}: ${receivedQuantity} received, ${remainder} awaiting driver confirmation`,
+        },
+      },
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      events: [
+        ...ledger.events,
+        {
+          bundleId: recvId,
+          shelterId: target.shelterId,
+          event: { actor: 'Shelter manager', label: `Partial receipt confirmed: ${receivedQuantity} of ${bundle.quantity} accepted at ${shelterName}`, at },
+        },
+        {
+          bundleId: holdId,
+          event: { actor: 'Shelter manager', label: `Remaining ${remainder} units kept with driver (awaiting acknowledgement)`, at },
+        },
+      ],
+    },
+  }
+}
+
+function ackPartialCustody(
+  ledger: Ledger,
+  caller: Identity,
+  target: Target,
+  at: string,
+  extra?: CommandArgs,
+): Result {
+  const bundle = ledger.bundles[target.bundleId]
+  if (!bundle || bundle.childIds || bundle.status !== 'return-pending' || !bundle.disputedStatus) {
+    return reject('INVALID_TRANSITION', 'Select an unacknowledged partial-receipt remainder.')
+  }
+  if (bundle.owner !== caller.sub) {
+    return reject('FORBIDDEN', 'A second account cannot close or acknowledge another driver’s unresolved units.')
+  }
+  const missingQty = extra?.missingQuantity ?? 0
+  if (!Number.isSafeInteger(missingQty) || missingQty < 0 || missingQty > bundle.quantity) {
+    return reject('INVALID_INPUT', `Missing units must be between 0 and ${bundle.quantity}.`)
+  }
+  const note = (extra?.returnReason ?? '').trim()
+  if (missingQty > 0 && !note) {
+    return reject('INVALID_INPUT', 'Provide an evidence note explaining missing or disputed units.')
+  }
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
+
+  const remainingInHand = bundle.quantity - missingQty
+  const nextStatus = remainingInHand === 0 ? 'missing' : 'return-pending'
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [target.bundleId]: {
+          ...bundle,
+          quantity: remainingInHand,
+          status: nextStatus,
+          disputedStatus: missingQty > 0 ? 'disputed' : 'driver_confirmed',
+          returnReason: note || `Driver acknowledged ${remainingInHand} units in hand for return`,
+          ...(remainingInHand === 0 ? { owner: null } : {}),
+        },
+      },
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      missingTotal: (ledger.missingTotal ?? 0) + missingQty,
+      events: [...ledger.events, {
+        bundleId: target.bundleId,
+        ...(bundle.originShelterId ? { shelterId: bundle.originShelterId } : {}),
+        event: {
+          actor: 'Volunteer',
+          label: missingQty > 0
+            ? `Disputed partial custody: ${remainingInHand} in hand, ${missingQty} recorded as missing (${note})`
+            : `Volunteer acknowledged ${remainingInHand} remaining units in hand`,
+          at,
+        },
       }],
     },
   }
@@ -1182,7 +1755,7 @@ function routeToBuffer(ledger: Ledger, target: Target, at: string): Result {
     return reject('INVALID_TRANSITION', 'A compatible shelter can absorb this surplus via direct split, reroute, or relay.')
   }
   const needsEvents = sourceQuantity > 0 ? 2 : 1
-  if (ledger.events.length + needsEvents > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + needsEvents)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
 
   const sourceId = splitBundleId(root.id, target.shelterId)
   const bufferId = bufferBundleId(root.id)
@@ -1274,7 +1847,7 @@ function repackBundle(ledger: Ledger, target: Target, splitQuantity: number | nu
   if (splitQuantity == null || !Number.isSafeInteger(splitQuantity) || splitQuantity <= 0 || splitQuantity >= bundle.quantity) {
     return reject('INVALID_INPUT', `Enter a split quantity between 1 and ${bundle.quantity - 1}.`)
   }
-  if (ledger.events.length + 2 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 2)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
 
   const remainder = bundle.quantity - splitQuantity
   const firstId = repackBundleId(target.bundleId, 1)
@@ -1334,7 +1907,7 @@ function expireReservation(ledger: Ledger, target: Target, at: string): Result {
   if (!isReservationExpired(bundle.claimExpiresAt, at)) {
     return reject('INVALID_TRANSITION', 'Reservation is still inside its 45-minute hold window.')
   }
-  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
 
   return {
     ok: true,
@@ -1360,7 +1933,9 @@ function expireReservation(ledger: Ledger, target: Target, at: string): Result {
         ...(bundle.shelterId ? { shelterId: bundle.shelterId } : {}),
         event: {
           actor: 'Coordinator',
-          label: 'Reservation expired after 45m hold without pickup; bundle returned to available stock',
+          label: bundle.heldAtShelterId
+            ? `Reservation expired without pickup; relay stock returned to Shelter ${bundle.heldAtShelterId}`
+            : 'Reservation expired after hold without pickup; bundle returned to pickup location',
           at,
         },
       }],
@@ -1380,6 +1955,16 @@ export interface CommandArgs {
   distanceKm?: number | null
   managerGroup?: string | null
   splitQuantity?: number | null
+  receivedQuantity?: number | null
+  missingQuantity?: number | null
+  temporarilyClosed?: boolean | null
+  acceptingUntil?: string | null
+  gateNotes?: string | null
+  priorityReason?: string | null
+  exceptionId?: string | null
+  exceptionDecision?: string | null
+  reservationTtlMinutes?: string | number | null
+  exceptionEscalationMinutes?: string | number | null
 }
 
 export function applyCommand(
@@ -1398,20 +1983,29 @@ export function applyCommand(
   if (!canCommand(caller, action, shelterId, ledger)) return reject('FORBIDDEN', 'This action requires the assigned demo role.')
   if (action === 'addPoint') return addPoint(ledger, extra?.hubName, at)
   if (action === 'addShelter') return addShelter(ledger, extra?.hubName, extra?.distanceKm, extra?.managerGroup, at)
-  if (action === 'overridePriority') return overridePriority(ledger, target, at)
+  if (action === 'overridePriority') return overridePriority(ledger, target, at, extra?.priorityReason)
+  if (action === 'updateShelterStatus') return updateShelterStatus(ledger, shelterId, at, extra)
+  if (action === 'ackException') return ackException(ledger, caller, target, at, extra)
+  if (action === 'partialReceive') return partialReceive(ledger, target, extra?.receivedQuantity, at)
+  if (action === 'ackPartialCustody') {
+    return ackPartialCustody(ledger, caller, target, at, { ...extra, returnReason: extra?.returnReason ?? returnReason })
+  }
   if (action === 'routeToBuffer') return routeToBuffer(ledger, target, at)
   if (action === 'repackBundle') return repackBundle(ledger, target, extra?.splitQuantity, at)
   if (action === 'expireReservation') return expireReservation(ledger, target, at)
   if (action === 'reviseRequest') return reviseRequest(ledger, shelterId, requestedTotal, at, extra?.urgency)
   if (action === 'acceptSplit') {
     if (!destinationShelterId) return reject('INVALID_INPUT', 'Choose the destination from the split preview.')
+    if (!shelterWindowCheck(ledger, destinationShelterId, at).open) {
+      return reject('INVALID_TRANSITION', 'Destination shelter closed or stopped accepting deliveries.')
+    }
     return acceptSplit(ledger, caller, target, destinationShelterId, at)
   }
   if (action === 'requestRelay') return requestRelay(ledger, caller, target, at)
   if (action === 'confirmRelay') return confirmRelay(ledger, target, at)
   if (action === 'refuseRelay') return refuseRelay(ledger, target, at)
   if (action === 'reportFailedHandoff') return reportFailedHandoff(ledger, caller, target, returnReason, at)
-  if (action === 'verifyReturn') return verifyReturn(ledger, target, returnedQuantity, at)
+  if (action === 'verifyReturn') return verifyReturn(ledger, target, returnedQuantity, at, returnReason)
 
   const bundle = ledger.bundles[bundleId]
   const requestOnly = action === 'request'
@@ -1437,7 +2031,7 @@ export function applyCommand(
     && (retainedQuantities(ledger, shelterId)[bundleId] ?? 0) < bundle.quantity) {
     return reject('INVALID_TRANSITION', 'Review the revised delivery quantity before recording receipt.')
   }
-  if (ledger.events.length >= 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  if (ledgerFull(ledger.events.length + 1)) return reject('DEMO_LIMIT', 'Event archive threshold reached.')
 
   if (action === 'pickup' && bundle?.status === 'reserved') {
     if (isReservationExpired(bundle.claimExpiresAt, at)) {
@@ -1465,7 +2059,13 @@ export function applyCommand(
           events: [...ledger.events, {
             bundleId,
             shelterId,
-            event: { actor: 'Coordinator', label: 'Reservation expired after 45m hold without pickup; pickup released to available stock', at },
+            event: {
+              actor: 'Coordinator',
+              label: bundle.heldAtShelterId
+                ? `Reservation expired without pickup; relay pickup released at Shelter ${bundle.heldAtShelterId}`
+                : 'Reservation expired without pickup; pickup released to pickup location',
+              at,
+            },
           }],
         },
       }
@@ -1516,11 +2116,21 @@ export function applyCommand(
 
   const state: DemoState = {
     ...initialState,
-    bundle: requestOnly ? null : bundle ?? null,
+    bundle: requestOnly || !bundle ? null : {
+      item: bundle.item,
+      quantity: bundle.quantity,
+      status: bundle.status === 'missing' ? 'damaged' : bundle.status,
+    },
     request: stockOnly ? null : ledger.requests[shelterId] ?? null,
   }
-  if (action === 'claim' && bundle && state.request && bundle.quantity > demandFor(ledger, shelterId).needed) {
-    return reject('INVALID_TRANSITION', 'The whole bundle must fit the shelter’s remaining need.')
+  if (action === 'claim') {
+    const win = shelterWindowCheck(ledger, shelterId, at)
+    if (!win.open) {
+      return reject('INVALID_TRANSITION', win.reason)
+    }
+    if (bundle && state.request && bundle.quantity > demandFor(ledger, shelterId).needed) {
+      return reject('INVALID_TRANSITION', 'The whole bundle must fit the shelter’s remaining need.')
+    }
   }
   const command: Action = requestOnly
     ? { type: 'request', item: rawItem, quantity: chosenQty, ...(rawUrgency ? { urgency: rawUrgency } : {}) }
@@ -1534,11 +2144,15 @@ export function applyCommand(
   const entry = requestOnly ? { shelterId, event } : stockOnly ? { bundleId, event } : { bundleId, shelterId, event }
   const savedBundle = result.state.bundle
   const claimVersion = action === 'claim' ? ledger.version + 1 : bundle?.claimVersion
+  const reservationTtlMs = resolveReservationTtlMs(extra?.reservationTtlMinutes)
   const claimExpiry = savedBundle?.status === 'reserved'
-    ? (action === 'claim' ? computeClaimExpiry(at) : bundle?.claimExpiresAt)
+    ? (action === 'claim' ? computeClaimExpiry(at, reservationTtlMs) : bundle?.claimExpiresAt)
     : undefined
   const claimedAt = savedBundle?.status === 'reserved'
     ? (action === 'claim' ? at : bundle?.claimedAt)
+    : undefined
+  const pickedUpAt = savedBundle?.status === 'in transit'
+    ? (action === 'pickup' ? at : bundle?.pickedUpAt)
     : undefined
   return {
     ok: true,
@@ -1553,6 +2167,7 @@ export function applyCommand(
           ...(savedBundle.status !== 'available' && claimVersion !== undefined ? { claimVersion } : {}),
           ...(claimedAt ? { claimedAt } : {}),
           ...(claimExpiry ? { claimExpiresAt: claimExpiry } : {}),
+          ...(pickedUpAt ? { pickedUpAt } : {}),
           ...(bundle?.parentId ? { parentId: bundle.parentId } : {}),
           ...(bundle?.heldAtShelterId && (savedBundle.status === 'available' || savedBundle.status === 'reserved')
             ? { heldAtShelterId: bundle.heldAtShelterId }

@@ -2,6 +2,15 @@ import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { ArrowLeft } from 'lucide-react'
 import { applyAction, initialState, type Action, type DemoState, type Urgency } from '@raahat/workflow'
 import { cloud, type CloudCommand, type CloudIntent, type DispatchRoute, type Snapshot, type SplitPlan } from '../cloud.ts'
+import {
+  clearScopedDispatchStorage,
+  loadScopedDraft,
+  loadScopedPendingCommand,
+  loadScopedSnapshotCache,
+  saveScopedDraft,
+  saveScopedPendingCommand,
+  saveScopedSnapshotCache,
+} from '../lib/dispatch-recovery.ts'
 import { useAuth } from '../lib/auth.tsx'
 import { buildAuthRedirect, Link, ROUTES, useRouter } from '../lib/router.tsx'
 import { BackToTop } from '../components/ui/BackToTop.tsx'
@@ -9,6 +18,7 @@ import { CommandPalette } from '../components/ui/CommandPalette.tsx'
 import { ToastBanner, type ToastMessage } from '../components/ui/ToastBanner.tsx'
 import { StickyHeader, type Theme } from '../components/sections/StickyHeader.tsx'
 import { HeroStage } from '../components/sections/HeroStage.tsx'
+import { ShiftOperationsPanel } from '../components/sections/ShiftOperationsPanel.tsx'
 import { StackTicker } from '../components/sections/StackTicker.tsx'
 import { WorkflowSwitcher } from '../components/sections/WorkflowSwitcher.tsx'
 import { FeatureBento } from '../components/sections/FeatureBento.tsx'
@@ -44,36 +54,14 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   overridePriority: 'Coordinator pinned manual priority destination',
   routeToBuffer: 'Supervised return assigned · Count physical stock at collection point',
   repackBundle: 'Yard bundle split for smaller shelter requests',
-  expireReservation: 'Expired 45m reservation released back to available stock',
+  expireReservation: 'Expired reservation released back to pickup location',
+  updateShelterStatus: 'Shelter readiness and accepting window updated',
+  ackException: 'Exception response recorded',
+  partialReceive: 'Partial shelter receipt recorded; remainder held by driver',
+  ackPartialCustody: 'Driver custody acknowledgement recorded',
 }
 
-const SNAPSHOT_CACHE_KEY = 'raahat-last-snapshot-v1'
-const PENDING_CMD_KEY = 'raahat-pending-command-v1'
-
-function loadCachedSnapshot(): { snapshot: Snapshot; savedAt: number } | null {
-  try {
-    const raw = localStorage.getItem(SNAPSHOT_CACHE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as { snapshot?: Snapshot; savedAt?: number } | null
-    if (parsed?.snapshot && typeof parsed.savedAt === 'number' && Array.isArray(parsed.snapshot.routes)) {
-      return { snapshot: parsed.snapshot, savedAt: parsed.savedAt }
-    }
-  } catch {
-    // Ignore corrupt or unavailable cache.
-  }
-  return null
-}
-
-function loadPendingCommand(): CloudCommand | null {
-  try {
-    const raw = localStorage.getItem(PENDING_CMD_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as CloudCommand | null
-    return parsed?.operationId && parsed.action ? parsed : null
-  } catch {
-    return null
-  }
-}
+const RUN_KEY = 'RUN#BR-001'
 
 interface DispatchWorkspaceProps {
   theme: Theme
@@ -81,7 +69,7 @@ interface DispatchWorkspaceProps {
 }
 
 export function DispatchWorkspacePage({ theme, onToggleTheme }: DispatchWorkspaceProps) {
-  const { cloudMode, status, signOut } = useAuth()
+  const { cloudMode, status, user, signOut } = useAuth()
   const { pathname, navigate } = useRouter()
 
   useEffect(() => {
@@ -98,8 +86,12 @@ export function DispatchWorkspacePage({ theme, onToggleTheme }: DispatchWorkspac
     )
   }
 
+  const scopedUserId = user?.userId ?? 'local'
+
   return (
     <DispatchWorkspaceInner
+      key={scopedUserId}
+      userId={scopedUserId}
       theme={theme}
       onToggleTheme={onToggleTheme}
       onSignOut={cloudMode ? () => void signOut().then(() => navigate(ROUTES.home)) : undefined}
@@ -108,10 +100,12 @@ export function DispatchWorkspacePage({ theme, onToggleTheme }: DispatchWorkspac
 }
 
 function DispatchWorkspaceInner({
+  userId,
   theme,
   onToggleTheme,
   onSignOut,
 }: {
+  userId: string
   theme: Theme
   onToggleTheme: () => void
   onSignOut?: () => void
@@ -120,8 +114,8 @@ function DispatchWorkspaceInner({
   const [toast, setToast] = useState<ToastMessage | null>(null)
   const toastTimer = useRef<number | null>(null)
   const [{ state: localState, error }, dispatch] = useReducer(reducer, { state: initialState, error: '' })
-  const initialCache = useRef(cloud ? loadCachedSnapshot() : null)
-  const initialPending = useRef(cloud ? loadPendingCommand() : null)
+  const initialCache = useRef(cloud ? loadScopedSnapshotCache(userId, RUN_KEY) : null)
+  const initialPending = useRef(cloud ? loadScopedPendingCommand(userId, RUN_KEY) : null)
   const hydratedFromCache = useRef(Boolean(initialCache.current))
   const [snapshot, setSnapshot] = useState<Snapshot | null>(() => initialCache.current?.snapshot ?? null)
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() => initialCache.current?.savedAt ?? null)
@@ -130,9 +124,14 @@ function DispatchWorkspaceInner({
   const [selectedRoute, setSelectedRoute] = useState<Pick<DispatchRoute, 'bundleId' | 'shelterId'> | null>(null)
   const [busy, setBusy] = useState(false)
   const [retrying, setRetrying] = useState(() => Boolean(initialPending.current))
-  const pending = useRef<CloudCommand | null>(initialPending.current)
-  const [pendingAction, setPendingAction] = useState<CloudCommand['action'] | null>(() => initialPending.current?.action ?? null)
+  const pending = useRef<CloudCommand | null>(initialPending.current?.command ?? null)
+  const [pendingAction, setPendingAction] = useState<CloudCommand['action'] | null>(
+    () => initialPending.current?.command.action ?? null,
+  )
+  const [offlineDraft, setOfflineDraft] = useState(() => loadScopedDraft(userId, RUN_KEY))
   const sending = useRef(false)
+  const syncDegradedRef = useRef(false)
+  const reconciledOnMount = useRef(false)
 
   const route = snapshot?.routes.find(item =>
     item.bundleId === selectedRoute?.bundleId && item.shelterId === selectedRoute?.shelterId
@@ -152,23 +151,23 @@ function DispatchWorkspaceInner({
     setSnapshot(previous => (!previous || replaceCache || latest.version >= previous.version ? latest : previous))
     setLastSyncedAt(now)
     setSyncDegraded(false)
-    try {
-      localStorage.setItem(SNAPSHOT_CACHE_KEY, JSON.stringify({ snapshot: latest, savedAt: now }))
-    } catch {
-      // Ignore storage quota errors in restricted browsers.
-    }
-  }, [])
+    syncDegradedRef.current = false
+    saveScopedSnapshotCache(userId, RUN_KEY, latest, now)
+  }, [userId])
 
   const setPendingCommand = useCallback((command: CloudCommand | null) => {
     pending.current = command
     setPendingAction(command?.action ?? null)
-    try {
-      if (command) localStorage.setItem(PENDING_CMD_KEY, JSON.stringify(command))
-      else localStorage.removeItem(PENDING_CMD_KEY)
-    } catch {
-      // Ignore storage errors.
-    }
-  }, [])
+    saveScopedPendingCommand(userId, RUN_KEY, command)
+  }, [userId])
+
+  const handleOfflineDraftChange = useCallback(
+    (note: string) => {
+      setOfflineDraft(note)
+      saveScopedDraft(userId, RUN_KEY, note)
+    },
+    [userId],
+  )
 
   const notify = useCallback((text: string, tone: 'success' | 'info' = 'info') => {
     setToast({ id: Date.now(), text, tone })
@@ -198,20 +197,26 @@ function DispatchWorkspaceInner({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [onToggleTheme])
 
-  const refreshNow = useCallback(async () => {
+  const refreshNow = useCallback(async (clearErrors = false) => {
     const service = cloud
     if (!service) return
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setIsOnline(false)
       setSyncDegraded(true)
+      syncDegradedRef.current = true
       return
     }
     try {
       const latest = await service.read()
+      const wasDegraded = syncDegradedRef.current
       updateSnapshot(latest)
       setIsOnline(true)
+      if (wasDegraded || clearErrors) {
+        dispatch({ error: '' })
+      }
     } catch {
       setSyncDegraded(true)
+      syncDegradedRef.current = true
       dispatch({ error: 'Offline or unstable signal — showing last confirmed dispatch state until connection recovers.' })
     }
   }, [updateSnapshot])
@@ -244,13 +249,14 @@ function DispatchWorkspaceInner({
     }
   }, [refreshNow])
 
-  const send = async (command: CloudCommand) => {
+  const send = useCallback(async (command: CloudCommand) => {
     if (!cloud || sending.current) return
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setIsOnline(false)
       setSyncDegraded(true)
+      syncDegradedRef.current = true
       setRetrying(true)
-      dispatch({ error: 'Offline — write queued for safe idempotent retry once connection returns.' })
+      dispatch({ error: 'Offline — write queued with unchanged operation ID for safe reconciliation once connected.' })
       return
     }
     sending.current = true
@@ -270,17 +276,49 @@ function DispatchWorkspaceInner({
           : result.code === 'CONFLICT'
             ? (result.message || 'The run changed. Refresh and review the latest state.')
             : result.message })
-        if (result.ok && result.code === 'OK') notify(ACTION_TOAST[command.action], 'success')
+        if (result.ok && result.code === 'OK') {
+          dispatch({ error: '' })
+          notify(ACTION_TOAST[command.action], 'success')
+        }
       }
+      // Always pull latest snapshot after reload reconciliation or settled commit
+      await refreshNow(result.ok && result.code === 'OK')
     } catch {
       setSyncDegraded(true)
+      syncDegradedRef.current = true
       setRetrying(true)
       dispatch({ error: 'The outcome is unknown. Retry to reconcile the same action.' })
     } finally {
       sending.current = false
       setBusy(false)
     }
-  }
+  }, [updateSnapshot, setPendingCommand, notify, refreshNow])
+
+  useEffect(() => {
+    if (!cloud || reconciledOnMount.current) return
+    reconciledOnMount.current = true
+    if (pending.current && (typeof navigator === 'undefined' || navigator.onLine)) {
+      void send(pending.current)
+    }
+  }, [send])
+
+  useEffect(() => {
+    const onOfflineReconcile = () => {
+      setIsOnline(false)
+      setSyncDegraded(true)
+      syncDegradedRef.current = true
+    }
+    const onOnlineReconcile = () => {
+      setIsOnline(true)
+      if (pending.current) void send(pending.current)
+    }
+    window.addEventListener('offline', onOfflineReconcile)
+    window.addEventListener('online', onOnlineReconcile)
+    return () => {
+      window.removeEventListener('offline', onOfflineReconcile)
+      window.removeEventListener('online', onOnlineReconcile)
+    }
+  }, [send])
 
   const submitCloud = (intent: CloudIntent) => {
     if (!cloud || pending.current || sending.current) return
@@ -393,7 +431,7 @@ function DispatchWorkspaceInner({
     })
   }
 
-  const verifyReturn = (returnedQuantity: number) => {
+  const verifyReturn = (returnedQuantity: number, evidenceNote?: string) => {
     if (!cloud) {
       act({ type: 'verifyReturn', returnedQuantity })
       return
@@ -406,6 +444,7 @@ function DispatchWorkspaceInner({
       bundleId: targetBundleId,
       shelterId: route.shelterId,
       returnedQuantity,
+      ...(evidenceNote?.trim() ? { returnReason: evidenceNote.trim() } : {}),
     })
   }
 
@@ -427,9 +466,61 @@ function DispatchWorkspaceInner({
     })
   }
 
-  const overridePriority = (targetBundleId: string, targetShelterId: string) => {
+  const overridePriority = (targetBundleId: string, targetShelterId: string, priorityReason?: string) => {
     if (!snapshot) return
-    submitCloud({ action: 'overridePriority', version: snapshot.version, bundleId: targetBundleId, shelterId: targetShelterId })
+    submitCloud({
+      action: 'overridePriority',
+      version: snapshot.version,
+      bundleId: targetBundleId,
+      shelterId: targetShelterId,
+      ...(priorityReason?.trim() ? { priorityReason: priorityReason.trim() } : {}),
+    })
+  }
+
+  const updateShelterStatus = (patch: { temporarilyClosed?: boolean; acceptingUntil?: string | null; gateNotes?: string | null }) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'updateShelterStatus',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      ...patch,
+    })
+  }
+
+  const ackException = (exceptionId: string, exceptionDecision: 'acknowledged' | 'declined', bundleKey?: string, shelterKey?: string | null) => {
+    if (!snapshot) return
+    submitCloud({
+      action: 'ackException',
+      version: snapshot.version,
+      bundleId: bundleKey ?? route?.bundleId ?? 'BR-001',
+      shelterId: shelterKey ?? route?.shelterId ?? 'A',
+      exceptionId,
+      exceptionDecision,
+    })
+  }
+
+  const partialReceive = (receivedQuantity: number) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'partialReceive',
+      version: snapshot.version,
+      bundleId: route.deliveryBundleId ?? route.bundleId,
+      shelterId: route.shelterId,
+      receivedQuantity,
+    })
+  }
+
+  const ackPartialCustody = (missingQuantity?: number, note?: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'ackPartialCustody',
+      version: snapshot.version,
+      bundleId: route.deliveryBundleId ?? route.bundleId,
+      shelterId: route.shelterId,
+      ...(missingQuantity !== undefined ? { missingQuantity } : {}),
+      ...(note?.trim() ? { returnReason: note.trim() } : {}),
+    })
   }
 
   const routeToBuffer = () => {
@@ -450,7 +541,7 @@ function DispatchWorkspaceInner({
 
   const syncNow = () => {
     if (pending.current) void send(pending.current)
-    else void refreshNow()
+    else void refreshNow(true)
   }
 
   const retry = () => {
@@ -500,7 +591,14 @@ function DispatchWorkspaceInner({
         onToggleTheme={onToggleTheme}
         onOpenCommand={() => setCommandOpen(true)}
         cloudMode={Boolean(cloud)}
-        onSignOut={onSignOut}
+        onSignOut={
+          onSignOut
+            ? () => {
+                clearScopedDispatchStorage(userId)
+                onSignOut()
+              }
+            : undefined
+        }
       />
       <main id="main-content">
         <HeroStage
@@ -515,6 +613,8 @@ function DispatchWorkspaceInner({
           syncDegraded={syncDegraded}
           lastSyncedAt={lastSyncedAt}
           pendingAction={pendingAction}
+          offlineDraft={offlineDraft}
+          onChangeOfflineDraft={handleOfflineDraftChange}
           onAct={act}
           onSelectRoute={(nextBundleId, nextShelterId) => {
             setSelectedRoute({ bundleId: nextBundleId, shelterId: nextShelterId })
@@ -531,6 +631,10 @@ function DispatchWorkspaceInner({
           onAddPoint={addPoint}
           onAddShelter={addShelter}
           onOverridePriority={overridePriority}
+          onUpdateShelterStatus={updateShelterStatus}
+          onAckException={ackException}
+          onPartialReceive={partialReceive}
+          onAckPartialCustody={ackPartialCustody}
           onRouteToBuffer={routeToBuffer}
           onRepackBundle={repackBundle}
           onExpireReservation={expireReservation}
@@ -540,6 +644,7 @@ function DispatchWorkspaceInner({
           onOpenCommand={() => setCommandOpen(true)}
           onNotify={notify}
         />
+        <ShiftOperationsPanel userId={userId} onNotify={notify} />
         <StackTicker />
         <WorkflowSwitcher />
         <FeatureBento />

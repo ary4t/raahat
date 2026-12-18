@@ -77,15 +77,52 @@ export interface PublicDiscoverySnapshot {
   availableByItem: Partial<Record<Item, number>>
 }
 
+export interface DispatchException {
+  id: string
+  kind: 'changed_trip' | 'unclaimed_critical' | 'expiring_relay' | 'missed_arrival' | 'pending_return' | 'partial_dispute'
+  bundleId: string
+  shelterId: string | null
+  revision: number
+  whatChanged: string
+  holder: string
+  ageMinutes: number
+  responsibleActor: 'Volunteer' | 'Shelter manager' | 'Coordinator'
+  status: 'open' | 'acknowledged' | 'declined' | 'escalated'
+  escalatedToCoordinator: boolean
+  nextAction: string
+  privacySafeSummary: string
+}
+
 export interface Snapshot {
   version: number
   damagedTotal?: number
+  missingTotal?: number
   canRegister: boolean
   canVolunteer: boolean
-  points?: Array<{ id: string; name: string }>
-  shelters: Array<{ id: string; name: string; distanceKm?: number; canManage: boolean }>
+  points?: Array<{
+    id: string
+    name: string
+    pickupHours?: string
+    landmark?: string
+    gateNotes?: string
+  }>
+  shelters: Array<{
+    id: string
+    name: string
+    distanceKm?: number
+    canManage: boolean
+    temporarilyClosed?: boolean
+    windowOpen?: boolean
+    acceptingUntil?: string | null
+    lastConfirmedAt?: string | null
+    nextConfirmationDue?: string | null
+    pickupHours?: string | null
+    landmark?: string | null
+    gateNotes?: string | null
+  }>
   routes: DispatchRoute[]
   reconciliation?: ReconciliationSummary
+  exceptions?: DispatchException[]
 }
 
 export interface DispatchRoute {
@@ -103,10 +140,15 @@ export interface DispatchRoute {
   relayStatus?: 'requested' | 'refused' | 'stored' | null
   relayHeldQuantity?: number
   returnReason?: string | null
+  disputedStatus?: 'awaiting_driver_ack' | 'driver_confirmed' | 'disputed' | null
   bufferPool?: boolean
   priorityShelterId?: string | null
+  priorityReason?: string | null
   claimExpiresAt?: string | null
   reservationExpired?: boolean
+  pickedUpAt?: string | null
+  inTransitMinutes?: number
+  inTransitLate?: boolean
   matchRankings?: MatchRanking[]
 }
 
@@ -129,12 +171,17 @@ export type CloudIntent = {
   | { action: Exclude<Action['type'], 'register' | 'request'> }
   | { action: 'reviseRequest'; requestedTotal: number; urgency?: Urgency }
   | { action: 'acceptSplit'; destinationShelterId: string }
-  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'overridePriority' | 'routeToBuffer' | 'expireReservation' }
+  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'routeToBuffer' | 'expireReservation' }
+  | { action: 'overridePriority'; priorityReason?: string }
   | { action: 'reportFailedHandoff'; returnReason: string }
-  | { action: 'verifyReturn'; returnedQuantity: number }
+  | { action: 'verifyReturn'; returnedQuantity: number; returnReason?: string }
   | { action: 'addPoint'; hubName: string }
   | { action: 'addShelter'; hubName: string; distanceKm: number; managerGroup: 'ShelterManager' | 'ShelterManagerB' }
   | { action: 'repackBundle'; splitQuantity: number }
+  | { action: 'updateShelterStatus'; temporarilyClosed?: boolean; acceptingUntil?: string | null; gateNotes?: string | null }
+  | { action: 'ackException'; exceptionId: string; exceptionDecision: 'acknowledged' | 'declined'; returnReason?: string }
+  | { action: 'partialReceive'; receivedQuantity: number }
+  | { action: 'ackPartialCustody'; missingQuantity?: number; returnReason?: string }
 )
 
 export type CloudCommand = CloudIntent & { operationId: string }
@@ -199,12 +246,16 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
         query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $bundleId: String!,
           $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String, $returnReason: String,
           $returnedQuantity: Int, $item: String, $quantity: Int, $urgency: String, $hubName: String,
-          $distanceKm: Float, $managerGroup: String, $splitQuantity: Int) {
+          $distanceKm: Float, $managerGroup: String, $splitQuantity: Int, $receivedQuantity: Int,
+          $missingQuantity: Int, $temporarilyClosed: Boolean, $acceptingUntil: String, $gateNotes: String,
+          $priorityReason: String, $exceptionId: String, $exceptionDecision: String) {
           runCommand(operationId: $operationId, version: $version, action: $action, bundleId: $bundleId,
             shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
             returnReason: $returnReason, returnedQuantity: $returnedQuantity, item: $item, quantity: $quantity,
             urgency: $urgency, hubName: $hubName, distanceKm: $distanceKm, managerGroup: $managerGroup,
-            splitQuantity: $splitQuantity) { ${fields} }
+            splitQuantity: $splitQuantity, receivedQuantity: $receivedQuantity, missingQuantity: $missingQuantity,
+            temporarilyClosed: $temporarilyClosed, acceptingUntil: $acceptingUntil, gateNotes: $gateNotes,
+            priorityReason: $priorityReason, exceptionId: $exceptionId, exceptionDecision: $exceptionDecision) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',
@@ -212,6 +263,47 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
       if (!('data' in result) || !result.data.runCommand) throw new Error('Command unavailable')
       const { snapshot, ...outcome } = result.data.runCommand
       return { ...outcome, snapshot: parseSnapshot(snapshot) }
+    },
+    async readShiftEvents(options: { orgIdHint?: string; shiftId?: string; cursor?: number; limit?: number } = {}) {
+      const result = await client.graphql<{
+        getShiftEvents: { ok: boolean; code: string; eventsJson: string; nextCursor: number | null; totalCount: number }
+      }>({
+        query: `query GetShiftEvents($orgIdHint: String, $shiftId: String, $cursor: Int, $limit: Int) {
+          getShiftEvents(orgIdHint: $orgIdHint, shiftId: $shiftId, cursor: $cursor, limit: $limit) {
+            ok code eventsJson nextCursor totalCount
+          }
+        }`,
+        variables: options,
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.getShiftEvents) throw new Error('Shift events unavailable')
+      return result.data.getShiftEvents
+    },
+    async sendShiftCommand(payload: {
+      operationId: string
+      expectedVersion: number
+      orgIdHint?: string
+      commandJson: string
+    }) {
+      const result = await client.graphql<{
+        runShiftCommand: {
+          ok: boolean
+          code: string
+          message: string
+          workspaceJson: string
+          receiptJson: string | null
+        }
+      }>({
+        query: `mutation RunShiftCommand($operationId: String!, $expectedVersion: Int!, $orgIdHint: String, $commandJson: String!) {
+          runShiftCommand(operationId: $operationId, expectedVersion: $expectedVersion, orgIdHint: $orgIdHint, commandJson: $commandJson) {
+            ok code message workspaceJson receiptJson
+          }
+        }`,
+        variables: payload,
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.runShiftCommand) throw new Error('Shift command unavailable')
+      return result.data.runShiftCommand
     },
   }
 }

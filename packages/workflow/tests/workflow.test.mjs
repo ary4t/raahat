@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { RESERVATION_TTL_MS, applyAction, computeClaimExpiry, counts, initialState, isReservationExpired } from '../src/workflow.ts'
+import {
+  IN_TRANSIT_ESCALATION_MS,
+  RESERVATION_TTL_MS,
+  applyAction,
+  computeClaimExpiry,
+  computeInTransitElapsedMinutes,
+  counts,
+  initialState,
+  isInTransitLate,
+  isReservationExpired,
+  resolveReservationTtlMs,
+} from '../src/workflow.ts'
 
 const at = '2026-12-17T14:30:00Z'
 const fixtureAction = (type, quantity = 20, item = 'BLANKET') => ({ type, quantity, item })
@@ -115,4 +126,15 @@ test('reservation expiry helpers enforce a strict 45-minute window', () => {
   assert.equal(isReservationExpired(expiresAt, '2026-12-17T15:14:59.999Z'), false)
   assert.equal(isReservationExpired(expiresAt, '2026-12-17T15:15:00.000Z'), true)
   assert.equal(isReservationExpired(undefined, '2026-12-17T15:15:00.000Z'), false)
+
+  // Configurable trial TTL & late in-transit escalation check
+  const trialTtlMs = resolveReservationTtlMs(15)
+  assert.equal(trialTtlMs, 15 * 60 * 1000)
+  assert.equal(resolveReservationTtlMs('invalid'), RESERVATION_TTL_MS)
+  assert.equal(computeClaimExpiry(claimedAt, trialTtlMs), '2026-12-17T14:45:00.000Z')
+
+  const pickedUpAt = '2026-12-17T15:00:00.000Z'
+  assert.equal(isInTransitLate(pickedUpAt, '2026-12-17T15:44:59.000Z'), false)
+  assert.equal(isInTransitLate(pickedUpAt, '2026-12-17T15:45:00.000Z', IN_TRANSIT_ESCALATION_MS), true)
+  assert.equal(computeInTransitElapsedMinutes(pickedUpAt, '2026-12-17T15:52:00.000Z'), 52)
 })

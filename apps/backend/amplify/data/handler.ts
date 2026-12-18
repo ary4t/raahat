@@ -3,14 +3,16 @@ import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-s
 import type { Schema } from './resource'
 import {
   applyCommand, canCommand, dispatchGroups, dispatchSnapshot, emptyLedger, findShelter, findTarget, normalizeLedger,
-  proposeSplit, type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
+  proposeSplit, publicDiscoverySnapshot, type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
 } from '../../src/dispatch-ledger.ts'
 
 type Receipt = { fingerprint: string; run: StoredLedger; code?: string; message?: string }
 type QueryHandler = Schema['getRun']['functionHandler']
+type PublicDiscoveryHandler = Schema['getPublicDiscovery']['functionHandler']
 type CommandHandler = Schema['runCommand']['functionHandler']
 type PreviewHandler = Schema['previewSplit']['functionHandler']
 type QueryEvent = Parameters<QueryHandler>[0]
+type PublicDiscoveryEvent = Parameters<PublicDiscoveryHandler>[0]
 type CommandEvent = Parameters<CommandHandler>[0]
 type PreviewEvent = Parameters<PreviewHandler>[0]
 
@@ -42,6 +44,16 @@ function response(ledger: Ledger, caller: Identity | null, code = 'OK', message 
     plan,
   }
 }
+
+export const getPublicDiscovery = (async () => {
+  const ledger = await readLedger()
+  const snapshot = publicDiscoverySnapshot(ledger)
+  return {
+    ok: true,
+    version: snapshot.version,
+    snapshot: JSON.stringify(snapshot),
+  }
+}) satisfies PublicDiscoveryHandler
 
 export const getRun = (async (event: QueryEvent) => {
   const caller = identityOf(event.identity)
@@ -178,7 +190,7 @@ export const runCommand = (async (event: CommandEvent) => {
   }
 }) satisfies CommandHandler
 
-type DispatchEvent = (QueryEvent | CommandEvent | PreviewEvent) & {
+type DispatchEvent = (QueryEvent | PublicDiscoveryEvent | CommandEvent | PreviewEvent) & {
   fieldName?: string
   info?: { fieldName?: string }
 }
@@ -186,6 +198,7 @@ type DispatchEvent = (QueryEvent | CommandEvent | PreviewEvent) & {
 export async function handler(event: DispatchEvent) {
   const fieldName = event.fieldName ?? event.info?.fieldName
   switch (fieldName) {
+    case 'getPublicDiscovery': return getPublicDiscovery()
     case 'getRun': return getRun(event as QueryEvent)
     case 'previewSplit': return previewSplit(event as PreviewEvent)
     case 'runCommand': return runCommand(event as CommandEvent)

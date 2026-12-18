@@ -57,6 +57,26 @@ export interface ReconciliationSummary {
   }>
 }
 
+export interface PublicDiscoverySnapshot {
+  version: number
+  points: Array<{ id: string; name: string }>
+  shelterNeeds: Array<{
+    shelterId: string
+    shelterName: string
+    distanceKm: number
+    item: Item
+    itemLabel: string
+    urgency: Urgency
+    requested: number
+    promised: number
+    reserved: number
+    inTransit: number
+    received: number
+    needed: number
+  }>
+  availableByItem: Partial<Record<Item, number>>
+}
+
 export interface Snapshot {
   version: number
   damagedTotal?: number
@@ -120,6 +140,7 @@ export type CloudIntent = {
 export type CloudCommand = CloudIntent & { operationId: string }
 
 type WireResult = { ok: boolean; code: string; message: string; snapshot: string }
+type WirePublicResult = { ok: boolean; version: number; snapshot: string }
 type WirePreview = WireResult & { plan: SplitPlan | null }
 export type SplitPreviewResult = Omit<WirePreview, 'snapshot'> & { snapshot: Snapshot }
 const fields = 'ok code message snapshot'
@@ -138,6 +159,18 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
   const client = generateClient()
 
   return {
+    async readPublicDiscovery(): Promise<PublicDiscoverySnapshot | null> {
+      try {
+        const result = await client.graphql<{ getPublicDiscovery: WirePublicResult }>({
+          query: `query GetPublicDiscovery { getPublicDiscovery { ok version snapshot } }`,
+          authMode: 'identityPool',
+        })
+        if (!('data' in result) || !result.data.getPublicDiscovery?.ok) return null
+        return JSON.parse(result.data.getPublicDiscovery.snapshot) as PublicDiscoverySnapshot
+      } catch {
+        return null
+      }
+    },
     async read(): Promise<Snapshot> {
       const result = await client.graphql<{ getRun: WireResult }>({
         query: `query GetRun { getRun { ${fields} } }`,

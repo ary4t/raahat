@@ -1,55 +1,53 @@
 # AWS sandbox and dispatch API
 
-Raahat coordinates blanket pickups and shelter receipts. This workspace contains the AWS Amplify backend, dispatch rules and backend tests.
+Raahat coordinates relief batch pickups, mid-route demand splits, returns, and shelter receipts through an authoritative AWS AppSync + Lambda + DynamoDB ledger.
 
 ## Local verification
 
-Use Node.js 22.18 or newer. Run these commands from the Raahat repository root.
+Use Node.js **22.18** or newer from the repository root:
 
 ```sh
 npm ci
-npm test
+npm test       # 8 workflow + 26 backend (in-memory DynamoDB mock) + 5 web invariant tests
 npm run typecheck
+npm run build
 ```
 
-The tests cover stock transitions and exercise the dispatch Lambda handler against an in-memory DynamoDB substitute. They check simultaneous claims for one bundle, two bundles competing for one request, replay after a lost response, shelter permissions and compatibility with the original single-bundle records.
+The backend suite exercises the Lambda handler (`apps/backend/amplify/data/handler.ts`) and state engine (`apps/backend/src/dispatch-ledger.ts`) against an in-memory transactional DynamoDB substitute—covering competing volunteer claims, demand shrink releases (`CLAIM_RELEASED`), idempotent retries with `operationId`, partial split returns (`verifyReturn`), multi-lot / multi-shift carry-forward, blanket-only pilot boundaries, non-mutating handoff codes (`inspectHandoffCode`), 2-stop combined claims, dock leases, and reopen cutoff evaluation.
 
-## Sandbox
+## Deploy sandbox
 
-Use an AWS development profile in the intended account and region. Run this command from the repository root. It provisions resources and writes the client configuration to the ignored `apps/web/amplify_outputs.json` file.
+Use an AWS CLI profile in your target region (e.g. `ap-southeast-2`) and deploy once from the repository root:
 
 ```sh
-npm run sandbox -- --profile raahat-dev
+npm run sandbox -- --profile raahat-dev --once
 ```
 
-Invite demo accounts into the sandbox Cognito pool and assign the intended groups.
+This provisions the Amplify Gen 2 stack (`Cognito`, `AppSync`, `Lambda`, and `DynamoDB RunLedger` with Point-in-Time Recovery + TTL cleanup via `expiresAt`) and writes client outputs to gitignored `apps/web/amplify_outputs.json`.
 
-| Group | Demo permissions |
+Assign Cognito test users to the following groups:
+
+| Group | Permissions |
 | --- | --- |
-| `Coordinator` | Register checked stock at either fixture point |
-| `ShelterManager` | Open requests and confirm receipts at Shelter A |
-| `ShelterManagerB` | Open requests and confirm receipts at Shelter B |
-| `Volunteer` | Claim a bundle, then release or collect their own reservation |
+| `Coordinator` | Register lots, verify physical returns, invite/revoke members, enable blanket-only pilot, close shifts, open carry-forward shifts |
+| `ShelterManager` | Open/revise requests and confirm receipts at Shelter A; set accepting window / closure status |
+| `ShelterManagerB` | Open/revise requests and confirm receipts at Shelter B; set accepting window / closure status |
+| `Volunteer` | Claim matching routes, preview/accept splits or 2-stop plans, confirm pickups, request relays, report failed handoffs, acquire 10m dock leases |
 
-Use the `getRun` query to read the caller's view of the ledger. The `runCommand` mutation takes an action, the observed ledger version, a unique operation ID, a bundle ID and a shelter ID. Reuse the same operation ID and inputs when retrying an uncertain request.
+## API operations & multi-shift scoping
 
-The fixture has two 20-blanket bundles and two shelters. To validate the capacity rule on AWS, open one request for 20 blankets and submit two simultaneous claims using different bundle IDs and the same shelter ID. One claim should succeed. A fresh read should show 20 incoming for the request and one claim event. Repeat with both volunteers targeting the same bundle to validate reservation ownership.
-
-The ledger stores both points together and caps the demo history at 100 events. The live AWS walkthrough remains to be verified.
-
-## Revise a shelter request
-
-Call `runCommand` with `action: "reviseRequest"`, the shelter ID, the latest ledger version, a new operation ID and the nonnegative integer `requestedTotal`. Only the assigned shelter manager can change the request. Send the total requested quantity, including any confirmed receipts.
-
-To verify the first M3 scenario, register 20 blankets, open Shelter A's request, claim the bundle and confirm pickup. Revise the request to 5 and read the updated route. Expect 20 blankets in transit, 20 incoming, zero received, 15 overcommitted and 15 marked as surplus in transit. A receipt for the full bundle is blocked pending a revised plan.
-
-If a revision leaves too little demand for an uncollected whole bundle, the same transaction releases the reservation. The dispatch ledger accounts for collected bundles first. It preserves earlier reservations when their whole quantities still fit.
+- **`getPublicDiscovery`** (`identityPool` guest + authenticated): Read-only directory of approved open shelter requests (strictly excludes volunteer names, credentials, gate notes, entrance pins, and handoff codes).
+- **`getRun(orgId, shiftId, eventOffset, eventLimit)`**: Authoritative caller view with paginated events, per-item accounting (`itemTotals`), exception queue (`cutoff` metadata), and dock slot leases.
+- **`previewSplit`** & **`previewCombinedPlan`**: Read-only volunteer previews that mutate zero ledger state.
+- **`inspectHandoffCode(code, shelterId)`**: Non-mutating lookup returning expected destination & unit count while rejecting `INVALID_PARENT_CODE`, `DUPLICATE_HANDOFF`, `EXPIRED_CODE`, and `WRONG_SHELTER`.
+- **`exportShift`** & **`restoreShift`**: Generates CSV/JSON/summary and privacy-redacted reports; verifies restored backups reconcile to identical counts.
+- **`runCommand`**: Executes version-locked atomic mutations via DynamoDB `TransactWriteCommand` storing compact 30-day TTL operation receipts keyed by `(operationId, caller.sub)`.
 
 ## Preview and accept a split
 
-1. Set Shelter B's request total to 18. Have the assigned volunteer collect the original 20-blanket bundle for Shelter A, then revise A's request to 5.
-2. With the assigned volunteer's session, query `previewSplit(bundleId: "BR-001", shelterId: "A")`. Request the `plan` field with `version`, `bundleId`, `sourceShelterId`, `sourceQuantity`, `destinationShelterId` and `destinationQuantity`. The plan should show 5 for A and 15 for B. B still needs 18 after the preview because previewing leaves the ledger unchanged.
-3. Call `runCommand` with `action: "acceptSplit"`, a new operation ID, the preview's `version` and `bundleId`, `shelterId` set to `sourceShelterId`, and its `destinationShelterId`. The handler recomputes quantities and commits against that version. Both delivery bundles remain in the volunteer's custody. The original bundle stays in the audit record and the two delivery bundles account for its stock.
-4. Read each route's `deliveryBundleId`. With each assigned shelter manager's session, reuse `runCommand` with `action: "receive"` and that delivery bundle ID as `bundleId`. For the example, A receives `BR-001-A` and B receives `BR-001-B`. Refresh the ledger version between receipts. Expect A to show 5 received and B to show 15 received and 3 still needed.
-
-To test a stale plan, revise B from 18 to 12 after previewing and then submit the original acceptance. Expect `CONFLICT`. A fresh preview returns `NO_MATCH` because no alternate shelter fits the full surplus. All 20 blankets remain in the volunteer's custody for coordinator review. A split requires a positive quantity at each shelter.
+1. Register `20` blankets at `BR-001` (`Coordinator`), request `20` at Shelter A (`ShelterManager`) and `18` at Shelter B (`ShelterManagerB`).
+2. Claim and confirm pickup (`Volunteer`) so all 20 blankets are `in transit` to A.
+3. Revise Shelter A (`ShelterManager`) down to `5` -> `surplusInTransit = 15`.
+4. Query `previewSplit(bundleId: "BR-001", shelterId: "A")` -> returns `5` for A and `15` for B (`plan` reserves zero stock).
+5. Call `runCommand(action: "acceptSplit", version, bundleId: "BR-001", shelterId: "A", destinationShelterId: "B")` -> atomically creates `BR-001-A` (`5`) and `BR-001-B` (`15`), both verified on a refreshed second browser session.
+6. If B revises down before step 5 commits, `acceptSplit` returns `CONFLICT` and retains all 20 blankets safely in the volunteer's custody. If B's gate closes after A receives `5`, report failed handoff on `BR-001-B`, inspect usable vs. damaged units (`verifyReturn`), and evaluate reopening windows via `updateShelterStatus(acceptingUntil)`.

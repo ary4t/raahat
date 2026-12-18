@@ -1719,3 +1719,106 @@ test('M13 assesses reopen cutoff (15m+5m+5m), blocks missed cutoff / unknown est
   assert.equal(finalSnap.reconciliation.shelterNeeds.find(n => n.shelterId === 'A').received, 5)
   assert.equal(finalSnap.reconciliation.shelterNeeds.find(n => n.shelterId === 'B').received, 12)
 })
+
+test('M15 links donor promise to partial yard intake, dispatch delivery, counts-only private view, racing pledges, and no-show expiry', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { read, event } = client()
+
+  // 1. Shelter B asks for 18 blankets. Donor 1 (volunteer1) promises 12 -> only 6 open for a second pledge.
+  const reqB18 = event(managerB, 'request', 0, 'BR-001', 'B')
+  reqB18.arguments.item = 'BLANKET'
+  reqB18.arguments.quantity = 18
+  assert.equal((await runCommand(reqB18)).code, 'OK')
+
+  const pledge1 = event(volunteer1, 'pledgeDonation', 1, 'BR-001', 'B')
+  pledge1.arguments.item = 'BLANKET'
+  pledge1.arguments.quantity = 12
+  pledge1.arguments.pledgeId = 'PLG-M15-1'
+  assert.equal((await runCommand(pledge1)).code, 'OK')
+
+  // Racing second donor trying to promise 8 (> remaining 6) fails with CONFLICT
+  const racePledge = event(volunteer2, 'pledgeDonation', 2, 'BR-001', 'B')
+  racePledge.arguments.item = 'BLANKET'
+  racePledge.arguments.quantity = 8
+  racePledge.arguments.pledgeId = 'PLG-M15-RACE'
+  assert.equal((await runCommand(racePledge)).code, 'CONFLICT')
+
+  // 2. Yard accepts 10 of PLG-M15-1 and closes unused 2 with reason; lost intake response replays cleanly (1 lot only!)
+  const intakeCmd = event(coordinator, 'acceptPledgeIntake', 2, 'BR-001', 'B')
+  intakeCmd.arguments.pledgeId = 'PLG-M15-1'
+  intakeCmd.arguments.acceptedQuantity = 10
+  intakeCmd.arguments.reason = 'Donor dropped off 10 blankets; 2 held back'
+  const firstIntake = await runCommand(intakeCmd)
+  assert.equal(firstIntake.code, 'OK')
+  const replayIntake = await runCommand(intakeCmd)
+  assert.equal(replayIntake.code, 'OK')
+  assert.equal(replayIntake.snapshot, firstIntake.snapshot)
+
+  // Before delivery: 10 checked in at yard, 0 received at B, 18 still needed at B, only 8 open for another allocation!
+  const beforeDeliverySnap = await read(coordinator)
+  assert.equal(beforeDeliverySnap.itemTotals.BLANKET.available, 10)
+  assert.equal(beforeDeliverySnap.reconciliation.shelterNeeds.find(n => n.shelterId === 'B').received, 0)
+  assert.equal(beforeDeliverySnap.reconciliation.shelterNeeds.find(n => n.shelterId === 'B').needed, 18)
+  assert.equal(beforeDeliverySnap.openAllocationByShelter['B:BLANKET'], 8)
+  assert.equal(beforeDeliverySnap.pledges.find(p => p.pledgeId === 'PLG-M15-1').unusedClosedQuantity, 2)
+
+  // Now Donor 2 can pledge 8 (never 10, because unused 2 never became stock and 10 are allocated!)
+  const raceOver9 = event(volunteer2, 'pledgeDonation', 3, 'BR-001', 'B')
+  raceOver9.arguments.item = 'BLANKET'
+  raceOver9.arguments.quantity = 9
+  raceOver9.arguments.pledgeId = 'PLG-M15-9'
+  assert.equal((await runCommand(raceOver9)).code, 'CONFLICT')
+
+  // Claim, pick up, and deliver the 10-unit lot to B -> B still needs 8; original 12 promise stays in history
+  const lotId = beforeDeliverySnap.pledges.find(p => p.pledgeId === 'PLG-M15-1').lotId
+  assert.equal((await runCommand(event(volunteer1, 'claim', 3, lotId, 'B'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 4, lotId, 'B'))).code, 'OK')
+  assert.equal((await runCommand(event(managerB, 'receive', 5, lotId, 'B'))).code, 'OK')
+  assert.equal((await read(managerB)).reconciliation.shelterNeeds.find(n => n.shelterId === 'B').needed, 8)
+
+  // Restricted status view: donor (volunteer1) sees counts-only history (no gate notes/codes), stranger (volunteer2) gets FORBIDDEN
+  const donorView = await handler({
+    identity: volunteer1,
+    info: { fieldName: 'getDonorPledgeStatus' },
+    arguments: { pledgeId: 'PLG-M15-1' },
+  })
+  assert.equal(donorView.ok, true)
+  assert.equal(donorView.promisedQuantity, 12)
+  assert.equal(donorView.acceptedQuantity, 10)
+  assert.equal(donorView.unusedClosedQuantity, 2)
+  assert.equal(donorView.deliveredQuantity, 10)
+  assert.equal(JSON.stringify(donorView).includes('gateNotes'), false)
+
+  const strangerView = await handler({
+    identity: volunteer2,
+    info: { fieldName: 'getDonorPledgeStatus' },
+    arguments: { pledgeId: 'PLG-M15-1' },
+  })
+  assert.equal(strangerView.code, 'FORBIDDEN')
+
+  // Already checked-in stock can NEVER expire as a no-show
+  const badExpire = event(coordinator, 'expirePledge', 6, 'BR-001', 'B')
+  badExpire.arguments.pledgeId = 'PLG-M15-1'
+  assert.equal((await runCommand(badExpire)).code, 'INVALID_TRANSITION')
+
+  // 3. No-show expiry: un-delivered promised pledge expires after timeout, releasing capacity; late intake fails cleanly
+  const pledge2 = event(volunteer2, 'pledgeDonation', 6, 'BR-001', 'B')
+  pledge2.arguments.item = 'BLANKET'
+  pledge2.arguments.quantity = 5
+  pledge2.arguments.pledgeId = 'PLG-M15-NOSHOW'
+  assert.equal((await runCommand(pledge2)).code, 'OK')
+  assert.equal((await read(coordinator)).openAllocationByShelter['B:BLANKET'], 3)
+
+  table.items.get('RUN#BR-001').pledges['PLG-M15-NOSHOW'].expiresAt = '2020-01-01T00:00:00.000Z'
+  // Late donor cannot bypass expiry without fresh capacity check
+  const lateIntake = event(coordinator, 'acceptPledgeIntake', 7, 'BR-001', 'B')
+  lateIntake.arguments.pledgeId = 'PLG-M15-NOSHOW'
+  lateIntake.arguments.acceptedQuantity = 5
+  assert.equal((await runCommand(lateIntake)).code, 'CONFLICT')
+
+  const expireCmd = event(coordinator, 'expirePledge', 7, 'BR-001', 'B')
+  expireCmd.arguments.pledgeId = 'PLG-M15-NOSHOW'
+  assert.equal((await runCommand(expireCmd)).code, 'OK')
+  assert.equal((await read(coordinator)).openAllocationByShelter['B:BLANKET'], 8)
+})

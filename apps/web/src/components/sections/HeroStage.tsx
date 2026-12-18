@@ -182,6 +182,10 @@ interface HeroStageProps {
   onInspectHandoffCode?: (code: string, shelterId?: string) => Promise<import('../../cloud.ts').HandoffInspection | null>
   onReceiveWithCode?: (handoffCode: string, bundleId: string, shelterId: string) => void
   onDockLease?: (mode: 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease', dockSlotId: string) => void
+  onPledgeDonation?: (pointId: string, shelterId: string, item: Item, quantity: number) => void
+  onAcceptPledgeIntake?: (pledgeId: string, acceptedQuantity: number, reason?: string) => void
+  onExpirePledge?: (pledgeId: string) => void
+  onGetPledgeStatus?: (pledgeId: string) => Promise<import('../../cloud.ts').DonorPledgeStatusResult | null>
   onSwitchShift?: (shiftId: string) => void
   onPageEvents?: (nextOffset: number) => void
   onSyncNow?: () => void
@@ -241,6 +245,10 @@ export function HeroStage({
   onInspectHandoffCode,
   onReceiveWithCode,
   onDockLease,
+  onPledgeDonation,
+  onAcceptPledgeIntake,
+  onExpirePledge,
+  onGetPledgeStatus,
   onSwitchShift,
   onPageEvents,
   onSyncNow,
@@ -1833,6 +1841,10 @@ export function HeroStage({
                           onInspectHandoffCode={onInspectHandoffCode}
                           onReceiveWithCode={onReceiveWithCode}
                           onDockLease={onDockLease}
+                          onPledgeDonation={onPledgeDonation}
+                          onAcceptPledgeIntake={onAcceptPledgeIntake}
+                          onExpirePledge={onExpirePledge}
+                          onGetPledgeStatus={onGetPledgeStatus}
                         />
                       </div>
                     )}

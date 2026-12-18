@@ -213,6 +213,8 @@ export interface Snapshot {
   exceptions?: ExceptionItem[]
   handoffSummary?: string
   members?: OrgMemberSummary[]
+  pledges?: DonorPledgeSummary[]
+  openAllocationByShelter?: Record<string, number>
   dockLeases?: Array<{ slotId: string; holder: string; leasedAt: string; expiresAt: string }>
   eventPagination?: {
     totalEvents: number
@@ -228,6 +230,39 @@ export interface Snapshot {
     unacknowledgedOverdueCount: number
     compactReceiptsEnabled: boolean
   }
+}
+
+export interface DonorPledgeSummary {
+  pledgeId: string
+  shelterId: string
+  pointId: string
+  item: Item
+  promisedQuantity: number
+  acceptedQuantity: number
+  unusedClosedQuantity: number
+  closeReason?: string | null
+  lotId?: string | null
+  status: 'promised' | 'checked-in' | 'expired' | 'closed'
+  createdAt: string
+  expiresAt: string
+}
+
+export interface DonorPledgeStatusResult {
+  ok: boolean
+  code: string
+  message: string
+  pledgeId?: string | null
+  pointId?: string | null
+  shelterId?: string | null
+  item?: string | null
+  status?: string | null
+  promisedQuantity?: number | null
+  acceptedQuantity?: number | null
+  unusedClosedQuantity?: number | null
+  lotId?: string | null
+  lotStatus?: string | null
+  deliveredQuantity?: number | null
+  historyJson?: string | null
 }
 
 export interface DispatchRoute {
@@ -314,6 +349,9 @@ export type CloudIntent = {
   | { action: 'acceptSplit'; destinationShelterId: string }
   | { action: 'acceptCombinedPlan'; destinationShelterId: string }
   | { action: 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease'; dockSlotId: string }
+  | { action: 'pledgeDonation'; item?: Item; quantity: number; pledgeId?: string }
+  | { action: 'acceptPledgeIntake'; pledgeId: string; acceptedQuantity: number; reason?: string }
+  | { action: 'expirePledge'; pledgeId: string }
   | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'routeToBuffer' | 'escalateLateTransit' | 'requestDetourConfirm' | 'confirmDetour' }
   | { action: 'overridePriority'; reason?: string }
   | { action: 'expireReservation'; claimId?: string | null }
@@ -445,6 +483,19 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
       if (!('data' in result) || !result.data.inspectHandoffCode) throw new Error('Code lookup unavailable')
       return result.data.inspectHandoffCode
     },
+    async getDonorPledgeStatus(pledgeId: string, orgId?: string, shiftId?: string): Promise<DonorPledgeStatusResult> {
+      const result = await client.graphql<{ getDonorPledgeStatus: DonorPledgeStatusResult }>({
+        query: `query GetDonorPledgeStatus($pledgeId: String!, $orgId: String, $shiftId: String) {
+          getDonorPledgeStatus(pledgeId: $pledgeId, orgId: $orgId, shiftId: $shiftId) {
+            ok code message pledgeId pointId shelterId item status promisedQuantity acceptedQuantity unusedClosedQuantity lotId lotStatus deliveredQuantity historyJson
+          }
+        }`,
+        variables: { pledgeId, ...(orgId ? { orgId } : {}), ...(shiftId ? { shiftId } : {}) },
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.getDonorPledgeStatus) throw new Error('Pledge status unavailable')
+      return result.data.getDonorPledgeStatus
+    },
     async send(command: CloudCommand) {
       const result = await client.graphql<{ runCommand: WireResult }>({
         query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $orgId: String, $shiftId: String,
@@ -456,7 +507,7 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
           $pickupHours: String, $landmark: String, $gateNotes: String,
           $lotId: String, $memberId: String, $displayName: String, $memberRole: String,
           $assignedHubIds: [String], $assignedShelterIds: [String], $nextShiftId: String, $shiftLabel: String, $physicalCount: Int, $pilotMode: String,
-          $entrancePin: String, $handoffCode: String, $dockSlotId: String) {
+          $entrancePin: String, $handoffCode: String, $dockSlotId: String, $pledgeId: String) {
           runCommand(operationId: $operationId, version: $version, action: $action, orgId: $orgId, shiftId: $shiftId,
             bundleId: $bundleId, shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
             returnReason: $returnReason, returnedQuantity: $returnedQuantity, item: $item, quantity: $quantity,
@@ -467,7 +518,7 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
             landmark: $landmark, gateNotes: $gateNotes, lotId: $lotId, memberId: $memberId, displayName: $displayName,
             memberRole: $memberRole, assignedHubIds: $assignedHubIds, assignedShelterIds: $assignedShelterIds,
             nextShiftId: $nextShiftId, shiftLabel: $shiftLabel, physicalCount: $physicalCount, pilotMode: $pilotMode,
-            entrancePin: $entrancePin, handoffCode: $handoffCode, dockSlotId: $dockSlotId) { ${fields} }
+            entrancePin: $entrancePin, handoffCode: $handoffCode, dockSlotId: $dockSlotId, pledgeId: $pledgeId) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

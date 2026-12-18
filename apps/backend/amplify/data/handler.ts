@@ -3,8 +3,9 @@ import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-s
 import type { Schema } from './resource'
 import {
   applyCommand, canCommand, DEFAULT_ORG_ID, DEFAULT_SHIFT_ID, dispatchGroups, dispatchSnapshot,
-  emptyLedger, exportShiftCloseout, findShelter, findTarget, inspectHandoffCode, isCallerAuthorizedForOrg,
-  normalizeLedger, proposeCombinedPlan, proposeSplit, publicDiscoverySnapshot, restoreShiftBackup,
+  emptyLedger, exportShiftCloseout, findShelter, findTarget, getDonorPledgeStatus, inspectHandoffCode,
+  isCallerAuthorizedForOrg, normalizeLedger, proposeCombinedPlan, proposeSplit, publicDiscoverySnapshot,
+  restoreShiftBackup,
   type CombinedPlan, type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
 } from '../../src/dispatch-ledger.ts'
 
@@ -27,6 +28,7 @@ type CommandHandler = Schema['runCommand']['functionHandler']
 type PreviewHandler = Schema['previewSplit']['functionHandler']
 type PreviewCombinedHandler = Schema['previewCombinedPlan']['functionHandler']
 type InspectCodeHandler = Schema['inspectHandoffCode']['functionHandler']
+type PledgeStatusHandler = Schema['getDonorPledgeStatus']['functionHandler']
 type QueryEvent = Parameters<QueryHandler>[0]
 type PublicDiscoveryEvent = Parameters<PublicDiscoveryHandler>[0]
 type ExportEvent = Parameters<ExportHandler>[0]
@@ -35,6 +37,7 @@ type CommandEvent = Parameters<CommandHandler>[0]
 type PreviewEvent = Parameters<PreviewHandler>[0]
 type PreviewCombinedEvent = Parameters<PreviewCombinedHandler>[0]
 type InspectCodeEvent = Parameters<InspectCodeHandler>[0]
+type PledgeStatusEvent = Parameters<PledgeStatusHandler>[0]
 
 const table = process.env.RUN_TABLE!
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -207,6 +210,16 @@ export const inspectHandoffCodeHandler = (async (event: InspectCodeEvent) => {
   return inspectHandoffCode(ledger, caller, code, shelterId, new Date().toISOString())
 }) satisfies InspectCodeHandler
 
+export const getDonorPledgeStatusHandler = (async (event: PledgeStatusEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.' }
+  }
+  const { pledgeId, orgId, shiftId } = event.arguments
+  const ledger = await readLedger(orgId, shiftId)
+  return getDonorPledgeStatus(ledger, caller, pledgeId)
+}) satisfies PledgeStatusHandler
+
 export const runCommand = (async (event: CommandEvent) => {
   const caller = identityOf(event.identity)
   const {
@@ -214,7 +227,7 @@ export const runCommand = (async (event: CommandEvent) => {
     returnReason, returnedQuantity, item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity, claimId,
     acceptingUntil, temporarilyClosed, reason, acceptedQuantity, discrepancyStatus, exceptionKey,
     pickupHours, landmark, gateNotes, lotId, memberId, displayName, memberRole, assignedHubIds, assignedShelterIds,
-    nextShiftId, shiftLabel, physicalCount, pilotMode, entrancePin, handoffCode, dockSlotId,
+    nextShiftId, shiftLabel, physicalCount, pilotMode, entrancePin, handoffCode, dockSlotId, pledgeId,
   } = event.arguments
   const scope = resolveScope(orgId, shiftId)
   const name = action as CommandName
@@ -230,27 +243,28 @@ export const runCommand = (async (event: CommandEvent) => {
     || (name !== 'reviseRequest' && requestedTotal != null)
     || (name !== 'reportFailedHandoff' && returnReason != null)
     || (name !== 'verifyReturn' && returnedQuantity != null)
-    || (name !== 'register' && name !== 'registerLot' && name !== 'request' && name !== 'reviseRequest' && item != null)
-    || (name !== 'register' && name !== 'registerLot' && name !== 'request' && quantity != null)
+    || (name !== 'register' && name !== 'registerLot' && name !== 'request' && name !== 'reviseRequest' && name !== 'pledgeDonation' && item != null)
+    || (name !== 'register' && name !== 'registerLot' && name !== 'request' && name !== 'pledgeDonation' && quantity != null)
     || (name !== 'request' && name !== 'reviseRequest' && urgency != null)
     || (name !== 'addPoint' && name !== 'addShelter' && hubName != null)
     || (name !== 'addShelter' && (distanceKm != null || managerGroup != null))
     || (name !== 'repackBundle' && splitQuantity != null)
     || (name !== 'expireReservation' && claimId != null)
     || (name !== 'updateShelterStatus' && (acceptingUntil != null || temporarilyClosed != null))
-    || (name !== 'receive' && acceptedQuantity != null)
+    || (name !== 'receive' && name !== 'acceptPledgeIntake' && acceptedQuantity != null)
     || (name !== 'resolveDiscrepancy' && name !== 'acknowledgePartialRemaining' && discrepancyStatus != null)
     || (name !== 'acknowledgeException' && name !== 'declineException' && name !== 'escalateException' && exceptionKey != null)
     || (name !== 'updateShelterStatus' && name !== 'updatePointInstructions' && (pickupHours != null || landmark != null || gateNotes != null || entrancePin != null))
     || (name !== 'receive' && handoffCode != null)
     || (!['acquireDockLease', 'renewDockLease', 'releaseDockLease'].includes(name) && dockSlotId != null)
+    || (!['pledgeDonation', 'acceptPledgeIntake', 'expirePledge'].includes(name) && pledgeId != null)
     || (name !== 'register' && name !== 'registerLot' && lotId != null)
     || (name !== 'inviteMember' && name !== 'revokeMember' && memberId != null)
     || (name !== 'inviteMember' && (displayName != null || memberRole != null || assignedHubIds != null || assignedShelterIds != null))
     || (name !== 'openNextShift' && (nextShiftId != null || shiftLabel != null))
     || (name !== 'closeShift' && physicalCount != null)
     || (name !== 'setPilotMode' && pilotMode != null)
-    || (!['receive', 'overridePriority', 'updateShelterStatus', 'declineException', 'declineDetour', 'resolveDiscrepancy', 'acknowledgePartialRemaining', 'closeShift'].includes(name) && reason != null)) {
+    || (!['receive', 'overridePriority', 'updateShelterStatus', 'declineException', 'declineDetour', 'resolveDiscrepancy', 'acknowledgePartialRemaining', 'closeShift', 'acceptPledgeIntake'].includes(name) && reason != null)) {
     return response(current, caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
   const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId, current)
@@ -291,6 +305,9 @@ export const runCommand = (async (event: CommandEvent) => {
     : name === 'closeShift' ? `${routeFingerprint}:${physicalCount ?? ''}:${(reason ?? '').trim()}`
     : name === 'openNextShift' ? `${routeFingerprint}:${nextShiftId ?? ''}:${shiftLabel ?? ''}`
     : name === 'setPilotMode' ? `${routeFingerprint}:${pilotMode ?? ''}`
+    : name === 'pledgeDonation' ? `${routeFingerprint}:${item ?? 'BLANKET'}:${quantity ?? 0}:${pledgeId ?? ''}`
+    : name === 'acceptPledgeIntake' ? `${routeFingerprint}:${pledgeId ?? ''}:${acceptedQuantity ?? ''}:${(reason ?? '').trim()}`
+    : name === 'expirePledge' ? `${routeFingerprint}:${pledgeId ?? ''}`
     : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)
@@ -331,6 +348,7 @@ export const runCommand = (async (event: CommandEvent) => {
       entrancePin,
       handoffCode,
       dockSlotId,
+      pledgeId,
     })
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger
@@ -408,6 +426,7 @@ type DispatchEvent = (
   | PreviewEvent
   | PreviewCombinedEvent
   | InspectCodeEvent
+  | PledgeStatusEvent
 ) & {
   fieldName?: string
   info?: { fieldName?: string }
@@ -423,6 +442,7 @@ export async function handler(event: DispatchEvent) {
     case 'previewSplit': return previewSplit(event as PreviewEvent)
     case 'previewCombinedPlan': return previewCombinedPlan(event as PreviewCombinedEvent)
     case 'inspectHandoffCode': return inspectHandoffCodeHandler(event as InspectCodeEvent)
+    case 'getDonorPledgeStatus': return getDonorPledgeStatusHandler(event as PledgeStatusEvent)
     case 'runCommand': return runCommand(event as CommandEvent)
     default: throw new Error('Unknown dispatch operation')
   }

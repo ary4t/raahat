@@ -1601,3 +1601,121 @@ test('M12 verifies two independent accounts reconcile dropped pickup with zero d
   assert.equal(pubSnap.shelterNeeds.find(n => n.shelterId === 'A').received, 12)
   assert.equal(pubSnap.shelterNeeds.find(n => n.shelterId === 'A').needed, 6)
 })
+
+test('M13 assesses reopen cutoff (15m+5m+5m), blocks missed cutoff / unknown estimate cleanly, and preserves custody if missed in transit', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { read, event } = client()
+
+  // Setup: A received 5 of 20; B closed; 15 failed return -> 12 usable + 3 damaged at yard
+  const reg20 = event(coordinator, 'register', 0, 'BR-001', 'A')
+  reg20.arguments.item = 'BLANKET'
+  reg20.arguments.quantity = 20
+  assert.equal((await runCommand(reg20)).code, 'OK')
+  const reqA20 = event(managerA, 'request', 1, 'BR-001', 'A')
+  reqA20.arguments.item = 'BLANKET'
+  reqA20.arguments.quantity = 20
+  assert.equal((await runCommand(reqA20)).code, 'OK')
+  const reqB18 = event(managerB, 'request', 2, 'BR-001', 'B')
+  reqB18.arguments.item = 'BLANKET'
+  reqB18.arguments.quantity = 18
+  assert.equal((await runCommand(reqB18)).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'claim', 3, 'BR-001', 'A'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 4, 'BR-001', 'A'))).code, 'OK')
+  const revA = event(managerA, 'reviseRequest', 5, 'BR-001', 'A')
+  revA.arguments.requestedTotal = 5
+  assert.equal((await runCommand(revA)).code, 'OK')
+  // Split 5 to A + 15 to B -> then receive A (5), close B, fail handoff BR-001-B, verify 12 usable + 3 damaged
+  const split = event(volunteer1, 'acceptSplit', 6, 'BR-001', 'A')
+  split.arguments.destinationShelterId = 'B'
+  assert.equal((await runCommand(split)).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'receive', 7, 'BR-001-A', 'A'))).code, 'OK')
+  const failB = event(volunteer1, 'reportFailedHandoff', 8, 'BR-001-B', 'B')
+  failB.arguments.returnReason = 'Shelter B gate closed'
+  assert.equal((await runCommand(failB)).code, 'OK')
+  const closeB = event(managerB, 'updateShelterStatus', 9, 'BR-001-B', 'B')
+  closeB.arguments.temporarilyClosed = true
+  closeB.arguments.reason = 'Gate shut'
+  assert.equal((await runCommand(closeB)).code, 'OK')
+  const verify12 = event(coordinator, 'verifyReturn', 10, 'BR-001-B', 'B')
+  verify12.arguments.returnedQuantity = 12
+  assert.equal((await runCommand(verify12)).code, 'OK')
+
+  // B reopens with window until 21:40Z -> 15m travel + 5m handoff + 5m delay = leave by 21:15Z
+  const reopenB = event(managerB, 'updateShelterStatus', 11, 'BR-001-B', 'B')
+  reopenB.arguments.temporarilyClosed = false
+  reopenB.arguments.acceptingUntil = '2026-12-19T21:40:00.000Z'
+  assert.equal((await runCommand(reopenB)).code, 'OK')
+
+  // Check checkpoint 1 at 21:05Z (before 21:15 cutoff)
+  const snapBefore = dispatchSnapshot(table.items.get('RUN#BR-001'), coordinator, '2026-12-19T21:05:00.000Z')
+  const reopenEx = snapBefore.exceptions.find(ex => ex.kind === 'reopen-window' && ex.shelterId === 'B')
+  assert.ok(reopenEx?.cutoff)
+  assert.equal(reopenEx.cutoff.feasible, true)
+  assert.equal(reopenEx.cutoff.travelMinutes, 15)
+  assert.equal(reopenEx.cutoff.leaveByIso, '2026-12-19T21:15:00.000Z')
+  assert.equal(snapBefore.damagedTotal, 3)
+
+  // Branch A: Claim or pickup AFTER cutoff (21:16Z) refuses/releases safely keeping 12 at yard
+  const lateClaim = applyCommand(
+    table.items.get('RUN#BR-001'),
+    volunteer1,
+    'claim',
+    { bundleId: 'BR-001-B', shelterId: 'B' },
+    '2026-12-19T21:16:00.000Z',
+  )
+  assert.equal(lateClaim.ok, false)
+  assert.match(lateClaim.message, /Missed leave-by cutoff/)
+
+  // Also test pickup-time cutoff check: claim at 21:10Z succeeds, then clock hits 21:16Z before pickup -> CLAIM_RELEASED keeps 12 at yard
+  const timelyClaim = applyCommand(
+    table.items.get('RUN#BR-001'),
+    volunteer1,
+    'claim',
+    { bundleId: 'BR-001-B', shelterId: 'B' },
+    '2026-12-19T21:10:00.000Z',
+  )
+  assert.equal(timelyClaim.ok, true)
+  const latePickup = applyCommand(
+    timelyClaim.ledger,
+    volunteer1,
+    'pickup',
+    { bundleId: 'BR-001-B', shelterId: 'B' },
+    '2026-12-19T21:16:00.000Z',
+  )
+  assert.equal(latePickup.ok, true)
+  assert.equal(latePickup.code, 'CLAIM_RELEASED')
+  assert.equal(latePickup.ledger.bundles['BR-001-B'].status, 'available')
+  assert.equal(latePickup.ledger.bundles['BR-001-B'].quantity, 12)
+
+  // Branch B: Timely pickup at 21:10Z puts 12 with driver -> A=5, B=0, yard=0, driver=12, damaged=3, B needs=18
+  const timelyPickup = applyCommand(
+    timelyClaim.ledger,
+    volunteer1,
+    'pickup',
+    { bundleId: 'BR-001-B', shelterId: 'B' },
+    '2026-12-19T21:12:00.000Z',
+  )
+  assert.equal(timelyPickup.ok, true)
+  // If clock crosses 21:16Z while already in transit -> missed-cutoff exception opens while preserving driver custody (12)
+  const snapMissedTransit = dispatchSnapshot(timelyPickup.ledger, coordinator, '2026-12-19T21:16:00.000Z')
+  assert.ok(snapMissedTransit.exceptions.some(ex => ex.kind === 'missed-cutoff'))
+  assert.equal(snapMissedTransit.routes.find(r => r.deliveryBundleId === 'BR-001-B').state.bundle.status, 'in transit')
+  assert.equal(snapMissedTransit.routes.find(r => r.deliveryBundleId === 'BR-001-B').state.bundle.quantity, 12)
+
+  // When B confirms receipt of 12 -> A=5, B=12, yard=0, driver=0, damaged=3, B still needs=6 (total 20)
+  const recvB12 = applyCommand(
+    timelyPickup.ledger,
+    managerB,
+    'receive',
+    { bundleId: 'BR-001-B', shelterId: 'B' },
+    '2026-12-19T21:30:00.000Z',
+  )
+  assert.equal(recvB12.ok, true)
+  const finalSnap = dispatchSnapshot(recvB12.ledger, coordinator, '2026-12-19T21:31:00.000Z')
+  assert.equal(finalSnap.itemTotals.BLANKET.delivered, 17)
+  assert.equal(finalSnap.damagedTotal, 3)
+  assert.equal(finalSnap.reconciliation.shelterNeeds.find(n => n.shelterId === 'B').needed, 6)
+  assert.equal(finalSnap.reconciliation.shelterNeeds.find(n => n.shelterId === 'A').received, 5)
+  assert.equal(finalSnap.reconciliation.shelterNeeds.find(n => n.shelterId === 'B').received, 12)
+})

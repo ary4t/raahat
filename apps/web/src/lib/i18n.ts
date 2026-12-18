@@ -47,6 +47,9 @@ const UI_COPY = {
     acquireDockBtn: 'Reserve dock slot (10m)',
     renewDockBtn: 'Renew lease (+10m)',
     releaseDockBtn: 'Release slot',
+    cutoffConfirmedBy: 'Confirmed by',
+    cutoffLeaveBy: 'Leave by',
+    cutoffNeedsReview: 'Needs review — cutoff passed or estimate unknown',
   },
   hi: {
     title: 'फ़ील्ड डिस्पैच और सत्यापन',
@@ -67,6 +70,9 @@ const UI_COPY = {
     acquireDockBtn: 'डॉक स्लॉट लें (10m)',
     renewDockBtn: 'लीज़ बढ़ाएं (+10m)',
     releaseDockBtn: 'स्लॉट छोड़ें',
+    cutoffConfirmedBy: 'पुष्टि कर्ता',
+    cutoffLeaveBy: 'निकलने की अंतिम सीमा',
+    cutoffNeedsReview: 'समीक्षा आवश्यक — समय सीमा पार या अनुमान अज्ञात',
   },
 } as const
 

@@ -33,13 +33,17 @@ import { MagneticButton } from '../ui/MagneticButton.tsx'
 import { MicroBurst } from '../ui/MicroBurst.tsx'
 import { SvgUnderline } from '../ui/SvgUnderline.tsx'
 import {
+  DiscrepancyResolutionPanel,
+  ExceptionQueuePanel,
   FailedHandoffForm,
   MatchRankingsPanel,
   NetworkExpansionControls,
   OrphanSurplusControls,
+  PartialReceiptForm,
   ReconciliationPanel,
   RelayStorageControls,
   ReviseRequestForm,
+  ShelterOpsForm,
   SplitControls,
   VerifyReturnForm,
   YardRepackForm,
@@ -145,11 +149,19 @@ interface HeroStageProps {
   onVerifyReturn?: (returnedQuantity: number) => void
   onAddPoint?: (hubName: string) => void
   onAddShelter?: (hubName: string, distanceKm: number, managerGroup: 'ShelterManager' | 'ShelterManagerB') => void
-  onOverridePriority?: (bundleId: string, shelterId: string) => void
+  onOverridePriority?: (bundleId: string, shelterId: string, reason?: string) => void
   onRouteToBuffer?: () => void
   onRepackBundle?: (splitQuantity: number) => void
   onExpireReservation?: () => void
   onEscalateLateTransit?: () => void
+  onUpdateShelterStatus?: (shelterId: string, payload: { temporarilyClosed: boolean; reason?: string | null }) => void
+  onRequestDetourConfirm?: (bundleId: string, destinationShelterId: string) => void
+  onConfirmDetour?: () => void
+  onDeclineDetour?: (reason?: string) => void
+  onPartialReceive?: (acceptedQuantity: number, reason?: string) => void
+  onAcknowledgePartialRemaining?: (status: 'in-hand' | 'disputed', reason?: string) => void
+  onResolveDiscrepancy?: (status: 'available' | 'damaged' | 'missing', reason: string) => void
+  onActException?: (mode: 'acknowledgeException' | 'declineException' | 'escalateException', key: string, reason?: string) => void
   onSyncNow?: () => void
   onRetry: () => void
   onReset: () => void
@@ -187,6 +199,14 @@ export function HeroStage({
   onRepackBundle,
   onExpireReservation,
   onEscalateLateTransit,
+  onUpdateShelterStatus,
+  onRequestDetourConfirm,
+  onConfirmDetour,
+  onDeclineDetour,
+  onPartialReceive,
+  onAcknowledgePartialRemaining,
+  onResolveDiscrepancy,
+  onActException,
   onSyncNow,
   onRetry,
   onReset,
@@ -969,7 +989,18 @@ export function HeroStage({
                                         onRouteToBuffer={onRouteToBuffer}
                                       />
                                     )}
-                                    {bundle.status === 'return-pending' && onVerifyReturn && (
+                                    {bundle.status === 'return-pending' && route?.discrepancy && (
+                                      <DiscrepancyResolutionPanel
+                                        bundleId={route.deliveryBundleId ?? bundleId}
+                                        itemLabel={itemShortName(bundle.item)}
+                                        discrepancy={route.discrepancy}
+                                        isDriver={Boolean(route.assignedToMe)}
+                                        blocked={custodyBlocked}
+                                        onAcknowledgeRemaining={onAcknowledgePartialRemaining}
+                                        onResolveDiscrepancy={onResolveDiscrepancy}
+                                      />
+                                    )}
+                                    {bundle.status === 'return-pending' && !route?.discrepancy && onVerifyReturn && (
                                       <VerifyReturnForm
                                         key={`${route?.deliveryBundleId ?? bundleId}-${bundle.quantity}`}
                                         total={bundle.quantity}
@@ -1158,6 +1189,29 @@ export function HeroStage({
                                   </>
                                 )}
 
+                                {cloudMode && shelter?.canManage && onUpdateShelterStatus && (
+                                  <ShelterOpsForm
+                                    temporarilyClosed={Boolean(shelter.temporarilyClosed)}
+                                    closureReason={shelter.closureReason}
+                                    blocked={custodyBlocked}
+                                    onSave={payload => onUpdateShelterStatus(shelter.id, payload)}
+                                  />
+                                )}
+                                {cloudMode && shelter?.canManage && route?.detourOffer?.shelterId === shelter.id && route.detourOffer.status === 'requested' && onConfirmDetour && onDeclineDetour && (
+                                  <div role="status" className="space-y-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--tint-sky)] p-3.5 text-sm text-[var(--ink-primary)]">
+                                    <p className="font-semibold">
+                                      Pre-detour check: can {shelterName} accept {route.detourOffer.quantity} {itemShortName(bundle?.item ?? request?.item)}?
+                                    </p>
+                                    <div className="flex flex-wrap gap-2">
+                                      <MagneticButton disabled={custodyBlocked} onClick={onConfirmDetour} variant="primary" className="!min-h-[44px]">
+                                        Confirm capacity ({route.detourOffer.quantity})
+                                      </MagneticButton>
+                                      <MagneticButton disabled={custodyBlocked} onClick={() => onDeclineDetour('Shelter cannot receive detour tonight')} variant="secondary" className="!min-h-[44px]">
+                                        Decline detour
+                                      </MagneticButton>
+                                    </div>
+                                  </div>
+                                )}
                                 {cloudMode && shelter?.canManage && bundle?.status === 'in transit'
                                   && route?.relayStatus === 'requested' && surplus > 0 && onConfirmRelay && onRefuseRelay && (
                                   <RelayStorageControls
@@ -1224,9 +1278,19 @@ export function HeroStage({
                                     </div>
                                   )}
                                   {bundle?.status === 'in transit' && surplus === 0 && (!cloudMode || route?.deliveryBundleId) && (
-                                    <MagneticButton disabled={custodyBlocked} onClick={() => triggerAct({ type: 'receive' })} variant="primary" className="!min-h-[44px]">
-                                      Confirm receipt of {bundle.quantity} {itemShortName(bundle.item)}
-                                    </MagneticButton>
+                                    <div className="w-full space-y-3">
+                                      <MagneticButton disabled={custodyBlocked} onClick={() => triggerAct({ type: 'receive' })} variant="primary" className="!min-h-[44px]">
+                                        Confirm receipt of {bundle.quantity} {itemShortName(bundle.item)}
+                                      </MagneticButton>
+                                      {cloudMode && shelter?.canManage && onPartialReceive && (
+                                        <PartialReceiptForm
+                                          total={bundle.quantity}
+                                          itemLabel={itemShortName(bundle.item)}
+                                          blocked={custodyBlocked}
+                                          onPartialReceive={onPartialReceive}
+                                        />
+                                      )}
+                                    </div>
                                   )}
                                   {bundle?.status === 'delivered' && (
                                     <div className="w-full space-y-3">
@@ -1389,6 +1453,12 @@ export function HeroStage({
                                         </span>
                                       )}
                                     </p>
+                                    {route?.pickupInstructions && (
+                                      <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-3.5 py-2.5 text-[12.5px] text-[var(--ink-primary)]">
+                                        <strong>Pickup instructions (assigned volunteer):</strong>{' '}
+                                        {route.pickupInstructions.pickupHours} · {route.pickupInstructions.landmark} · {route.pickupInstructions.gateNotes}
+                                      </div>
+                                    )}
                                     <div className="relative flex flex-wrap gap-2">
                                       <MicroBurst triggerKey={burstKey} />
                                       <MagneticButton disabled={custodyBlocked} onClick={() => triggerAct({ type: 'pickup' })} variant="primary" className="!min-h-[44px]">
@@ -1460,10 +1530,12 @@ export function HeroStage({
                                         fullCancellation={surplus === bundle.quantity}
                                         shelterLabel={shelterName}
                                         relayStatus={route.relayStatus ?? null}
+                                        detourOffer={route.detourOffer ?? null}
                                         shelterName={id => snapshot.shelters.find(item => item.id === id)?.name ?? id}
                                         onPreview={() => onPreviewSplit(route.bundleId, route.shelterId)}
                                         onAccept={onAcceptSplit}
                                         onRequestRelay={onRequestRelay}
+                                        onRequestDetourConfirm={onRequestDetourConfirm}
                                       />
                                     )}
                                     {route?.assignedToMe && orphanSurplus > 0 && !isSplitDelivery && (
@@ -1492,13 +1564,25 @@ export function HeroStage({
 
                                 {bundle?.status === 'return-pending' && (
                                   <div className="space-y-3">
-                                    <div role="status" className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
-                                      <strong>Custody preserved · Return pending ({bundle.quantity} {itemShortName(bundle.item)})</strong>
-                                      {route?.returnReason && <span> · {route.returnReason}</span>}
-                                      <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">
-                                        Stock stays in volunteer custody until the coordinator verifies its physical return and condition at the collection point.
-                                      </p>
-                                    </div>
+                                    {route?.discrepancy ? (
+                                      <DiscrepancyResolutionPanel
+                                        bundleId={route.deliveryBundleId ?? bundleId}
+                                        itemLabel={itemShortName(bundle.item)}
+                                        discrepancy={route.discrepancy}
+                                        isDriver={Boolean(route.assignedToMe)}
+                                        blocked={custodyBlocked}
+                                        onAcknowledgeRemaining={onAcknowledgePartialRemaining}
+                                        onResolveDiscrepancy={onResolveDiscrepancy}
+                                      />
+                                    ) : (
+                                      <div role="status" className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                        <strong>Custody preserved · Return pending ({bundle.quantity} {itemShortName(bundle.item)})</strong>
+                                        {route?.returnReason && <span> · {route.returnReason}</span>}
+                                        <p className="mt-1 text-[13px] text-[var(--ink-secondary)]">
+                                          Stock stays in volunteer custody until the coordinator verifies its physical return and condition at the collection point.
+                                        </p>
+                                      </div>
+                                    )}
                                     {canOpen('Collection point') && (
                                       <MagneticButton onClick={() => setRole('Collection point')} variant="primary" className="!min-h-[44px]">
                                         Next: Verify return at collection point →
@@ -1604,51 +1688,65 @@ export function HeroStage({
                       </aside>
                     </div>
 
-                    <ReconciliationPanel
-                      summary={snapshot?.reconciliation ?? {
-                        groups: bundle ? [{
-                          rootId: 'BR-001',
-                          pointName: 'Community collection point',
-                          item: bundle.item,
-                          states: {
-                            available: totals.available,
-                            reserved: totals.reserved,
-                            inTransit: totals.inTransit,
-                            returnPending: totals.returnPending ?? 0,
-                            delivered: totals.received,
-                          },
-                          leaves: [{
-                            bundleId: 'BR-001',
-                            quantity: bundle.quantity,
-                            status: bundle.status,
-                            holder: bundle.status === 'reserved' || bundle.status === 'in transit' || bundle.status === 'return-pending'
-                              ? 'Arya (volunteer)'
-                              : bundle.status === 'delivered'
-                                ? 'Community night shelter'
-                                : 'Community collection point',
-                            location: bundle.status === 'available' || bundle.status === 'return-pending'
-                              ? 'Community collection point'
-                              : 'Community night shelter',
-                            assignedToMe: true,
-                          }],
-                          lastEvent: events.at(-1) ?? null,
-                          nextAction: stageLabel,
-                        }] : [],
-                        shelterNeeds: request ? [{
-                          shelterId: 'A',
-                          shelterName: 'Community night shelter',
-                          distanceKm: 1.4,
-                          item: request.item,
-                          requested: demand.requested,
-                          incoming: demand.incoming,
-                          received: demand.received,
-                          needed: demand.needed,
-                          urgency: request.urgency ?? 'NORMAL',
-                        }] : [],
-                      }}
-                      damagedTotal={damagedTotal}
-                      cloudMode={cloudMode}
-                    />
+                    <div className="order-8 lg:order-7">
+                      <ReconciliationPanel
+                        summary={snapshot?.reconciliation ?? {
+                          groups: bundle ? [{
+                            rootId: 'BR-001',
+                            pointName: 'Community collection point',
+                            item: bundle.item,
+                            states: {
+                              available: totals.available,
+                              reserved: totals.reserved,
+                              inTransit: totals.inTransit,
+                              returnPending: totals.returnPending ?? 0,
+                              delivered: totals.received,
+                            },
+                            leaves: [{
+                              bundleId: 'BR-001',
+                              quantity: bundle.quantity,
+                              status: bundle.status,
+                              holder: bundle.status === 'reserved' || bundle.status === 'in transit' || bundle.status === 'return-pending'
+                                ? 'Arya (volunteer)'
+                                : bundle.status === 'delivered'
+                                  ? 'Community night shelter'
+                                  : 'Community collection point',
+                              location: bundle.status === 'available' || bundle.status === 'return-pending'
+                                ? 'Community collection point'
+                                : 'Community night shelter',
+                              assignedToMe: true,
+                            }],
+                            lastEvent: events.at(-1) ?? null,
+                            nextAction: stageLabel,
+                          }] : [],
+                          shelterNeeds: request ? [{
+                            shelterId: 'A',
+                            shelterName: 'Community night shelter',
+                            distanceKm: 1.4,
+                            item: request.item,
+                            requested: demand.requested,
+                            incoming: demand.incoming,
+                            received: demand.received,
+                            needed: demand.needed,
+                            urgency: request.urgency ?? 'NORMAL',
+                          }] : [],
+                        }}
+                        damagedTotal={damagedTotal}
+                        missingTotal={snapshot?.missingTotal ?? 0}
+                        disputedTotal={snapshot?.disputedTotal ?? 0}
+                        cloudMode={cloudMode}
+                      />
+                    </div>
+                    {cloudMode && snapshot && (
+                      <div className="order-9 lg:order-8">
+                        <ExceptionQueuePanel
+                          exceptions={snapshot.exceptions ?? []}
+                          handoffSummary={snapshot.handoffSummary}
+                          blocked={custodyBlocked}
+                          onActException={onActException}
+                        />
+                      </div>
+                    )}
                   </motion.div>
                 )}
 

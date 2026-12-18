@@ -55,6 +55,16 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   repackBundle: 'Yard bundle split for smaller shelter requests',
   expireReservation: 'Expired hold released back to available stock',
   escalateLateTransit: 'Late transit escalated to coordinator · Stock stays in volunteer custody',
+  updateShelterStatus: 'Shelter open/closed status updated',
+  updatePointInstructions: 'Pickup hours and gate instructions saved',
+  requestDetourConfirm: 'Asked destination shelter to confirm capacity',
+  confirmDetour: 'Detour capacity confirmed by destination shelter',
+  declineDetour: 'Detour declined by destination shelter',
+  acknowledgePartialRemaining: 'Remaining units acknowledged in volunteer custody',
+  resolveDiscrepancy: 'Discrepancy resolved with linked ledger event',
+  acknowledgeException: 'Exception acknowledged',
+  declineException: 'Exception declined and flagged for coordinator',
+  escalateException: 'Exception escalated to coordinator',
 }
 
 interface DispatchWorkspaceProps {
@@ -442,9 +452,15 @@ function DispatchWorkspaceInner({
     })
   }
 
-  const overridePriority = (targetBundleId: string, targetShelterId: string) => {
+  const overridePriority = (targetBundleId: string, targetShelterId: string, reason?: string) => {
     if (!snapshot) return
-    submitCloud({ action: 'overridePriority', version: snapshot.version, bundleId: targetBundleId, shelterId: targetShelterId })
+    submitCloud({
+      action: 'overridePriority',
+      version: snapshot.version,
+      bundleId: targetBundleId,
+      shelterId: targetShelterId,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
   }
 
   const routeToBuffer = () => {
@@ -477,6 +493,103 @@ function DispatchWorkspaceInner({
       version: snapshot.version,
       bundleId: targetBundleId,
       shelterId: route.shelterId,
+    })
+  }
+
+  const updateShelterStatus = (
+    shelterId: string,
+    payload: { temporarilyClosed: boolean; acceptingUntil?: string | null; reason?: string | null },
+  ) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'updateShelterStatus',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId,
+      temporarilyClosed: payload.temporarilyClosed,
+      ...(payload.acceptingUntil ? { acceptingUntil: payload.acceptingUntil } : {}),
+      ...(payload.reason?.trim() ? { reason: payload.reason.trim() } : {}),
+    })
+  }
+
+  const requestDetourConfirm = (targetBundleId: string, destinationShelterId: string) => {
+    if (!snapshot) return
+    submitCloud({
+      action: 'requestDetourConfirm',
+      version: snapshot.version,
+      bundleId: targetBundleId,
+      shelterId: destinationShelterId,
+    })
+  }
+
+  const confirmDetour = () => {
+    if (!snapshot || !route) return
+    submitCloud({ action: 'confirmDetour', version: snapshot.version, bundleId: route.bundleId, shelterId: route.shelterId })
+  }
+
+  const declineDetour = (reason?: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'declineDetour',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
+  }
+
+  const partialReceive = (acceptedQuantity: number, reason?: string) => {
+    if (!snapshot || !route) return
+    const targetBundleId = route.deliveryBundleId ?? route.bundleId
+    submitCloud({
+      action: 'receive',
+      version: snapshot.version,
+      bundleId: targetBundleId,
+      shelterId: route.shelterId,
+      acceptedQuantity,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
+  }
+
+  const acknowledgePartialRemaining = (discrepancyStatus: 'in-hand' | 'disputed', reason?: string) => {
+    if (!snapshot || !route) return
+    const targetBundleId = route.deliveryBundleId ?? route.bundleId
+    submitCloud({
+      action: 'acknowledgePartialRemaining',
+      version: snapshot.version,
+      bundleId: targetBundleId,
+      shelterId: route.shelterId,
+      discrepancyStatus,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
+  }
+
+  const resolveDiscrepancy = (discrepancyStatus: 'available' | 'damaged' | 'missing', reason: string) => {
+    if (!snapshot || !route) return
+    const targetBundleId = route.deliveryBundleId ?? route.bundleId
+    submitCloud({
+      action: 'resolveDiscrepancy',
+      version: snapshot.version,
+      bundleId: targetBundleId,
+      shelterId: route.shelterId,
+      discrepancyStatus,
+      reason,
+    })
+  }
+
+  const actOnException = (
+    mode: 'acknowledgeException' | 'declineException' | 'escalateException',
+    exceptionKey: string,
+    reason?: string,
+  ) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: mode,
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      exceptionKey,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
     })
   }
 
@@ -568,6 +681,14 @@ function DispatchWorkspaceInner({
           onRepackBundle={repackBundle}
           onExpireReservation={expireReservation}
           onEscalateLateTransit={escalateLateTransit}
+          onUpdateShelterStatus={updateShelterStatus}
+          onRequestDetourConfirm={requestDetourConfirm}
+          onConfirmDetour={confirmDetour}
+          onDeclineDetour={declineDetour}
+          onPartialReceive={partialReceive}
+          onAcknowledgePartialRemaining={acknowledgePartialRemaining}
+          onResolveDiscrepancy={resolveDiscrepancy}
+          onActException={actOnException}
           onSyncNow={syncNow}
           onRetry={retry}
           onReset={reset}

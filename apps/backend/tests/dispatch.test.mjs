@@ -1039,3 +1039,117 @@ test('M9B lost pickup response with exact operationId replay records one pickup 
   assert.equal(parsed.state.bundle.status, 'in transit')
   assert.equal(table.items.get('RUN#BR-001').events.length, 4)
 })
+
+test('M9C excludes closed shelters with reason, protects pickup notes, deduplicates exception escalation, and enforces partial receipt custody', { timeout: 3000 }, async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { read, preview, event } = client()
+
+  // Setup: register 20 blankets, open CRITICAL request at Shelter B (18), NORMAL at A (20), pick up to A, revise A -> 5
+  const reqB = event(managerB, 'request', 1, 'BR-001', 'B')
+  reqB.arguments.quantity = 18
+  reqB.arguments.urgency = 'CRITICAL'
+  for (const cmd of [
+    event(coordinator, 'register', 0),
+    reqB,
+    event(managerA, 'request', 2, 'BR-001', 'A'),
+    event(volunteer1, 'claim', 3, 'BR-001', 'A'),
+    event(volunteer1, 'pickup', 4, 'BR-001', 'A'),
+    event(managerA, 'reviseRequest', 5, 'BR-001', 'A', 5),
+  ]) assert.equal((await runCommand(cmd)).code, 'OK')
+
+  // Coordinator updates private pickup gate notes & landmark; public discovery hides them
+  const instrCmd = event(coordinator, 'updatePointInstructions', 6)
+  instrCmd.arguments.pickupHours = '19:00-01:00 IST'
+  instrCmd.arguments.landmark = 'Behind North Clinic'
+  instrCmd.arguments.gateNotes = 'Ask watchman Raju at gate 3'
+  assert.equal((await runCommand(instrCmd)).code, 'OK')
+
+  const pubRes = await handler({ identity: null, info: { fieldName: 'getPublicDiscovery' }, arguments: {} })
+  assert.equal(pubRes.snapshot.includes('Behind North Clinic'), false)
+  assert.equal(pubRes.snapshot.includes('gate 3'), false)
+
+  // Temporarily close Shelter B -> excluded with reason; overridePriority on closed B rejects; acceptSplit blocks detour to closed B
+  const closeB = event(managerB, 'updateShelterStatus', 7, 'BR-001', 'B')
+  closeB.arguments.temporarilyClosed = true
+  closeB.arguments.reason = 'Gate locked for maintenance'
+  assert.equal((await runCommand(closeB)).code, 'OK')
+
+  const previewWhileClosed = await preview(volunteer1)
+  assert.equal(previewWhileClosed.ok, false)
+  assert.equal(previewWhileClosed.code, 'NO_MATCH')
+
+  const snapClosed = await read(coordinator)
+  const bRankRoute = snapClosed.routes.find(r => r.bundleId === 'BR-001' && r.shelterId === 'B')
+  assert.equal(bRankRoute.pickupInstructions.landmark, 'Behind North Clinic')
+
+  // Exception queue contains changed-trip for BR-001; escalateException deduplicates by (key, revision)
+  const changedEx = snapClosed.exceptions.find(ex => ex.key === 'changed-trip:BR-001')
+  assert.ok(changedEx)
+  const esc1 = event(coordinator, 'escalateException', 8)
+  esc1.arguments.exceptionKey = changedEx.key
+  assert.equal((await runCommand(esc1)).code, 'OK')
+  const esc2 = event(coordinator, 'escalateException', 9)
+  esc2.arguments.exceptionKey = changedEx.key
+  assert.equal((await runCommand(esc2)).code, 'INVALID_TRANSITION')
+
+  // Reopen Shelter B, run split 5/15 -> A receives 5 -> B partially receives 12 of 15
+  const reopenB = event(managerB, 'updateShelterStatus', 9, 'BR-001', 'B')
+  reopenB.arguments.temporarilyClosed = false
+  assert.equal((await runCommand(reopenB)).code, 'OK')
+
+  // Confirm match ranking on BR-002 shows closed/open explanation cleanly before split
+  const reg2 = event(coordinator, 'register', 10, 'BR-002', 'A')
+  reg2.arguments.quantity = 5
+  assert.equal((await runCommand(reg2)).code, 'OK')
+  const snap2 = await read(volunteer1)
+  const bRank = route(snap2, 'BR-002', 'B').matchRankings.find(r => r.shelterId === 'B')
+  assert.equal(bRank.eligible, true)
+  const aRank = route(snap2, 'BR-002', 'A').matchRankings.find(r => r.shelterId === 'A')
+  assert.equal(aRank.eligible, false)
+  assert.match(aRank.reason, /Excluded · Remaining need/i)
+
+  // Override priority on BR-002 -> B with recorded reason succeeds
+  const ovr = event(coordinator, 'overridePriority', 11, 'BR-002', 'B')
+  ovr.arguments.reason = 'Night shift priority dispatch'
+  assert.equal((await runCommand(ovr)).code, 'OK')
+  const snapOvr = await read(volunteer1)
+  assert.equal(route(snapOvr, 'BR-002', 'B').matchRankings.find(r => r.shelterId === 'B').overriddenReason, 'Night shift priority dispatch')
+
+  // Accept 5/15 split on BR-001 -> A receives 5, B records partial receipt of 12 (leaving 3 with driver)
+  const splitCmd = event(volunteer1, 'acceptSplit', 12, 'BR-001', 'A')
+  splitCmd.arguments.destinationShelterId = 'B'
+  assert.equal((await runCommand(splitCmd)).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'receive', 13, 'BR-001-A', 'A'))).code, 'OK')
+
+  const partialB = event(managerB, 'receive', 14, 'BR-001-B', 'B')
+  partialB.arguments.acceptedQuantity = 12
+  partialB.arguments.reason = 'Only 12 fit in shelter rack tonight'
+  assert.equal((await runCommand(partialB)).code, 'OK')
+
+  // Check exact M9C conservation & demand: 5 at A + 12 at B + 3 still with driver = 20; B asked 18 so still needs 6
+  const snapPartial = await read(coordinator)
+  const br1Group = snapPartial.reconciliation.groups.find(g => g.rootId === 'BR-001')
+  assert.deepEqual(br1Group.states, { available: 0, reserved: 0, inTransit: 0, returnPending: 3, delivered: 17 })
+  assert.equal(snapPartial.reconciliation.shelterNeeds.find(s => s.shelterId === 'B').needed, 6)
+  assert.equal(snapPartial.handoffSummary.includes('volunteer-1'), false)
+  assert.equal(snapPartial.handoffSummary.includes('Behind North Clinic'), false)
+
+  // Driver acknowledges 3 remaining in hand
+  assert.equal((await runCommand(event(volunteer1, 'acknowledgePartialRemaining', 15, 'BR-001-B-REM', 'B'))).code, 'OK')
+
+  // Second account (coordinator / volunteer2) CANNOT close unresolved 3 without physical evidence
+  const badResolve = event(coordinator, 'resolveDiscrepancy', 16, 'BR-001-B-REM', 'B')
+  badResolve.arguments.discrepancyStatus = 'missing'
+  badResolve.arguments.reason = 'no'
+  assert.equal((await runCommand(badResolve)).code, 'FORBIDDEN')
+
+  // Coordinator resolves with verifiable evidence -> missingTotal tracks 3 separately from damagedTotal, and missing cannot become available
+  const goodResolve = event(coordinator, 'resolveDiscrepancy', 16, 'BR-001-B-REM', 'B')
+  goodResolve.arguments.discrepancyStatus = 'missing'
+  goodResolve.arguments.reason = 'Signed bay tally #44 confirms 3 unaccounted'
+  assert.equal((await runCommand(goodResolve)).code, 'OK')
+  const snapResolved = await read(coordinator)
+  assert.equal(snapResolved.missingTotal, 3)
+  assert.equal(snapResolved.damagedTotal, 0)
+})

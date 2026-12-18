@@ -1,6 +1,14 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { itemShortLabel, type Urgency } from '@raahat/workflow'
-import type { MatchRanking, ReconciliationSummary, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
+import type {
+  BundleDiscrepancy,
+  DetourOffer,
+  ExceptionItem,
+  MatchRanking,
+  ReconciliationSummary,
+  SplitPlan,
+  SplitPreviewResult,
+} from '../../cloud.ts'
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 
 function readDraftValue(draftKey: string | undefined): string | null {
@@ -151,10 +159,12 @@ export function SplitControls({
   fullCancellation = false,
   shelterLabel = 'current shelter',
   relayStatus = null,
+  detourOffer = null,
   shelterName,
   onPreview,
   onAccept,
   onRequestRelay,
+  onRequestDetourConfirm,
 }: {
   version: number
   blocked: boolean
@@ -163,10 +173,12 @@ export function SplitControls({
   fullCancellation?: boolean
   shelterLabel?: string
   relayStatus?: 'requested' | 'refused' | 'stored' | null
+  detourOffer?: DetourOffer | null
   shelterName: (id: string) => string
   onPreview: () => Promise<SplitPreviewResult>
   onAccept: (plan: SplitPlan) => void
   onRequestRelay?: () => void
+  onRequestDetourConfirm?: (bundleId: string, destinationShelterId: string) => void
 }) {
   const [plan, setPlan] = useState<SplitPlan | null>(null)
   const [loading, setLoading] = useState(false)
@@ -221,11 +233,30 @@ export function SplitControls({
           {shelterLabel} declined extra storage. Keep all {itemLabel} in your custody, use Direct Split, or contact the coordinator.
         </p>
       )}
+      {detourOffer && (
+        <p role="status" className="rounded-[8px] bg-[var(--tint-sky)] px-3 py-2 text-sm text-[var(--ink-primary)]">
+          Detour check with {shelterName(detourOffer.shelterId)} ({detourOffer.quantity} {itemLabel}):{' '}
+          <strong className="font-mono">{detourOffer.status}</strong>
+          {detourOffer.reason ? ` — ${detourOffer.reason}` : ''}
+        </p>
+      )}
       <div className="flex flex-wrap gap-2">
         {plan && !stale ? (
-          <MagneticButton disabled={blocked} onClick={() => onAccept(plan)} variant="primary" className="!min-h-[44px]">
-            {plan.sourceQuantity === 0 ? `Accept full reroute to ${shelterName(plan.destinationShelterId)}` : 'Accept split'}
-          </MagneticButton>
+          <>
+            <MagneticButton disabled={blocked} onClick={() => onAccept(plan)} variant="primary" className="!min-h-[44px]">
+              {plan.sourceQuantity === 0 ? `Accept full reroute to ${shelterName(plan.destinationShelterId)}` : 'Accept split'}
+            </MagneticButton>
+            {onRequestDetourConfirm && detourOffer?.status !== 'accepted' && (
+              <MagneticButton
+                disabled={blocked}
+                onClick={() => onRequestDetourConfirm(plan.bundleId, plan.destinationShelterId)}
+                variant="secondary"
+                className="!min-h-[44px]"
+              >
+                Ask {shelterName(plan.destinationShelterId)} to confirm
+              </MagneticButton>
+            )}
+          </>
         ) : (
           <MagneticButton disabled={blocked || loading} onClick={() => void preview()} variant="primary" className="!min-h-[44px]">
             {loading
@@ -610,8 +641,9 @@ export function MatchRankingsPanel({
   canOverride: boolean
   blocked: boolean
   onSelectShelter: (shelterId: string) => void
-  onOverride?: (bundleId: string, shelterId: string) => void
+  onOverride?: (bundleId: string, shelterId: string, reason?: string) => void
 }) {
+  const [overrideReason, setOverrideReason] = useState('')
   if (rankings.length === 0) return null
   return (
     <div className="space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
@@ -620,9 +652,20 @@ export function MatchRankingsPanel({
           Smart match ranking · {bundleId}
         </span>
         <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
-          Ranked by Urgency → Distance
+          Open window · Item · Urgency → ETA
         </span>
       </div>
+      {canOverride && onOverride && (
+        <input
+          type="text"
+          maxLength={80}
+          value={overrideReason}
+          onChange={e => setOverrideReason(e.target.value)}
+          placeholder="Optional coordinator override reason (e.g. Gate open now)"
+          aria-label="Coordinator override reason"
+          className="min-h-[40px] w-full rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-[12.5px] text-[var(--ink-primary)]"
+        />
+      )}
       <div className="space-y-1.5">
         {rankings.map(item => (
           <div
@@ -651,7 +694,7 @@ export function MatchRankingsPanel({
                   </span>
                 )}
                 <span className="font-mono text-[11px] text-[var(--ink-tertiary)] tabular-nums">
-                  ~{item.distanceKm} km est.
+                  {item.estMinutes ? `~${item.estMinutes}m` : `~${item.distanceKm} km est.`} · {item.distanceKm} km
                 </span>
               </div>
               <p className="text-[12px] text-[var(--ink-secondary)]">{item.reason}</p>
@@ -661,7 +704,7 @@ export function MatchRankingsPanel({
                 <button
                   type="button"
                   onClick={() => onSelectShelter(item.shelterId)}
-                  className="min-h-[32px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--primary)] cursor-pointer hover:border-[var(--primary)]"
+                  className="min-h-[44px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1 font-mono text-[11px] font-semibold text-[var(--primary)] cursor-pointer hover:border-[var(--primary)]"
                 >
                   Select →
                 </button>
@@ -670,8 +713,8 @@ export function MatchRankingsPanel({
                 <button
                   type="button"
                   disabled={blocked}
-                  onClick={() => onOverride(bundleId, item.shelterId)}
-                  className="min-h-[32px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+                  onClick={() => onOverride(bundleId, item.shelterId, overrideReason)}
+                  className="min-h-[44px] rounded-[6px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1 font-mono text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)] disabled:opacity-50"
                 >
                   Pin priority
                 </button>
@@ -790,10 +833,14 @@ export function OrphanSurplusControls({
 export function ReconciliationPanel({
   summary,
   damagedTotal,
+  missingTotal = 0,
+  disputedTotal = 0,
   cloudMode,
 }: {
   summary: ReconciliationSummary
   damagedTotal: number
+  missingTotal?: number
+  disputedTotal?: number
   cloudMode: boolean
 }) {
   const { groups, shelterNeeds } = summary
@@ -899,11 +946,13 @@ export function ReconciliationPanel({
                   </div>
                 </div>
                 <span className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
-                  s.needed > 0
-                    ? 'bg-[var(--tint-peach)] text-[var(--accent-coral)]'
-                    : 'bg-[var(--tint-mint)] text-[var(--accent-mint)]'
+                  s.temporarilyClosed
+                    ? 'bg-[var(--error-bg)] text-[var(--error-ink)]'
+                    : s.needed > 0
+                      ? 'bg-[var(--tint-peach)] text-[var(--accent-coral)]'
+                      : 'bg-[var(--tint-mint)] text-[var(--accent-mint)]'
                 }`}>
-                  {s.needed > 0 ? `Needs ${s.needed}` : 'Met'}
+                  {s.temporarilyClosed ? 'Closed tonight' : s.needed > 0 ? `Needs ${s.needed}` : 'Met'}
                 </span>
               </div>
             ))}
@@ -911,9 +960,309 @@ export function ReconciliationPanel({
         </div>
       )}
 
-      {damagedTotal > 0 && (
-        <div className="font-mono text-[11.5px] font-semibold text-[var(--error-ink)] tabular-nums">
-          Total damaged / written off across yard checks: {damagedTotal} units
+      {(damagedTotal > 0 || missingTotal > 0 || disputedTotal > 0) && (
+        <div className="flex flex-wrap gap-3 font-mono text-[11.5px] font-semibold tabular-nums">
+          {damagedTotal > 0 && <span className="text-[var(--error-ink)]">Damaged: {damagedTotal}</span>}
+          {missingTotal > 0 && <span className="text-[var(--accent-coral)]">Missing / unaccounted: {missingTotal}</span>}
+          {disputedTotal > 0 && <span className="text-[var(--tertiary)]">Disputed in review: {disputedTotal}</span>}
+        </div>
+      )}
+    </section>
+  )
+}
+
+export function ShelterOpsForm({
+  temporarilyClosed,
+  closureReason,
+  blocked,
+  onSave,
+}: {
+  temporarilyClosed: boolean
+  closureReason?: string | null
+  blocked: boolean
+  onSave: (payload: { temporarilyClosed: boolean; reason?: string | null }) => void
+}) {
+  const [reason, setReason] = useState(closureReason ?? '')
+  return (
+    <div className="space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[13px] font-semibold text-[var(--ink-primary)]">
+          Night shift shelter status: {temporarilyClosed ? 'Temporarily closed' : 'Open for deliveries'}
+        </span>
+        <button
+          type="button"
+          disabled={blocked}
+          onClick={() => onSave({ temporarilyClosed: !temporarilyClosed, reason })}
+          className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 font-mono text-[11.5px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)] disabled:opacity-50"
+        >
+          {temporarilyClosed ? 'Reopen shelter' : 'Mark temporarily closed'}
+        </button>
+      </div>
+      {!temporarilyClosed && (
+        <input
+          type="text"
+          maxLength={80}
+          value={reason}
+          onChange={e => setReason(e.target.value)}
+          placeholder="Optional note before closing (e.g. Gate locked)"
+          className="min-h-[44px] w-full rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm text-[var(--ink-primary)]"
+        />
+      )}
+    </div>
+  )
+}
+
+export function PartialReceiptForm({
+  total,
+  itemLabel,
+  blocked,
+  onPartialReceive,
+}: {
+  total: number
+  itemLabel: string
+  blocked: boolean
+  onPartialReceive: (acceptedQuantity: number, reason?: string) => void
+}) {
+  const [qtyDraft, setQtyDraft] = useState(String(Math.max(1, total - 1)))
+  const [note, setNote] = useState('')
+  const [err, setErr] = useState('')
+  const id = useId()
+  if (total < 2) return null
+  const qty = Number(qtyDraft)
+  const valid = qtyDraft.trim() !== '' && Number.isSafeInteger(qty) && qty >= 1 && qty < total
+
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    if (blocked) return
+    if (!valid) {
+      setErr(`Enter accepted quantity between 1 and ${total - 1}.`)
+      return
+    }
+    setErr('')
+    onPartialReceive(qty, note)
+  }
+
+  return (
+    <form noValidate onSubmit={submit} className="w-full space-y-2 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
+      <label htmlFor={id} className="block text-[13px] font-semibold text-[var(--ink-primary)]">
+        Can shelter accept only part of {total} {itemLabel}?
+      </label>
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          id={id}
+          name="acceptedQuantity"
+          type="number"
+          min={1}
+          max={total - 1}
+          value={qtyDraft}
+          onChange={e => { setQtyDraft(e.target.value); setErr('') }}
+          className="w-24 min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 tabular-nums text-sm"
+        />
+        <input
+          type="text"
+          maxLength={90}
+          value={note}
+          onChange={e => setNote(e.target.value)}
+          placeholder="Optional note (remaining stays with driver)"
+          className="min-h-[44px] flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm"
+        />
+        <button type="submit" disabled={blocked} className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)] disabled:opacity-50">
+          Record partial ({valid ? `${qty}/${total}` : '—'})
+        </button>
+      </div>
+      {err && <p role="alert" className="text-sm text-[var(--error-ink)]">{err}</p>}
+    </form>
+  )
+}
+
+export function DiscrepancyResolutionPanel({
+  bundleId,
+  itemLabel,
+  discrepancy,
+  isDriver,
+  blocked,
+  onAcknowledgeRemaining,
+  onResolveDiscrepancy,
+}: {
+  bundleId: string
+  itemLabel: string
+  discrepancy: BundleDiscrepancy
+  isDriver: boolean
+  blocked: boolean
+  onAcknowledgeRemaining?: (status: 'in-hand' | 'disputed', reason?: string) => void
+  onResolveDiscrepancy?: (status: 'available' | 'damaged' | 'missing', reason: string) => void
+}) {
+  const [evidence, setEvidence] = useState('')
+  const [err, setErr] = useState('')
+  const resolveWith = (status: 'available' | 'damaged' | 'missing') => {
+    if (!isDriver && evidence.trim().length < 5) {
+      setErr('A second account must enter physical evidence (at least 5 characters) to close unresolved units.')
+      return
+    }
+    setErr('')
+    onResolveDiscrepancy?.(status, evidence.trim())
+  }
+  return (
+    <div className="space-y-2.5 rounded-[10px] border border-[var(--border-strong)] bg-[var(--tint-amber)] p-3.5 text-[13.5px] text-[var(--ink-primary)]">
+      <div className="font-semibold">
+        Unresolved remainder ({bundleId}): {discrepancy.unresolvedQuantity} {itemLabel} · {discrepancy.kind}
+      </div>
+      <div className="text-[12.5px] text-[var(--ink-secondary)]">
+        Shelter accepted {discrepancy.acceptedQuantity} units; {discrepancy.unresolvedQuantity} remain unaccounted/in driver custody.
+      </div>
+      {isDriver && !discrepancy.driverAcknowledged && onAcknowledgeRemaining && (
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={blocked}
+            onClick={() => onAcknowledgeRemaining('in-hand', evidence)}
+            className="min-h-[44px] rounded-[8px] bg-[var(--primary)] px-3 py-1.5 text-xs font-semibold text-[var(--on-primary)] cursor-pointer disabled:opacity-50"
+          >
+            Acknowledge {discrepancy.unresolvedQuantity} still in hand
+          </button>
+          <button
+            type="button"
+            disabled={blocked}
+            onClick={() => onAcknowledgeRemaining('disputed', evidence || 'Count mismatch reported by volunteer')}
+            className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-xs font-semibold text-[var(--error-ink)] cursor-pointer disabled:opacity-50"
+          >
+            Flag count disagreement
+          </button>
+        </div>
+      )}
+      {onResolveDiscrepancy && (
+        <div className="space-y-2 pt-1">
+          <input
+            type="text"
+            maxLength={100}
+            value={evidence}
+            onChange={e => { setEvidence(e.target.value); setErr('') }}
+            placeholder="Physical evidence or slip reference (required for 2nd account)"
+            className="min-h-[44px] w-full rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm"
+          />
+          <div className="flex flex-wrap gap-2">
+            {discrepancy.kind !== 'missing' && (
+              <button type="button" disabled={blocked} onClick={() => resolveWith('available')} className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50">
+                Close as returned available
+              </button>
+            )}
+            <button type="button" disabled={blocked} onClick={() => resolveWith('damaged')} className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-xs font-semibold cursor-pointer disabled:opacity-50">
+              Record damaged
+            </button>
+            <button type="button" disabled={blocked} onClick={() => resolveWith('missing')} className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-xs font-semibold text-[var(--error-ink)] cursor-pointer disabled:opacity-50">
+              Record missing
+            </button>
+          </div>
+          {err && <p role="alert" className="text-xs font-semibold text-[var(--error-ink)]">{err}</p>}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function ExceptionQueuePanel({
+  exceptions,
+  handoffSummary,
+  blocked,
+  onActException,
+}: {
+  exceptions: ExceptionItem[]
+  handoffSummary?: string
+  blocked: boolean
+  onActException?: (mode: 'acknowledgeException' | 'declineException' | 'escalateException', key: string, reason?: string) => void
+}) {
+  const [copied, setCopied] = useState(false)
+  const copySummary = async () => {
+    if (!handoffSummary) return
+    try {
+      await navigator.clipboard.writeText(handoffSummary)
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 2000)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  return (
+    <section
+      aria-label="Night-shift exception queue"
+      className="space-y-3 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 text-left"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+        <div>
+          <h3 className="text-[14px] font-bold text-[var(--ink-primary)]">
+            Night-shift exception queue ({exceptions.length})
+          </h3>
+          <p className="text-[12px] text-[var(--ink-secondary)]">
+            Acknowledge, decline, or escalate once per revision · Shift summary stays privacy-safe
+          </p>
+        </div>
+        {handoffSummary && (
+          <button
+            type="button"
+            onClick={() => void copySummary()}
+            className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 font-mono text-[11.5px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+          >
+            {copied ? 'Copied handoff summary' : 'Copy handoff summary'}
+          </button>
+        )}
+      </div>
+      {exceptions.length === 0 ? (
+        <p className="text-[13px] text-[var(--ink-secondary)]">No open night-shift exceptions right now.</p>
+      ) : (
+        <div className="space-y-2">
+          {exceptions.map(ex => (
+            <div
+              key={ex.key}
+              className="flex flex-wrap items-center justify-between gap-3 rounded-[9px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3 text-[12.5px]"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 font-semibold text-[var(--ink-primary)]">
+                  <span>{ex.whatChanged}</span>
+                  <span className="rounded-full bg-[var(--tint-amber)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--tertiary)]">
+                    {ex.status} · rev {ex.revision} · {ex.ageMinutes}m
+                  </span>
+                </div>
+                <div className="text-[11.5px] text-[var(--ink-secondary)]">
+                  Holder: <strong>{ex.holder}</strong> · Owner: <strong>{ex.responsibleRole}</strong> · Next: {ex.nextAction}
+                </div>
+              </div>
+              {onActException && (
+                <div className="flex flex-wrap gap-1.5">
+                  {ex.status === 'open' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={blocked}
+                        onClick={() => onActException('acknowledgeException', ex.key)}
+                        className="min-h-[44px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-low)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--primary)] cursor-pointer disabled:opacity-50"
+                      >
+                        Acknowledge
+                      </button>
+                      <button
+                        type="button"
+                        disabled={blocked}
+                        onClick={() => onActException('declineException', ex.key, 'Declined by responder')}
+                        className="min-h-[44px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-low)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--accent-coral)] cursor-pointer disabled:opacity-50"
+                      >
+                        Decline
+                      </button>
+                    </>
+                  )}
+                  {!ex.escalatedAt && (
+                    <button
+                      type="button"
+                      disabled={blocked}
+                      onClick={() => onActException('escalateException', ex.key)}
+                      className="min-h-[44px] rounded-[7px] border border-[var(--border-strong)] bg-[var(--surface-container-low)] px-2.5 py-1 font-mono text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer disabled:opacity-50"
+                    >
+                      Escalate once
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
         </div>
       )}
     </section>

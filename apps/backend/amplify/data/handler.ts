@@ -72,7 +72,7 @@ export const previewSplit = (async (event: PreviewEvent) => {
   const ledger = await readLedger()
   const target = findTarget(bundleId, shelterId, ledger)
   if (!target) return response(ledger, caller, 'INVALID_INPUT', 'Choose a valid bundle and shelter.')
-  const result = proposeSplit(ledger, caller, target)
+  const result = proposeSplit(ledger, caller, target, new Date().toISOString())
   return result.ok
     ? response(ledger, caller, 'OK', '', result.plan)
     : response(ledger, caller, result.code, result.message)
@@ -83,6 +83,8 @@ export const runCommand = (async (event: CommandEvent) => {
   const {
     operationId, action, version, bundleId, shelterId, requestedTotal, destinationShelterId,
     returnReason, returnedQuantity, item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity, claimId,
+    acceptingUntil, temporarilyClosed, reason, acceptedQuantity, discrepancyStatus, exceptionKey,
+    pickupHours, landmark, gateNotes,
   } = event.arguments
   const name = action as CommandName
   if (!caller || !caller.groups.some(group => dispatchGroups.includes(group))) {
@@ -99,7 +101,13 @@ export const runCommand = (async (event: CommandEvent) => {
     || (name !== 'addPoint' && name !== 'addShelter' && hubName != null)
     || (name !== 'addShelter' && (distanceKm != null || managerGroup != null))
     || (name !== 'repackBundle' && splitQuantity != null)
-    || (name !== 'expireReservation' && claimId != null)) {
+    || (name !== 'expireReservation' && claimId != null)
+    || (name !== 'updateShelterStatus' && (acceptingUntil != null || temporarilyClosed != null))
+    || (name !== 'receive' && acceptedQuantity != null)
+    || (name !== 'resolveDiscrepancy' && discrepancyStatus != null)
+    || (name !== 'acknowledgeException' && name !== 'declineException' && name !== 'escalateException' && exceptionKey != null)
+    || (name !== 'updateShelterStatus' && name !== 'updatePointInstructions' && (pickupHours != null || landmark != null || gateNotes != null))
+    || (!['receive', 'overridePriority', 'updateShelterStatus', 'declineException', 'declineDetour', 'resolveDiscrepancy', 'acknowledgePartialRemaining'].includes(name) && reason != null)) {
     return response(current, caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
   const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId, current)
@@ -124,6 +132,14 @@ export const runCommand = (async (event: CommandEvent) => {
     : name === 'addShelter' ? `${routeFingerprint}:${(hubName ?? '').trim()}:${distanceKm ?? 1.8}:${managerGroup ?? 'ShelterManager'}`
     : name === 'repackBundle' ? `${routeFingerprint}:${splitQuantity}`
     : name === 'expireReservation' ? `${routeFingerprint}:${claimId ?? ''}`
+    : name === 'overridePriority' ? `${routeFingerprint}:${(reason ?? '').trim()}`
+    : name === 'updateShelterStatus' ? `${routeFingerprint}:${temporarilyClosed ?? ''}:${acceptingUntil ?? ''}:${(reason ?? '').trim()}:${(landmark ?? '').trim()}:${(gateNotes ?? '').trim()}`
+    : name === 'updatePointInstructions' ? `${routeFingerprint}:${(pickupHours ?? '').trim()}:${(landmark ?? '').trim()}:${(gateNotes ?? '').trim()}`
+    : name === 'receive' && acceptedQuantity != null ? `${routeFingerprint}:${acceptedQuantity}`
+    : name === 'resolveDiscrepancy' ? `${routeFingerprint}:${discrepancyStatus ?? ''}:${(reason ?? '').trim()}`
+    : name === 'acknowledgePartialRemaining' || name === 'declineDetour' ? `${routeFingerprint}:${(reason ?? '').trim()}`
+    : name === 'acknowledgeException' || name === 'declineException' || name === 'escalateException'
+      ? `${routeFingerprint}:${(exceptionKey ?? '').trim()}:${(reason ?? '').trim()}`
     : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)
@@ -144,6 +160,8 @@ export const runCommand = (async (event: CommandEvent) => {
     requestedTotal, destination, returnReason, returnedQuantity, {
       requestedTotal, destinationShelterId: destination, returnReason, returnedQuantity,
       item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity, claimId,
+      acceptingUntil, temporarilyClosed, reason, acceptedQuantity, discrepancyStatus, exceptionKey,
+      pickupHours, landmark, gateNotes,
     })
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger

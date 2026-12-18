@@ -12,9 +12,49 @@ export interface MatchRanking {
   rank: number | null
   urgency: Urgency
   distanceKm: number
+  estMinutes?: number
   needed: number
   overridden: boolean
+  overriddenReason?: string | null
   reason: string
+}
+
+export interface ExceptionItem {
+  key: string
+  kind: 'changed-trip' | 'unclaimed-critical' | 'expiring-relay' | 'late-transit' | 'pending-return' | 'disputed-receipt'
+  whatChanged: string
+  holder: string
+  responsibleRole: 'Coordinator' | 'Volunteer' | 'Shelter manager'
+  nextAction: string
+  sinceAt: string
+  ageMinutes: number
+  revision: number
+  status: 'open' | 'acknowledged' | 'declined' | 'escalated'
+  acknowledgedBy: string | null
+  escalatedAt: string | null
+  bundleId?: string
+  shelterId?: string
+}
+
+export interface BundleDiscrepancy {
+  kind: 'in-hand' | 'disputed' | 'missing'
+  sourceShelterId: string
+  acceptedQuantity: number
+  unresolvedQuantity: number
+  reportedBy: string
+  reportedAt: string
+  driverAcknowledged: boolean
+  note?: string
+  evidence?: string
+}
+
+export interface DetourOffer {
+  shelterId: string
+  quantity: number
+  status: 'requested' | 'accepted' | 'declined'
+  requestedAt: string
+  decidedAt?: string
+  reason?: string
 }
 
 export interface ReconciliationLeaf {
@@ -48,12 +88,18 @@ export interface ReconciliationSummary {
     shelterId: string
     shelterName: string
     distanceKm: number
+    estMinutes?: number
     item: Item
     requested: number
     incoming: number
     received: number
     needed: number
     urgency: Urgency
+    temporarilyClosed?: boolean
+    closureReason?: string | null
+    acceptingUntil?: string | null
+    lastConfirmedAt?: string | null
+    nextConfirmationDue?: string | null
   }>
 }
 
@@ -80,13 +126,28 @@ export interface PublicDiscoverySnapshot {
 export interface Snapshot {
   version: number
   damagedTotal?: number
+  missingTotal?: number
+  disputedTotal?: number
   reservationTtlMinutes?: number
   canRegister: boolean
   canVolunteer: boolean
   points?: Array<{ id: string; name: string }>
-  shelters: Array<{ id: string; name: string; distanceKm?: number; canManage: boolean }>
+  shelters: Array<{
+    id: string
+    name: string
+    distanceKm?: number
+    estMinutes?: number
+    canManage: boolean
+    temporarilyClosed?: boolean
+    closureReason?: string | null
+    acceptingUntil?: string | null
+    lastConfirmedAt?: string | null
+    nextConfirmationDue?: string | null
+  }>
   routes: DispatchRoute[]
   reconciliation?: ReconciliationSummary
+  exceptions?: ExceptionItem[]
+  handoffSummary?: string
 }
 
 export interface DispatchRoute {
@@ -112,6 +173,10 @@ export interface DispatchRoute {
   inTransitSince?: string | null
   lateInTransit?: boolean
   escalatedToHuman?: boolean
+  discrepancy?: BundleDiscrepancy | null
+  detourOffer?: DetourOffer | null
+  pickupInstructions?: { pickupHours: string; landmark: string; gateNotes: string } | null
+  shelterInstructions?: { landmark: string | null; gateNotes: string | null } | null
   matchRankings?: MatchRanking[]
 }
 
@@ -134,13 +199,21 @@ export type CloudIntent = {
   | { action: Exclude<Action['type'], 'register' | 'request'> }
   | { action: 'reviseRequest'; requestedTotal: number; urgency?: Urgency }
   | { action: 'acceptSplit'; destinationShelterId: string }
-  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'overridePriority' | 'routeToBuffer' | 'escalateLateTransit' }
+  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'routeToBuffer' | 'escalateLateTransit' | 'requestDetourConfirm' | 'confirmDetour' }
+  | { action: 'overridePriority'; reason?: string }
   | { action: 'expireReservation'; claimId?: string | null }
+  | { action: 'receive'; acceptedQuantity?: number; reason?: string }
   | { action: 'reportFailedHandoff'; returnReason: string }
   | { action: 'verifyReturn'; returnedQuantity: number }
   | { action: 'addPoint'; hubName: string }
   | { action: 'addShelter'; hubName: string; distanceKm: number; managerGroup: 'ShelterManager' | 'ShelterManagerB' }
   | { action: 'repackBundle'; splitQuantity: number }
+  | { action: 'updateShelterStatus'; temporarilyClosed: boolean; acceptingUntil?: string | null; reason?: string | null; landmark?: string | null; gateNotes?: string | null }
+  | { action: 'updatePointInstructions'; pickupHours?: string; landmark?: string; gateNotes?: string }
+  | { action: 'declineDetour'; reason?: string }
+  | { action: 'acknowledgePartialRemaining'; discrepancyStatus?: 'in-hand' | 'disputed'; reason?: string }
+  | { action: 'resolveDiscrepancy'; discrepancyStatus: 'available' | 'damaged' | 'missing'; reason?: string }
+  | { action: 'acknowledgeException' | 'declineException' | 'escalateException'; exceptionKey: string; reason?: string }
 )
 
 export type CloudCommand = CloudIntent & { operationId: string }
@@ -205,12 +278,18 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
         query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $bundleId: String!,
           $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String, $returnReason: String,
           $returnedQuantity: Int, $item: String, $quantity: Int, $urgency: String, $hubName: String,
-          $distanceKm: Float, $managerGroup: String, $splitQuantity: Int, $claimId: String) {
+          $distanceKm: Float, $managerGroup: String, $splitQuantity: Int, $claimId: String,
+          $acceptingUntil: String, $temporarilyClosed: Boolean, $reason: String,
+          $acceptedQuantity: Int, $discrepancyStatus: String, $exceptionKey: String,
+          $pickupHours: String, $landmark: String, $gateNotes: String) {
           runCommand(operationId: $operationId, version: $version, action: $action, bundleId: $bundleId,
             shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
             returnReason: $returnReason, returnedQuantity: $returnedQuantity, item: $item, quantity: $quantity,
             urgency: $urgency, hubName: $hubName, distanceKm: $distanceKm, managerGroup: $managerGroup,
-            splitQuantity: $splitQuantity, claimId: $claimId) { ${fields} }
+            splitQuantity: $splitQuantity, claimId: $claimId, acceptingUntil: $acceptingUntil,
+            temporarilyClosed: $temporarilyClosed, reason: $reason, acceptedQuantity: $acceptedQuantity,
+            discrepancyStatus: $discrepancyStatus, exceptionKey: $exceptionKey, pickupHours: $pickupHours,
+            landmark: $landmark, gateNotes: $gateNotes) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

@@ -3,8 +3,10 @@ import { ITEM_CATALOG, itemShortLabel, type Item, type Urgency } from '@raahat/w
 import type {
   BundleDiscrepancy,
   CombinedPreviewResult,
+  CutoffAssessment,
   DetourOffer,
   DispatchRoute,
+  DonorPledgeStatusResult,
   ExceptionItem,
   HandoffInspection,
   MatchRanking,
@@ -2146,6 +2148,10 @@ interface FieldToolsPanelProps {
   onInspectHandoffCode?: (code: string, shelterId?: string) => Promise<HandoffInspection | null>
   onReceiveWithCode?: (handoffCode: string, bundleId: string, shelterId: string) => void
   onDockLease?: (mode: 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease', dockSlotId: string) => void
+  onPledgeDonation?: (pointId: string, shelterId: string, item: Item, quantity: number) => void
+  onAcceptPledgeIntake?: (pledgeId: string, acceptedQuantity: number, reason?: string) => void
+  onExpirePledge?: (pledgeId: string) => void
+  onGetPledgeStatus?: (pledgeId: string) => Promise<DonorPledgeStatusResult | null>
 }
 
 export function FieldToolsPanel({
@@ -2157,6 +2163,10 @@ export function FieldToolsPanel({
   onInspectHandoffCode,
   onReceiveWithCode,
   onDockLease,
+  onPledgeDonation,
+  onAcceptPledgeIntake,
+  onExpirePledge,
+  onGetPledgeStatus,
 }: FieldToolsPanelProps) {
   const [locale, setLocale] = useState<DispatchLocale>('en')
   const copy = fieldText(locale)
@@ -2169,6 +2179,12 @@ export function FieldToolsPanel({
   const [stop2, setStop2] = useState(snapshot.shelters[1]?.id ?? 'B')
   const [combinedPreview, setCombinedPreview] = useState<CombinedPreviewResult | null>(null)
   const [dockSlotId, setDockSlotId] = useState(`DOCK#${route?.bundleId ?? 'BR-001'}`)
+  const [pledgeShelterId, setPledgeShelterId] = useState(snapshot.shelters[1]?.id ?? snapshot.shelters[0]?.id ?? 'B')
+  const [pledgeQty, setPledgeQty] = useState('12')
+  const [pledgeLookupId, setPledgeLookupId] = useState('')
+  const [pledgeStatusView, setPledgeStatusView] = useState<DonorPledgeStatusResult | null>(null)
+  const [intakeQuantities, setIntakeQuantities] = useState<Record<string, string>>({})
+  const [intakeReasons, setIntakeReasons] = useState<Record<string, string>>({})
   const scanInputId = useId()
   const voiceInputId = useId()
 
@@ -2460,6 +2476,134 @@ export function FieldToolsPanel({
           )}
         </div>
       </div>
+
+      {(onPledgeDonation || onGetPledgeStatus) && (
+        <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
+              M15 · Server-linked donor promise → physical yard intake
+            </p>
+            {snapshot.openAllocationByShelter && (
+              <span className="type-mono text-[10.5px] text-[var(--ink-tertiary)]">
+                Open for new allocation: {Object.entries(snapshot.openAllocationByShelter).map(([k, v]) => `${k}=${v}`).join(' · ') || 'none'}
+              </span>
+            )}
+          </div>
+          {onPledgeDonation && (
+            <form
+              onSubmit={e => {
+                e.preventDefault()
+                const q = Math.max(1, Math.round(Number(pledgeQty) || 0))
+                if (q > 0) onPledgeDonation(route?.bundleId ?? 'BR-001', pledgeShelterId, 'BLANKET', q)
+              }}
+              className="mt-2 flex flex-wrap items-center gap-2"
+            >
+              <select
+                value={pledgeShelterId}
+                onChange={e => setPledgeShelterId(e.target.value)}
+                aria-label="Pledge destination shelter"
+                className="rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+              >
+                {snapshot.shelters.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+              <input
+                type="number"
+                min={1}
+                value={pledgeQty}
+                onChange={e => setPledgeQty(e.target.value)}
+                aria-label="Blankets pledged"
+                className="tabular-nums w-20 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+              />
+              <MagneticButton type="submit" variant="secondary" disabled={blocked} className="!px-2.5 !py-1 !text-[11px]">
+                Record promise
+              </MagneticButton>
+            </form>
+          )}
+          {(snapshot.pledges ?? []).length > 0 && (
+            <div className="mt-2 space-y-1.5">
+              {(snapshot.pledges ?? []).map(p => (
+                <div key={p.pledgeId} className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px]">
+                  <span>
+                    <strong className="type-mono">{p.pledgeId}</strong> · Promised {p.promisedQuantity} for {p.shelterId} ·
+                    Checked in {p.acceptedQuantity} · Unused {p.unusedClosedQuantity} · <strong>{p.status}</strong>
+                    {p.lotId ? ` -> Lot ${p.lotId}` : ''}
+                  </span>
+                  {p.status === 'promised' && snapshot.canRegister && onAcceptPledgeIntake && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={p.promisedQuantity}
+                        placeholder={String(p.promisedQuantity)}
+                        value={intakeQuantities[p.pledgeId] ?? String(p.promisedQuantity)}
+                        onChange={e => setIntakeQuantities(prev => ({ ...prev, [p.pledgeId]: e.target.value }))}
+                        aria-label={`Accepted units for ${p.pledgeId}`}
+                        className="tabular-nums w-16 rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px]"
+                      />
+                      <input
+                        type="text"
+                        placeholder="Close reason if partial"
+                        value={intakeReasons[p.pledgeId] ?? ''}
+                        onChange={e => setIntakeReasons(prev => ({ ...prev, [p.pledgeId]: e.target.value }))}
+                        className="w-36 rounded border border-[var(--border)] px-1.5 py-0.5 text-[11px]"
+                      />
+                      <button
+                        type="button"
+                        disabled={blocked}
+                        onClick={() =>
+                          onAcceptPledgeIntake(
+                            p.pledgeId,
+                            Math.max(0, Math.round(Number(intakeQuantities[p.pledgeId] ?? p.promisedQuantity) || 0)),
+                            intakeReasons[p.pledgeId],
+                          )
+                        }
+                        className="type-mono rounded border border-[var(--primary)] bg-[var(--tint-sky)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--primary)]"
+                      >
+                        Check in
+                      </button>
+                      {onExpirePledge && (
+                        <button
+                          type="button"
+                          disabled={blocked}
+                          onClick={() => onExpirePledge(p.pledgeId)}
+                          className="type-mono rounded border border-[var(--border)] px-2 py-0.5 text-[10.5px]"
+                        >
+                          Expire no-show
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {onGetPledgeStatus && (
+            <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2">
+              <input
+                type="text"
+                placeholder="Check counts-only pledge status (e.g. PLG-2-1)"
+                value={pledgeLookupId}
+                onChange={e => setPledgeLookupId(e.target.value)}
+                className="type-mono min-w-[210px] flex-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px]"
+              />
+              <button
+                type="button"
+                onClick={() => void onGetPledgeStatus(pledgeLookupId).then(setPledgeStatusView)}
+                className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)]"
+              >
+                Inspect donor counts
+              </button>
+              {pledgeStatusView && (
+                <span className="text-[11px] text-[var(--ink-secondary)]">
+                  {pledgeStatusView.ok
+                    ? `${pledgeStatusView.pledgeId}: promised ${pledgeStatusView.promisedQuantity}, yard ${pledgeStatusView.acceptedQuantity}, delivered ${pledgeStatusView.deliveredQuantity ?? 0}, closed unused ${pledgeStatusView.unusedClosedQuantity}`
+                    : `${pledgeStatusView.code}: ${pledgeStatusView.message}`}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </section>
   )
 }

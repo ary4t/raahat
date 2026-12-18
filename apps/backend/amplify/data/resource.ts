@@ -63,6 +63,23 @@ const schema = a.schema({
     summary: a.string().required(),
     redactedReport: a.string().required(),
   }),
+  DonorPledgeStatusResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    pledgeId: a.string(),
+    pointId: a.string(),
+    shelterId: a.string(),
+    item: a.string(),
+    status: a.string(),
+    promisedQuantity: a.integer(),
+    acceptedQuantity: a.integer(),
+    unusedClosedQuantity: a.integer(),
+    lotId: a.string(),
+    lotStatus: a.string(),
+    deliveredQuantity: a.integer(),
+    historyJson: a.string(),
+  }),
   getPublicDiscovery: a.query()
     .returns(a.ref('PublicDiscoveryResult'))
     .authorization(allow => [allow.guest(), allow.groups(dispatchGroups)])
@@ -113,6 +130,15 @@ const schema = a.schema({
     .returns(a.ref('HandoffInspection'))
     .authorization(allow => [allow.groups(dispatchGroups)])
     .handler(a.handler.function(dispatch)),
+  getDonorPledgeStatus: a.query()
+    .arguments({
+      pledgeId: a.string().required(),
+      orgId: a.string(),
+      shiftId: a.string(),
+    })
+    .returns(a.ref('DonorPledgeStatusResult'))
+    .authorization(allow => [allow.groups(dispatchGroups)])
+    .handler(a.handler.function(dispatch)),
   runCommand: a.mutation()
     .arguments({
       operationId: a.string().required(),
@@ -156,6 +182,7 @@ const schema = a.schema({
       entrancePin: a.string(),
       handoffCode: a.string(),
       dockSlotId: a.string(),
+      pledgeId: a.string(),
     })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])

@@ -75,6 +75,9 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   acquireDockLease: 'Dock slot leased for 10 minutes',
   renewDockLease: 'Dock slot lease renewed',
   releaseDockLease: 'Dock slot lease released',
+  pledgeDonation: 'Server-linked donor promise recorded awaiting yard intake',
+  acceptPledgeIntake: 'Donor drop-off checked into yard stock and unused commitment closed',
+  expirePledge: 'Expired no-show pledge released back to open shelter demand',
 }
 
 interface DispatchWorkspaceProps {
@@ -736,6 +739,47 @@ function DispatchWorkspaceInner({
     })
   }
 
+  const pledgeDonationAction = (pointId: string, shelterId: string, item: Item, quantity: number) => {
+    if (!snapshot) return
+    submitCloud({
+      action: 'pledgeDonation',
+      version: snapshot.version,
+      bundleId: pointId,
+      shelterId,
+      item,
+      quantity,
+    })
+  }
+
+  const acceptPledgeIntakeAction = (pledgeId: string, acceptedQuantity: number, reason?: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'acceptPledgeIntake',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      pledgeId,
+      acceptedQuantity,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
+  }
+
+  const expirePledgeAction = (pledgeId: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'expirePledge',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      pledgeId,
+    })
+  }
+
+  const fetchPledgeStatusAction = async (pledgeId: string) => {
+    if (!cloud) return null
+    return cloud.getDonorPledgeStatus(pledgeId, activeOrgId, activeShiftId)
+  }
+
   const syncNow = () => {
     if (pending.current) void send(pending.current)
     else void refreshNow()
@@ -844,6 +888,10 @@ function DispatchWorkspaceInner({
           onInspectHandoffCode={inspectHandoffCodeAction}
           onReceiveWithCode={receiveWithCodeAction}
           onDockLease={dockLeaseAction}
+          onPledgeDonation={pledgeDonationAction}
+          onAcceptPledgeIntake={acceptPledgeIntakeAction}
+          onExpirePledge={expirePledgeAction}
+          onGetPledgeStatus={fetchPledgeStatusAction}
           onSwitchShift={shiftId => {
             setActiveShiftId(shiftId)
             setEventOffset(0)

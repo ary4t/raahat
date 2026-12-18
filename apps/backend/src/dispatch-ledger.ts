@@ -146,6 +146,24 @@ export interface DockLease {
   expiresAt: string
 }
 
+export interface DonorPledge {
+  pledgeId: string
+  ownerSub: string
+  shelterId: ShelterId
+  pointId: BundleId
+  item: Item
+  promisedQuantity: number
+  acceptedQuantity: number
+  unusedClosedQuantity: number
+  closeReason?: string | null
+  lotId?: BundleId | null
+  status: 'promised' | 'checked-in' | 'expired' | 'closed'
+  createdAt: string
+  expiresAt: string
+  intakeAt?: string | null
+  history: Array<{ at: string; label: string; count: number }>
+}
+
 export interface CombinedStop {
   shelterId: ShelterId
   shelterName: string
@@ -179,6 +197,7 @@ export type CommandName =
   | 'acknowledgeException' | 'declineException' | 'escalateException'
   | 'registerLot' | 'inviteMember' | 'revokeMember' | 'closeShift' | 'openNextShift' | 'setPilotMode'
   | 'acceptCombinedPlan' | 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease'
+  | 'pledgeDonation' | 'acceptPledgeIntake' | 'expirePledge'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
@@ -254,6 +273,8 @@ type Bundle = NonNullable<DemoState['bundle']> & {
   deliveryId?: string
   handoffCode?: string
   verifiedReturn?: boolean
+  pledgeId?: string
+  allocatedShelterId?: ShelterId
 }
 
 export interface Ledger {
@@ -284,6 +305,7 @@ export interface Ledger {
   exceptionStates?: Record<string, ExceptionStateEntry>
   members?: Record<string, OrgMember>
   dockLeases?: Record<string, DockLease>
+  pledges?: Record<string, DonorPledge>
   events: Array<{ bundleId?: BundleId; shelterId?: ShelterId; event: ScopedEvents[number] }>
 }
 
@@ -319,6 +341,7 @@ function ledgerMeta(ledger: Ledger) {
     ...(ledger.exceptionStates && Object.keys(ledger.exceptionStates).length ? { exceptionStates: ledger.exceptionStates } : {}),
     ...(ledger.members && Object.keys(ledger.members).length ? { members: ledger.members } : {}),
     ...(ledger.dockLeases && Object.keys(ledger.dockLeases).length ? { dockLeases: ledger.dockLeases } : {}),
+    ...(ledger.pledges && Object.keys(ledger.pledges).length ? { pledges: ledger.pledges } : {}),
   }
 }
 
@@ -441,7 +464,10 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
     case 'closeShift':
     case 'openNextShift':
     case 'setPilotMode':
+    case 'acceptPledgeIntake':
+    case 'expirePledge':
     case 'updatePointInstructions': return hasEffectiveRole(caller, 'Coordinator', ledger)
+    case 'pledgeDonation': return hasEffectiveRole(caller, 'Volunteer', ledger) || hasEffectiveRole(caller, 'Coordinator', ledger)
     case 'request':
     case 'reviseRequest':
     case 'confirmRelay':
@@ -1316,6 +1342,34 @@ export function dispatchSnapshot(
     : 0
   const unacknowledgedOverdueCount = exceptions.filter(ex => ex.status === 'open' && ex.ageMinutes >= ttlMinutes).length
 
+  const visiblePledges = authorized && caller
+    ? Object.values(ledger.pledges ?? {})
+        .filter(p => hasEffectiveRole(caller, 'Coordinator', ledger) || p.ownerSub === caller.sub)
+        .map(p => ({
+          pledgeId: p.pledgeId,
+          shelterId: p.shelterId,
+          pointId: p.pointId,
+          item: p.item,
+          promisedQuantity: p.promisedQuantity,
+          acceptedQuantity: p.acceptedQuantity,
+          unusedClosedQuantity: p.unusedClosedQuantity,
+          closeReason: p.closeReason ?? null,
+          lotId: p.lotId ?? null,
+          status: p.status,
+          createdAt: p.createdAt,
+          expiresAt: p.expiresAt,
+        }))
+    : []
+
+  const openAllocationByShelter: Record<string, number> = {}
+  if (authorized) {
+    for (const s of visibleShelters) {
+      for (const req of shelterItemRequests(ledger, s.id)) {
+        openAllocationByShelter[`${s.id}:${req.item}`] = openAllocationFor(ledger, s.id, req.item, nowIso)
+      }
+    }
+  }
+
   return {
     version: ledger.version,
     orgId: ledger.orgId ?? DEFAULT_ORG_ID,
@@ -1355,6 +1409,8 @@ export function dispatchSnapshot(
       }
     }),
     members: authorized ? Object.values(ledger.members ?? {}) : [],
+    pledges: visiblePledges,
+    openAllocationByShelter,
     dockLeases: authorized ? Object.values(ledger.dockLeases ?? {}).filter(l => !isReservationExpired(l.expiresAt, nowIso)) : [],
     routes,
     reconciliation,
@@ -2287,6 +2343,7 @@ export interface CommandArgs {
   entrancePin?: string | null
   handoffCode?: string | null
   dockSlotId?: string | null
+  pledgeId?: string | null
 }
 
 function updateShelterStatus(ledger: Ledger, shelterId: ShelterId, extra: CommandArgs | undefined, at: string, caller?: Identity): Result {
@@ -3338,6 +3395,240 @@ function handleDockLease(
   }
 }
 
+function openAllocationFor(ledger: Ledger, shelterId: ShelterId, item: Item, nowIso: string): number {
+  const req = findRequestFor(ledger, shelterId, item)
+  if (!req || req.item !== item) return 0
+  const demand = demandFor(ledger, shelterId, item)
+  const pendingPledgeUnits = Object.values(ledger.pledges ?? {})
+    .filter(p => p.shelterId === shelterId && p.item === item && p.status === 'promised' && !isReservationExpired(p.expiresAt, nowIso))
+    .reduce((sum, p) => sum + p.promisedQuantity, 0)
+  const allocatedYardAvailable = activeBundles(ledger)
+    .filter(({ bundle }) => bundle.status === 'available' && bundle.item === item && bundle.allocatedShelterId === shelterId)
+    .reduce((sum, { bundle }) => sum + bundle.quantity, 0)
+  return Math.max(0, req.requested - demand.received - demand.incoming - allocatedYardAvailable - pendingPledgeUnits)
+}
+
+function pledgeDonation(
+  ledger: Ledger,
+  caller: Identity,
+  pointId: BundleId,
+  shelterId: ShelterId,
+  extra: CommandArgs | undefined,
+  at: string,
+): Result {
+  if (!allPoints(ledger).some(p => p.id === pointId)) {
+    return reject('INVALID_INPUT', 'Choose a valid collection drop-off hub for the pledge.')
+  }
+  const rawItem = extra?.item ?? 'BLANKET'
+  const qty = extra?.quantity ?? 0
+  if (!isValidItem(rawItem) || !Number.isSafeInteger(qty) || qty <= 0 || qty > 10_000) {
+    return reject('INVALID_INPUT', 'Enter a valid item and whole pledged quantity.')
+  }
+  const pilotBlocked = enforcePilotBoundary(ledger, rawItem)
+  if (pilotBlocked) return pilotBlocked
+  const ops = ledger.shelterOps?.[shelterId]
+  if (ops?.temporarilyClosed || isShelterWindowClosed(ops, at)) {
+    return reject('CONFLICT', 'Shelter is temporarily closed or outside accepting window.')
+  }
+  const openUnits = openAllocationFor(ledger, shelterId, rawItem, at)
+  if (openUnits <= 0 || qty > openUnits) {
+    return reject('CONFLICT', `Only ${openUnits} remaining requested units are open for a new donor pledge at ${shelterId}.`)
+  }
+  const count = Object.keys(ledger.pledges ?? {}).length + 1
+  const pledgeId = (extra?.pledgeId?.trim() || `PLG-${ledger.version + 1}-${count}`).toUpperCase()
+  if (ledger.pledges?.[pledgeId]) {
+    return reject('CONFLICT', `Pledge reference ${pledgeId} already exists.`)
+  }
+  const expiresAt = computeClaimExpiry(at, 120)!
+  const nextPledge: DonorPledge = {
+    pledgeId,
+    ownerSub: caller.sub,
+    shelterId,
+    pointId,
+    item: rawItem,
+    promisedQuantity: qty,
+    acceptedQuantity: 0,
+    unusedClosedQuantity: 0,
+    lotId: null,
+    status: 'promised',
+    createdAt: at,
+    expiresAt,
+    history: [{ at, label: `Promised ${qty} ${itemShortLabel(rawItem)}`, count: qty }],
+  }
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      pledges: { ...(ledger.pledges ?? {}), [pledgeId]: nextPledge },
+      events: [...ledger.events, {
+        shelterId,
+        event: { actor: 'Volunteer', label: `Donor promise ${pledgeId} recorded (${qty} ${itemShortLabel(rawItem)}) awaiting yard check-in`, at },
+      }],
+    },
+  }
+}
+
+function acceptPledgeIntake(
+  ledger: Ledger,
+  extra: CommandArgs | undefined,
+  at: string,
+): Result {
+  const pledgeId = extra?.pledgeId?.trim().toUpperCase()
+  const pledge = pledgeId ? ledger.pledges?.[pledgeId] : undefined
+  if (!pledge) {
+    return reject('INVALID_INPUT', 'Select an existing donor pledge reference.')
+  }
+  if (pledge.status !== 'promised') {
+    return reject('INVALID_TRANSITION', `Pledge ${pledge.pledgeId} is already ${pledge.status}.`)
+  }
+  if (isReservationExpired(pledge.expiresAt, at)) {
+    return reject('CONFLICT', `Pledge ${pledge.pledgeId} expired as a no-show; require a fresh donor capacity check.`)
+  }
+  const acceptedQty = extra?.acceptedQuantity
+  if (acceptedQty == null || !Number.isSafeInteger(acceptedQty) || acceptedQty < 0 || acceptedQty > pledge.promisedQuantity) {
+    return reject('INVALID_INPUT', `Accepted physical quantity must be between 0 and ${pledge.promisedQuantity}.`)
+  }
+  const unusedClosed = pledge.promisedQuantity - acceptedQty
+  const reason = extra?.reason?.trim() || ''
+  if (unusedClosed > 0 && reason.length < 3) {
+    return reject('INVALID_INPUT', `Record a short reason when closing the unused ${unusedClosed} pledged units.`)
+  }
+  let lotId: BundleId | null = null
+  const nextBundles = { ...ledger.bundles }
+  if (acceptedQty > 0) {
+    let idx = 1
+    while (nextBundles[`${pledge.pointId}-PLG-${idx}`]) idx += 1
+    lotId = `${pledge.pointId}-PLG-${idx}`
+    nextBundles[lotId] = {
+      item: pledge.item,
+      quantity: acceptedQty,
+      status: 'available',
+      owner: null,
+      shelterId: null,
+      orgId: ledger.orgId ?? DEFAULT_ORG_ID,
+      shiftId: ledger.shiftId ?? DEFAULT_SHIFT_ID,
+      locationId: pledge.pointId,
+      lotId,
+      rootLotId: lotId,
+      pledgeId: pledge.pledgeId,
+      allocatedShelterId: pledge.shelterId,
+    }
+  }
+  const updatedPledge: DonorPledge = {
+    ...pledge,
+    acceptedQuantity: acceptedQty,
+    unusedClosedQuantity: unusedClosed,
+    closeReason: unusedClosed > 0 ? reason : null,
+    lotId,
+    status: acceptedQty > 0 ? 'checked-in' : 'closed',
+    intakeAt: at,
+    history: [
+      ...pledge.history,
+      { at, label: `Checked in ${acceptedQty} usable at yard${unusedClosed > 0 ? ` (${unusedClosed} unused closed: ${reason})` : ''}`, count: acceptedQty },
+    ],
+  }
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: nextBundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      pledges: { ...(ledger.pledges ?? {}), [pledge.pledgeId]: updatedPledge },
+      events: [...ledger.events, {
+        ...(lotId ? { bundleId: lotId } : {}),
+        shelterId: pledge.shelterId,
+        event: {
+          actor: 'Coordinator',
+          label: `Yard intake for ${pledge.pledgeId}: ${acceptedQty} checked in${unusedClosed > 0 ? `, ${unusedClosed} unused closed` : ''}`,
+          at,
+        },
+      }],
+    },
+  }
+}
+
+function expirePledgeCmd(ledger: Ledger, extra: CommandArgs | undefined, at: string): Result {
+  const pledgeId = extra?.pledgeId?.trim().toUpperCase()
+  const pledge = pledgeId ? ledger.pledges?.[pledgeId] : undefined
+  if (!pledge) return reject('INVALID_INPUT', 'Specify a valid pledge reference.')
+  if (pledge.status === 'checked-in' || pledge.lotId) {
+    return reject('INVALID_TRANSITION', 'Stock already checked into yard custody cannot expire as a no-show.')
+  }
+  if (pledge.status !== 'promised') {
+    return reject('INVALID_TRANSITION', `Pledge ${pledge.pledgeId} is already ${pledge.status}.`)
+  }
+  if (!isReservationExpired(pledge.expiresAt, at)) {
+    return reject('INVALID_TRANSITION', 'Pledge no-show expiry window has not elapsed yet.')
+  }
+  const updated: DonorPledge = {
+    ...pledge,
+    status: 'expired',
+    history: [...pledge.history, { at, label: `No-show expired (${pledge.promisedQuantity} returned to open capacity)`, count: 0 }],
+  }
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      pledges: { ...(ledger.pledges ?? {}), [pledge.pledgeId]: updated },
+      events: [...ledger.events, {
+        shelterId: pledge.shelterId,
+        event: { actor: 'Coordinator', label: `Pledge ${pledge.pledgeId} expired (no-show); allocation capacity released`, at },
+      }],
+    },
+  }
+}
+
+export function getDonorPledgeStatus(
+  ledger: Ledger,
+  caller: Identity | null,
+  pledgeIdRaw: string,
+) {
+  if (!caller || !isCallerAuthorizedForOrg(caller, ledger)) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Donor pledge history is private to the donor and authorized coordinators.' }
+  }
+  const pledgeId = pledgeIdRaw.trim().toUpperCase()
+  const pledge = ledger.pledges?.[pledgeId]
+  if (!pledge) {
+    return { ok: false, code: 'NOT_FOUND', message: 'No matching donor pledge reference found.' }
+  }
+  if (pledge.ownerSub !== caller.sub && !hasEffectiveRole(caller, 'Coordinator', ledger)) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Donor pledge history is private to the donor and authorized coordinators.' }
+  }
+  const lot = pledge.lotId ? ledger.bundles[pledge.lotId] : undefined
+  const deliveredQty = lot?.status === 'delivered'
+    ? lot.quantity
+    : (lot?.childIds?.reduce((sum, cid) => sum + (ledger.bundles[cid]?.status === 'delivered' ? ledger.bundles[cid]!.quantity : 0), 0) ?? 0)
+  const history = [
+    ...pledge.history,
+    ...(lot?.status === 'in transit' ? [{ at: lot.inTransitSince ?? pledge.intakeAt ?? pledge.createdAt, label: 'In transit to shelter', count: lot.quantity }] : []),
+    ...(deliveredQty > 0 ? [{ at: ledger.events.at(-1)?.event.at ?? pledge.createdAt, label: 'Physically received at shelter', count: deliveredQty }] : []),
+  ]
+  return {
+    ok: true,
+    code: 'OK',
+    message: 'Counts-only donor pledge status loaded.',
+    pledgeId: pledge.pledgeId,
+    pointId: pledge.pointId,
+    shelterId: pledge.shelterId,
+    item: pledge.item,
+    status: pledge.status,
+    promisedQuantity: pledge.promisedQuantity,
+    acceptedQuantity: pledge.acceptedQuantity,
+    unusedClosedQuantity: pledge.unusedClosedQuantity,
+    lotId: pledge.lotId ?? null,
+    lotStatus: lot?.status ?? null,
+    deliveredQuantity: deliveredQty,
+    historyJson: JSON.stringify(history),
+  }
+}
+
 export function applyCommand(
   ledger: Ledger,
   caller: Identity,
@@ -3354,6 +3645,9 @@ export function applyCommand(
   if (!canCommand(caller, action, shelterId, ledger)) return reject('FORBIDDEN', 'This action requires the assigned demo role.')
   if (action === 'openNextShift') return openNextShift(ledger, caller, extra?.shiftId, extra?.shiftLabel, at)
   if (action === 'setPilotMode') return setPilotMode(ledger, extra?.pilotMode, at)
+  if (action === 'pledgeDonation') return pledgeDonation(ledger, caller, bundleId, shelterId, extra, at)
+  if (action === 'acceptPledgeIntake') return acceptPledgeIntake(ledger, extra, at)
+  if (action === 'expirePledge') return expirePledgeCmd(ledger, extra, at)
   if (ledger.shiftStatus === 'closed') {
     return reject('INVALID_TRANSITION', 'This shift is closed. Open a new shift before recording changes.')
   }
@@ -3619,6 +3913,8 @@ export function applyCommand(
           ...(inTransitSince ? { inTransitSince } : {}),
           ...(escalatedAt ? { escalatedAt } : {}),
           ...(bundle?.parentId ? { parentId: bundle.parentId } : {}),
+          ...(bundle?.pledgeId ? { pledgeId: bundle.pledgeId } : {}),
+          ...(bundle?.allocatedShelterId ? { allocatedShelterId: bundle.allocatedShelterId } : {}),
           ...(savedBundle.status !== 'available'
             ? { handoffCode: action === 'claim' ? formatHandoffCode(bundleId, ledger.version + 1) : (bundle?.handoffCode ?? formatHandoffCode(bundleId, claimVersion ?? ledger.version)) }
             : {}),

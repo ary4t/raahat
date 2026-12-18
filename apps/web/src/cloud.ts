@@ -123,11 +123,58 @@ export interface PublicDiscoverySnapshot {
   availableByItem: Partial<Record<Item, number>>
 }
 
+export interface OrgMemberSummary {
+  memberId: string
+  displayName: string
+  orgId: string
+  role: 'Coordinator' | 'Volunteer' | 'ShelterManager'
+  assignedHubIds: string[]
+  assignedShelterIds: string[]
+  status: 'invited' | 'active' | 'revoked'
+  invitedAt: string
+  invitedBy: string
+}
+
+export interface ShiftExportResult {
+  ok: boolean
+  code: string
+  message: string
+  json: string
+  csv: string
+  summary: string
+}
+
 export interface Snapshot {
   version: number
+  orgId?: string
+  shiftId?: string
+  shiftLabel?: string
+  shiftStatus?: 'open' | 'closed'
+  carryForwardFromShiftId?: string | null
+  physicalAudit?: {
+    expectedYardUnits: number
+    observedPhysicalUnits: number
+    variance: number
+    verifiedBy: string
+    at: string
+    note?: string
+  } | null
   damagedTotal?: number
   missingTotal?: number
   disputedTotal?: number
+  damagedByItem?: Partial<Record<Item, number>>
+  missingByItem?: Partial<Record<Item, number>>
+  disputedByItem?: Partial<Record<Item, number>>
+  itemTotals?: Partial<Record<Item, {
+    available: number
+    reserved: number
+    inTransit: number
+    returnPending: number
+    delivered: number
+    damaged: number
+    missing: number
+    disputed: number
+  }>>
   reservationTtlMinutes?: number
   canRegister: boolean
   canVolunteer: boolean
@@ -148,6 +195,21 @@ export interface Snapshot {
   reconciliation?: ReconciliationSummary
   exceptions?: ExceptionItem[]
   handoffSummary?: string
+  members?: OrgMemberSummary[]
+  eventPagination?: {
+    totalEvents: number
+    pageSize: number
+    offset: number
+    hasMore: boolean
+    nextOffset: number | null
+  }
+  paginatedEvents?: Array<{ bundleId: string | null; shelterId: string | null; actor: string; label: string; at: string }>
+  monitoring?: {
+    stuckReturnsCount: number
+    openExceptionsCount: number
+    unacknowledgedOverdueCount: number
+    compactReceiptsEnabled: boolean
+  }
 }
 
 export interface DispatchRoute {
@@ -193,11 +255,14 @@ export type CloudIntent = {
   bundleId: string
   shelterId: string
   version: number
+  orgId?: string
+  shiftId?: string
 } & (
   | { action: 'register'; item?: Item; quantity?: number }
+  | { action: 'registerLot'; item?: Item; quantity?: number; lotId?: string }
   | { action: 'request'; item?: Item; quantity?: number; urgency?: Urgency }
   | { action: Exclude<Action['type'], 'register' | 'request'> }
-  | { action: 'reviseRequest'; requestedTotal: number; urgency?: Urgency }
+  | { action: 'reviseRequest'; requestedTotal: number; urgency?: Urgency; item?: Item }
   | { action: 'acceptSplit'; destinationShelterId: string }
   | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'routeToBuffer' | 'escalateLateTransit' | 'requestDetourConfirm' | 'confirmDetour' }
   | { action: 'overridePriority'; reason?: string }
@@ -214,6 +279,10 @@ export type CloudIntent = {
   | { action: 'acknowledgePartialRemaining'; discrepancyStatus?: 'in-hand' | 'disputed'; reason?: string }
   | { action: 'resolveDiscrepancy'; discrepancyStatus: 'available' | 'damaged' | 'missing'; reason?: string }
   | { action: 'acknowledgeException' | 'declineException' | 'escalateException'; exceptionKey: string; reason?: string }
+  | { action: 'inviteMember'; memberId: string; displayName: string; memberRole: 'Coordinator' | 'Volunteer' | 'ShelterManager'; assignedHubIds?: string[]; assignedShelterIds?: string[] }
+  | { action: 'revokeMember'; memberId: string }
+  | { action: 'closeShift'; physicalCount: number; reason?: string }
+  | { action: 'openNextShift'; nextShiftId?: string; shiftLabel?: string }
 )
 
 export type CloudCommand = CloudIntent & { operationId: string }
@@ -250,23 +319,45 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
         return null
       }
     },
-    async read(): Promise<Snapshot> {
+    async read(orgId?: string, shiftId?: string, eventOffset?: number, eventLimit?: number): Promise<Snapshot> {
       const result = await client.graphql<{ getRun: WireResult }>({
-        query: `query GetRun { getRun { ${fields} } }`,
+        query: `query GetRun($orgId: String, $shiftId: String, $eventOffset: Int, $eventLimit: Int) {
+          getRun(orgId: $orgId, shiftId: $shiftId, eventOffset: $eventOffset, eventLimit: $eventLimit) { ${fields} }
+        }`,
+        variables: {
+          ...(orgId ? { orgId } : {}),
+          ...(shiftId ? { shiftId } : {}),
+          ...(eventOffset != null ? { eventOffset } : {}),
+          ...(eventLimit != null ? { eventLimit } : {}),
+        },
         authMode: 'userPool',
       })
       if (!('data' in result) || !result.data.getRun?.ok) throw new Error('Run unavailable')
       return parseSnapshot(result.data.getRun.snapshot)
     },
-    async previewSplit(bundleId: string, shelterId: string): Promise<SplitPreviewResult> {
+    async exportShift(orgId?: string, shiftId?: string): Promise<ShiftExportResult> {
+      const result = await client.graphql<{ exportShift: ShiftExportResult }>({
+        query: `query ExportShift($orgId: String, $shiftId: String) {
+          exportShift(orgId: $orgId, shiftId: $shiftId) { ok code message json csv summary }
+        }`,
+        variables: {
+          ...(orgId ? { orgId } : {}),
+          ...(shiftId ? { shiftId } : {}),
+        },
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.exportShift) throw new Error('Export unavailable')
+      return result.data.exportShift
+    },
+    async previewSplit(bundleId: string, shelterId: string, orgId?: string, shiftId?: string): Promise<SplitPreviewResult> {
       const result = await client.graphql<{ previewSplit: WirePreview }>({
-        query: `query PreviewSplit($bundleId: String!, $shelterId: String!) {
-          previewSplit(bundleId: $bundleId, shelterId: $shelterId) {
+        query: `query PreviewSplit($bundleId: String!, $shelterId: String!, $orgId: String, $shiftId: String) {
+          previewSplit(bundleId: $bundleId, shelterId: $shelterId, orgId: $orgId, shiftId: $shiftId) {
             ${fields}
             plan { version bundleId sourceShelterId sourceQuantity destinationShelterId destinationQuantity }
           }
         }`,
-        variables: { bundleId, shelterId },
+        variables: { bundleId, shelterId, ...(orgId ? { orgId } : {}), ...(shiftId ? { shiftId } : {}) },
         authMode: 'userPool',
       })
       if (!('data' in result) || !result.data.previewSplit) throw new Error('Split preview unavailable')
@@ -275,21 +366,25 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
     },
     async send(command: CloudCommand) {
       const result = await client.graphql<{ runCommand: WireResult }>({
-        query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $bundleId: String!,
-          $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String, $returnReason: String,
+        query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $orgId: String, $shiftId: String,
+          $bundleId: String!, $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String, $returnReason: String,
           $returnedQuantity: Int, $item: String, $quantity: Int, $urgency: String, $hubName: String,
           $distanceKm: Float, $managerGroup: String, $splitQuantity: Int, $claimId: String,
           $acceptingUntil: String, $temporarilyClosed: Boolean, $reason: String,
           $acceptedQuantity: Int, $discrepancyStatus: String, $exceptionKey: String,
-          $pickupHours: String, $landmark: String, $gateNotes: String) {
-          runCommand(operationId: $operationId, version: $version, action: $action, bundleId: $bundleId,
-            shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
+          $pickupHours: String, $landmark: String, $gateNotes: String,
+          $lotId: String, $memberId: String, $displayName: String, $memberRole: String,
+          $assignedHubIds: [String], $assignedShelterIds: [String], $nextShiftId: String, $shiftLabel: String, $physicalCount: Int) {
+          runCommand(operationId: $operationId, version: $version, action: $action, orgId: $orgId, shiftId: $shiftId,
+            bundleId: $bundleId, shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
             returnReason: $returnReason, returnedQuantity: $returnedQuantity, item: $item, quantity: $quantity,
             urgency: $urgency, hubName: $hubName, distanceKm: $distanceKm, managerGroup: $managerGroup,
             splitQuantity: $splitQuantity, claimId: $claimId, acceptingUntil: $acceptingUntil,
             temporarilyClosed: $temporarilyClosed, reason: $reason, acceptedQuantity: $acceptedQuantity,
             discrepancyStatus: $discrepancyStatus, exceptionKey: $exceptionKey, pickupHours: $pickupHours,
-            landmark: $landmark, gateNotes: $gateNotes) { ${fields} }
+            landmark: $landmark, gateNotes: $gateNotes, lotId: $lotId, memberId: $memberId, displayName: $displayName,
+            memberRole: $memberRole, assignedHubIds: $assignedHubIds, assignedShelterIds: $assignedShelterIds,
+            nextShiftId: $nextShiftId, shiftLabel: $shiftLabel, physicalCount: $physicalCount) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

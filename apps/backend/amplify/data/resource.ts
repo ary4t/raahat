@@ -28,16 +28,40 @@ const schema = a.schema({
     version: a.integer().required(),
     snapshot: a.string().required(),
   }),
+  ShiftExportResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    json: a.string().required(),
+    csv: a.string().required(),
+    summary: a.string().required(),
+  }),
   getPublicDiscovery: a.query()
     .returns(a.ref('PublicDiscoveryResult'))
     .authorization(allow => [allow.guest(), allow.groups(dispatchGroups)])
     .handler(a.handler.function(dispatch)),
   getRun: a.query()
+    .arguments({
+      orgId: a.string(),
+      shiftId: a.string(),
+      eventOffset: a.integer(),
+      eventLimit: a.integer(),
+    })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])
     .handler(a.handler.function(dispatch)),
+  exportShift: a.query()
+    .arguments({ orgId: a.string(), shiftId: a.string() })
+    .returns(a.ref('ShiftExportResult'))
+    .authorization(allow => [allow.groups(dispatchGroups)])
+    .handler(a.handler.function(dispatch)),
+  restoreShift: a.mutation()
+    .arguments({ orgId: a.string(), shiftId: a.string().required(), backupJson: a.string().required() })
+    .returns(a.ref('DispatchResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
   previewSplit: a.query()
-    .arguments({ bundleId: a.string().required(), shelterId: a.string().required() })
+    .arguments({ bundleId: a.string().required(), shelterId: a.string().required(), orgId: a.string(), shiftId: a.string() })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(['Volunteer'])])
     .handler(a.handler.function(dispatch)),
@@ -46,6 +70,8 @@ const schema = a.schema({
       operationId: a.string().required(),
       version: a.integer().required(),
       action: a.string().required(),
+      orgId: a.string(),
+      shiftId: a.string(),
       bundleId: a.string(),
       shelterId: a.string(),
       requestedTotal: a.integer(),
@@ -69,6 +95,15 @@ const schema = a.schema({
       pickupHours: a.string(),
       landmark: a.string(),
       gateNotes: a.string(),
+      lotId: a.string(),
+      memberId: a.string(),
+      displayName: a.string(),
+      memberRole: a.string(),
+      assignedHubIds: a.string().array(),
+      assignedShelterIds: a.string().array(),
+      nextShiftId: a.string(),
+      shiftLabel: a.string(),
+      physicalCount: a.integer(),
     })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])

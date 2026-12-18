@@ -12,6 +12,8 @@ const lambda = backend.dispatch.resources.lambda
 const table = new Table(Stack.of(lambda), 'RunLedger', {
   partitionKey: { name: 'pk', type: AttributeType.STRING },
   billingMode: BillingMode.PAY_PER_REQUEST,
+  pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+  timeToLiveAttribute: 'expiresAt',
 })
 lambda.addToRolePolicy(new PolicyStatement({
   actions: ['dynamodb:GetItem', 'dynamodb:PutItem'],

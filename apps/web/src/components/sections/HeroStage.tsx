@@ -41,9 +41,11 @@ import {
   OrphanSurplusControls,
   PartialReceiptForm,
   ReconciliationPanel,
+  RegisterAdditionalLotForm,
   RelayStorageControls,
   ReviseRequestForm,
   ShelterOpsForm,
+  ShiftOperationsPanel,
   SplitControls,
   VerifyReturnForm,
   YardRepackForm,
@@ -162,6 +164,19 @@ interface HeroStageProps {
   onAcknowledgePartialRemaining?: (status: 'in-hand' | 'disputed', reason?: string) => void
   onResolveDiscrepancy?: (status: 'available' | 'damaged' | 'missing', reason: string) => void
   onActException?: (mode: 'acknowledgeException' | 'declineException' | 'escalateException', key: string, reason?: string) => void
+  onRegisterLot?: (locationId: string, item: Item, quantity: number, lotId?: string) => void
+  onInviteMember?: (payload: {
+    memberId: string
+    displayName: string
+    memberRole: 'Coordinator' | 'Volunteer' | 'ShelterManager'
+    assignedShelterIds: string[]
+  }) => void
+  onRevokeMember?: (memberId: string) => void
+  onCloseShift?: (physicalCount: number, reason?: string) => void
+  onOpenNextShift?: (nextShiftId?: string, shiftLabel?: string) => void
+  onExportShift?: () => Promise<import('../../cloud.ts').ShiftExportResult | null>
+  onSwitchShift?: (shiftId: string) => void
+  onPageEvents?: (nextOffset: number) => void
   onSyncNow?: () => void
   onRetry: () => void
   onReset: () => void
@@ -207,6 +222,14 @@ export function HeroStage({
   onAcknowledgePartialRemaining,
   onResolveDiscrepancy,
   onActException,
+  onRegisterLot,
+  onInviteMember,
+  onRevokeMember,
+  onCloseShift,
+  onOpenNextShift,
+  onExportShift,
+  onSwitchShift,
+  onPageEvents,
   onSyncNow,
   onRetry,
   onReset,
@@ -1045,6 +1068,9 @@ export function HeroStage({
                                     </div>
                                   </>
                                 )}
+                                {cloudMode && snapshot?.canRegister && onRegisterLot && (
+                                  <RegisterAdditionalLotForm blocked={custodyBlocked} onRegisterLot={onRegisterLot} />
+                                )}
                               </motion.div>
                             )}
 
@@ -1744,6 +1770,21 @@ export function HeroStage({
                           handoffSummary={snapshot.handoffSummary}
                           blocked={custodyBlocked}
                           onActException={onActException}
+                        />
+                      </div>
+                    )}
+                    {cloudMode && snapshot && (
+                      <div className="order-10 lg:order-9">
+                        <ShiftOperationsPanel
+                          snapshot={snapshot}
+                          blocked={custodyBlocked}
+                          onSwitchShift={onSwitchShift}
+                          onPageEvents={onPageEvents}
+                          onCloseShift={onCloseShift}
+                          onOpenNextShift={onOpenNextShift}
+                          onExportShift={onExportShift}
+                          onInviteMember={onInviteMember}
+                          onRevokeMember={onRevokeMember}
                         />
                       </div>
                     )}

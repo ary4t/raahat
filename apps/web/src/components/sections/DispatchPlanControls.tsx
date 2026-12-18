@@ -1,11 +1,14 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
-import { itemShortLabel, type Urgency } from '@raahat/workflow'
+import { ITEM_CATALOG, itemShortLabel, type Item, type Urgency } from '@raahat/workflow'
 import type {
   BundleDiscrepancy,
   DetourOffer,
   ExceptionItem,
   MatchRanking,
+  OrgMemberSummary,
   ReconciliationSummary,
+  ShiftExportResult,
+  Snapshot,
   SplitPlan,
   SplitPreviewResult,
 } from '../../cloud.ts'
@@ -1263,6 +1266,532 @@ export function ExceptionQueuePanel({
               )}
             </div>
           ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+interface RegisterAdditionalLotFormProps {
+  blocked: boolean
+  onRegisterLot: (locationId: string, item: Item, quantity: number, lotId?: string) => void
+}
+
+export function RegisterAdditionalLotForm({ blocked, onRegisterLot }: RegisterAdditionalLotFormProps) {
+  const [locationId, setLocationId] = useState('BR-001')
+  const [item, setItem] = useState<Item>('JACKET:CHILD:S')
+  const [quantity, setQuantity] = useState('10')
+  const [lotId, setLotId] = useState('')
+  const locSelectId = useId()
+  const itemSelectId = useId()
+  const qtyInputId = useId()
+  const lotInputId = useId()
+
+  function submitLot(e: FormEvent) {
+    e.preventDefault()
+    if (blocked) return
+    const qty = Math.max(1, Math.min(200, Math.round(Number(quantity) || 0)))
+    if (!qty) return
+    onRegisterLot(locationId, item, qty, lotId.trim() || undefined)
+    setLotId('')
+  }
+
+  return (
+    <form
+      onSubmit={submitLot}
+      className="mt-4 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3"
+    >
+      <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--ink-secondary)]">
+        M10A · Register additional lot at hub
+      </p>
+      <p className="type-small mt-1 text-[var(--ink-secondary)]">
+        Keep distinct lots separated without overwriting active yard batches.
+      </p>
+      <div className="mt-2.5 grid gap-2 sm:grid-cols-4">
+        <div>
+          <label htmlFor={locSelectId} className="type-small block text-[11px] text-[var(--ink-secondary)]">
+            Yard
+          </label>
+          <select
+            id={locSelectId}
+            value={locationId}
+            onChange={e => setLocationId(e.target.value)}
+            disabled={blocked}
+            className="mt-1 w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[12px] text-[var(--ink-primary)]"
+          >
+            <option value="BR-001">BR-001 · Gate 3 yard</option>
+            <option value="BR-002">BR-002 · North relief depot</option>
+          </select>
+        </div>
+        <div>
+          <label htmlFor={itemSelectId} className="type-small block text-[11px] text-[var(--ink-secondary)]">
+            Item
+          </label>
+          <select
+            id={itemSelectId}
+            value={item}
+            onChange={e => setItem(e.target.value as Item)}
+            disabled={blocked}
+            className="mt-1 w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[12px] text-[var(--ink-primary)]"
+          >
+            {ITEM_CATALOG.map(entry => (
+              <option key={entry.value} value={entry.value}>
+                {entry.shortLabel}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label htmlFor={qtyInputId} className="type-small block text-[11px] text-[var(--ink-secondary)]">
+            Units
+          </label>
+          <input
+            id={qtyInputId}
+            type="number"
+            min={1}
+            max={200}
+            value={quantity}
+            onChange={e => setQuantity(e.target.value)}
+            disabled={blocked}
+            className="tabular-nums mt-1 w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[12px] text-[var(--ink-primary)]"
+          />
+        </div>
+        <div>
+          <label htmlFor={lotInputId} className="type-small block text-[11px] text-[var(--ink-secondary)]">
+            Lot ID (optional)
+          </label>
+          <input
+            id={lotInputId}
+            type="text"
+            placeholder="LOT-S2-A"
+            value={lotId}
+            onChange={e => setLotId(e.target.value)}
+            disabled={blocked}
+            className="type-mono mt-1 w-full rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 text-[12px] text-[var(--ink-primary)]"
+          />
+        </div>
+      </div>
+      <div className="mt-2.5 flex justify-end">
+        <MagneticButton
+          type="submit"
+          variant="primary"
+          disabled={blocked}
+          className="!px-3.5 !py-1.5 !text-[12px]"
+        >
+          Add lot
+        </MagneticButton>
+      </div>
+    </form>
+  )
+}
+
+interface ShiftOperationsPanelProps {
+  snapshot: Snapshot
+  blocked: boolean
+  onSwitchShift?: (shiftId: string) => void
+  onPageEvents?: (nextOffset: number) => void
+  onCloseShift?: (physicalCount: number, reason?: string) => void
+  onOpenNextShift?: (nextShiftId?: string, shiftLabel?: string) => void
+  onExportShift?: () => Promise<ShiftExportResult | null>
+  onInviteMember?: (payload: {
+    memberId: string
+    displayName: string
+    memberRole: 'Coordinator' | 'Volunteer' | 'ShelterManager'
+    assignedShelterIds: string[]
+  }) => void
+  onRevokeMember?: (memberId: string) => void
+}
+
+export function ShiftOperationsPanel({
+  snapshot,
+  blocked,
+  onSwitchShift,
+  onPageEvents,
+  onCloseShift,
+  onOpenNextShift,
+  onExportShift,
+  onInviteMember,
+  onRevokeMember,
+}: ShiftOperationsPanelProps) {
+  const shiftId = snapshot.shiftId ?? 'SHIFT#1'
+  const shiftStatus = snapshot.shiftStatus ?? 'open'
+  const isClosed = shiftStatus === 'closed'
+  const itemTotalsEntries = Object.entries(snapshot.itemTotals ?? {})
+  const expectedYard = itemTotalsEntries.reduce((sum, [, row]) => sum + (row?.available ?? 0), 0)
+  const [physicalCount, setPhysicalCount] = useState(String(expectedYard))
+  const [closeReason, setCloseReason] = useState('')
+  const [nextShiftInput, setNextShiftInput] = useState('SHIFT#2')
+  const [nextShiftLabel, setNextShiftLabel] = useState('Shift 2 · Evening')
+  const [memberId, setMemberId] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [memberRole, setMemberRole] = useState<'Coordinator' | 'Volunteer' | 'ShelterManager'>('Volunteer')
+  const [shelterScope, setShelterScope] = useState('A,B')
+  const [exportStatus, setExportStatus] = useState<string | null>(null)
+  const [copiedJson, setCopiedJson] = useState(false)
+  const physicalInputId = useId()
+  const memberInputId = useId()
+
+  useEffect(() => {
+    setPhysicalCount(String(expectedYard))
+  }, [expectedYard, shiftId])
+
+  const members: OrgMemberSummary[] = snapshot.members ?? []
+  const pagination = snapshot.eventPagination
+  const pageEvents = snapshot.paginatedEvents ?? []
+  const monitoring = snapshot.monitoring
+  const knownShifts = Array.from(
+    new Set(['SHIFT#1', snapshot.carryForwardFromShiftId, shiftId].filter((v): v is string => Boolean(v))),
+  )
+
+  function handleCloseShift(e: FormEvent) {
+    e.preventDefault()
+    if (!onCloseShift || blocked || isClosed) return
+    const parsed = Math.max(0, Math.round(Number(physicalCount) || 0))
+    onCloseShift(parsed, closeReason.trim() || undefined)
+  }
+
+  function handleInvite(e: FormEvent) {
+    e.preventDefault()
+    if (!onInviteMember || blocked) return
+    const cleanId = memberId.trim()
+    const cleanName = displayName.trim()
+    if (!cleanId || !cleanName) return
+    const assignedShelterIds = shelterScope
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean)
+    onInviteMember({ memberId: cleanId, displayName: cleanName, memberRole, assignedShelterIds })
+    setMemberId('')
+    setDisplayName('')
+  }
+
+  async function handleExportCsv() {
+    if (!onExportShift) return
+    const res = await onExportShift()
+    if (!res?.ok) {
+      setExportStatus(res?.message || 'Export blocked')
+      return
+    }
+    const blob = new Blob([res.csv], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `raahat-${shiftId.replace(/[^a-zA-Z0-9_-]+/g, '_')}.csv`
+    a.click()
+    URL.revokeObjectURL(url)
+    setExportStatus('CSV downloaded')
+  }
+
+  async function handleCopyJson() {
+    if (!onExportShift) return
+    const res = await onExportShift()
+    if (!res?.ok) {
+      setExportStatus(res?.message || 'Export blocked')
+      return
+    }
+    await navigator.clipboard?.writeText(res.json)
+    setCopiedJson(true)
+    setExportStatus('Shift JSON copied')
+    setTimeout(() => setCopiedJson(false), 1800)
+  }
+
+  return (
+    <section
+      aria-label="Shift operations and multi-lot ledger"
+      className="card-tactile rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
+        <div>
+          <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--ink-tertiary)]">
+            {snapshot.orgId ?? 'ORG#DEFAULT'} · {shiftId}
+            {snapshot.carryForwardFromShiftId ? ` · From ${snapshot.carryForwardFromShiftId}` : ''}
+          </p>
+          <h3 className="text-[15px] font-semibold text-[var(--ink-primary)]">
+            {snapshot.shiftLabel ?? 'Shift Operations & Closeout'}
+          </h3>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {knownShifts.map(id => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => onSwitchShift?.(id)}
+              className={`type-mono rounded-[6px] border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                id === shiftId
+                  ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                  : 'border-[var(--border)] bg-[var(--surface-soft)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              {id}
+            </button>
+          ))}
+          <span
+            className={`type-mono rounded-full px-2.5 py-0.5 text-[11px] font-semibold uppercase ${
+              isClosed
+                ? 'bg-[var(--tint-amber)] text-[var(--status-amber-ink)]'
+                : 'bg-[var(--tint-mint)] text-[var(--status-mint-ink)]'
+            }`}
+          >
+            {shiftStatus}
+          </span>
+        </div>
+      </div>
+
+      {itemTotalsEntries.length > 0 && (
+        <div className="mt-3 overflow-x-auto rounded-[var(--radius-sm)] border border-[var(--border)]">
+          <table className="w-full text-left text-[12px]">
+            <thead className="bg-[var(--surface-soft)] text-[11px] text-[var(--ink-tertiary)]">
+              <tr>
+                <th className="px-2.5 py-1.5 font-semibold">Item (never mixed)</th>
+                <th className="tabular-nums px-2 py-1.5 font-semibold">Yard</th>
+                <th className="tabular-nums px-2 py-1.5 font-semibold">Held/Transit</th>
+                <th className="tabular-nums px-2 py-1.5 font-semibold">Delivered</th>
+                <th className="tabular-nums px-2 py-1.5 font-semibold">Damaged/Missing</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)]">
+              {itemTotalsEntries.map(([itemKey, row]) => {
+                if (!row) return null
+                return (
+                  <tr key={itemKey} className="text-[var(--ink-primary)]">
+                    <td className="px-2.5 py-1.5 font-medium">{itemShortLabel(itemKey as Item)}</td>
+                    <td className="tabular-nums px-2 py-1.5">{row.available}</td>
+                    <td className="tabular-nums px-2 py-1.5">
+                      {row.reserved + row.inTransit + row.returnPending}
+                    </td>
+                    <td className="tabular-nums px-2 py-1.5">{row.delivered}</td>
+                    <td className="tabular-nums px-2 py-1.5">
+                      {row.damaged + row.missing + row.disputed}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {monitoring && (
+        <div className="mt-3 flex flex-wrap gap-2 text-[11px] text-[var(--ink-secondary)]">
+          <span className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface-soft)] px-2 py-1">
+            Stuck returns: <strong className="tabular-nums">{monitoring.stuckReturnsCount}</strong>
+          </span>
+          <span className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface-soft)] px-2 py-1">
+            Open exceptions: <strong className="tabular-nums">{monitoring.openExceptionsCount}</strong>
+          </span>
+          <span className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface-soft)] px-2 py-1">
+            Overdue unack: <strong className="tabular-nums">{monitoring.unacknowledgedOverdueCount}</strong>
+          </span>
+          {monitoring.compactReceiptsEnabled && (
+            <span className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--tint-mint)] px-2 py-1 text-[var(--status-mint-ink)]">
+              Compact receipts ON
+            </span>
+          )}
+        </div>
+      )}
+
+      <div className="mt-3 grid gap-3 lg:grid-cols-2">
+        <div className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+          <div className="flex items-center justify-between gap-2">
+            <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
+              Event history
+              {pagination ? ` (${pagination.totalEvents} total)` : ''}
+            </p>
+            {pagination && onPageEvents && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={pagination.offset <= 0}
+                  onClick={() => onPageEvents(Math.max(0, pagination.offset - pagination.pageSize))}
+                  className="type-mono rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] disabled:opacity-40"
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  disabled={!pagination.hasMore || pagination.nextOffset === null}
+                  onClick={() => pagination.nextOffset !== null && onPageEvents(pagination.nextOffset)}
+                  className="type-mono rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 text-[11px] disabled:opacity-40"
+                >
+                  Next
+                </button>
+              </div>
+            )}
+          </div>
+          <ul className="mt-2 space-y-1 text-[12px] text-[var(--ink-secondary)]">
+            {pageEvents.slice(-5).map((ev, idx) => (
+              <li key={`${ev.at}-${idx}`} className="flex items-center justify-between gap-2">
+                <span className="truncate text-[var(--ink-primary)]">{ev.label}</span>
+                <span className="type-mono shrink-0 text-[10px] text-[var(--ink-tertiary)]">{ev.actor}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+
+        <div className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+          <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
+            Physical closeout & export
+          </p>
+          {snapshot.physicalAudit && (
+            <p className="mt-1 text-[12px] text-[var(--ink-secondary)]">
+              Closed audit: expected <strong className="tabular-nums">{snapshot.physicalAudit.expectedYardUnits}</strong> ·
+              counted <strong className="tabular-nums">{snapshot.physicalAudit.observedPhysicalUnits}</strong> ·
+              variance <strong className="tabular-nums">{snapshot.physicalAudit.variance}</strong>
+            </p>
+          )}
+          <form onSubmit={handleCloseShift} className="mt-2 flex flex-wrap items-end gap-2">
+            <div>
+              <label htmlFor={physicalInputId} className="block text-[11px] text-[var(--ink-secondary)]">
+                Physical yard units
+              </label>
+              <input
+                id={physicalInputId}
+                type="number"
+                min={0}
+                value={physicalCount}
+                onChange={e => setPhysicalCount(e.target.value)}
+                disabled={blocked || isClosed}
+                className="tabular-nums mt-0.5 w-24 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+              />
+            </div>
+            <input
+              type="text"
+              placeholder="Closeout note (optional)"
+              value={closeReason}
+              onChange={e => setCloseReason(e.target.value)}
+              disabled={blocked || isClosed}
+              className="min-w-[140px] flex-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+            />
+            <MagneticButton
+              type="submit"
+              variant="secondary"
+              disabled={blocked || isClosed || !onCloseShift}
+              className="!px-3 !py-1 !text-[12px]"
+            >
+              {isClosed ? 'Shift closed' : 'Close shift'}
+            </MagneticButton>
+          </form>
+
+          {isClosed && onOpenNextShift && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2.5">
+              <input
+                type="text"
+                value={nextShiftInput}
+                onChange={e => setNextShiftInput(e.target.value)}
+                aria-label="Next shift ID"
+                className="type-mono w-24 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px]"
+              />
+              <input
+                type="text"
+                value={nextShiftLabel}
+                onChange={e => setNextShiftLabel(e.target.value)}
+                aria-label="Next shift label"
+                className="min-w-[130px] flex-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px]"
+              />
+              <MagneticButton
+                type="button"
+                variant="primary"
+                disabled={blocked}
+                onClick={() => onOpenNextShift(nextShiftInput.trim() || undefined, nextShiftLabel.trim() || undefined)}
+                className="!px-3 !py-1 !text-[11px]"
+              >
+                Open next shift
+              </MagneticButton>
+            </div>
+          )}
+
+          {onExportShift && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleExportCsv()}
+                className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)]"
+              >
+                Export shift CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyJson()}
+                className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)]"
+              >
+                {copiedJson ? 'Copied JSON' : 'Copy backup JSON'}
+              </button>
+              {exportStatus && <span className="text-[11px] text-[var(--ink-secondary)]">{exportStatus}</span>}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {onInviteMember && (
+        <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+          <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
+            Scoped members ({members.length} active/invited) · Name + ID only (no personal phone/email)
+          </p>
+          <form onSubmit={handleInvite} className="mt-2 grid gap-2 sm:grid-cols-5">
+            <input
+              id={memberInputId}
+              type="text"
+              placeholder="Member ID (e.g. meera)"
+              value={memberId}
+              onChange={e => setMemberId(e.target.value)}
+              disabled={blocked}
+              className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+            />
+            <input
+              type="text"
+              placeholder="Display name"
+              value={displayName}
+              onChange={e => setDisplayName(e.target.value)}
+              disabled={blocked}
+              className="rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+            />
+            <select
+              value={memberRole}
+              onChange={e => setMemberRole(e.target.value as 'Coordinator' | 'Volunteer' | 'ShelterManager')}
+              disabled={blocked}
+              className="rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+            >
+              <option value="Volunteer">Volunteer</option>
+              <option value="ShelterManager">ShelterManager</option>
+              <option value="Coordinator">Coordinator</option>
+            </select>
+            <input
+              type="text"
+              placeholder="Shelters: A,B"
+              value={shelterScope}
+              onChange={e => setShelterScope(e.target.value)}
+              disabled={blocked}
+              className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+            />
+            <MagneticButton type="submit" variant="secondary" disabled={blocked} className="!px-3 !py-1 !text-[12px]">
+              Invite
+            </MagneticButton>
+          </form>
+          {members.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {members.map(m => (
+                <div
+                  key={m.memberId}
+                  className="flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-0.5 text-[11px]"
+                >
+                  <span className="font-medium text-[var(--ink-primary)]">{m.displayName}</span>
+                  <span className="type-mono text-[10px] text-[var(--ink-tertiary)]">
+                    {m.role} · {m.status}
+                  </span>
+                  {onRevokeMember && m.status !== 'revoked' && (
+                    <button
+                      type="button"
+                      disabled={blocked}
+                      onClick={() => onRevokeMember(m.memberId)}
+                      className="text-[10px] font-semibold text-[var(--danger-ink)] hover:underline disabled:opacity-40"
+                    >
+                      Revoke
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </section>

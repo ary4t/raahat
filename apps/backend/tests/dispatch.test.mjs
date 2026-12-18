@@ -22,12 +22,16 @@ function memoryTable(items = new Map()) {
     }
     assert.ok(command instanceof TransactWriteCommand)
     const writes = command.input.TransactItems.map(entry => entry.Put)
-    assert.equal(writes.length, 2)
+    assert.ok(writes.length === 1 || writes.length === 2)
     const [ledgerWrite, receiptWrite] = writes
-    assert.equal(ledgerWrite.Item.pk, 'RUN#BR-001')
-    assert.ok(receiptWrite.Item.pk.startsWith('COMMAND#'))
+    assert.ok(ledgerWrite.Item.pk.startsWith('RUN#'))
     const { pk, ...ledger } = ledgerWrite.Item
-    assert.deepEqual(receiptWrite.Item.run, ledger)
+    if (receiptWrite) {
+      assert.ok(receiptWrite.Item.pk.startsWith('COMMAND#'))
+      assert.equal(receiptWrite.Item.run, undefined)
+      assert.equal(receiptWrite.Item.resultingVersion, ledger.version)
+      assert.ok(receiptWrite.Item.expiresAt > Math.floor(Date.now() / 1000))
+    }
     const expected = ledgerWrite.ExpressionAttributeValues?.[':expected']
     if (claimGate && claimGate.version === expected) {
       claimGate.arrivals++
@@ -37,6 +41,7 @@ function memoryTable(items = new Map()) {
     for (const write of writes) {
       const current = items.get(write.Item.pk)
       if (write.ConditionExpression === 'attribute_not_exists(pk)' && !current) continue
+      if (write.ConditionExpression === 'attribute_not_exists(pk) OR #version = :expected' && (!current || current?.version === expected)) continue
       if (write.ConditionExpression === '#version = :expected' && current?.version === expected) continue
       throw new Error('TransactionCanceledException')
     }
@@ -1152,4 +1157,201 @@ test('M9C excludes closed shelters with reason, protects pickup notes, deduplica
   const snapResolved = await read(coordinator)
   assert.equal(snapResolved.missingTotal, 3)
   assert.equal(snapResolved.damagedTotal, 0)
+})
+
+test('M10A supports event 101+, pagination, multi-lot and multi-item requests without cross-item mixing, shift closeout carry-forward, org isolation, and backup restore', { timeout: 5000 }, async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { read, event } = client()
+
+  // 1. Multi-lot at one yard + independent blankets & child jackets + item-specific damage at Shelter A
+  const regBlankets = event(coordinator, 'registerLot', 0, 'BR-001', 'A')
+  regBlankets.arguments.item = 'BLANKET'
+  regBlankets.arguments.quantity = 20
+  regBlankets.arguments.lotId = 'BR-001'
+  assert.equal((await runCommand(regBlankets)).code, 'OK')
+
+  const regBlankets2 = event(coordinator, 'registerLot', 1, 'BR-001', 'A')
+  regBlankets2.arguments.item = 'BLANKET'
+  regBlankets2.arguments.quantity = 10
+  regBlankets2.arguments.lotId = 'BR-001-LOT-2'
+  assert.equal((await runCommand(regBlankets2)).code, 'OK')
+
+  const regJackets = event(coordinator, 'registerLot', 2, 'BR-001', 'A')
+  regJackets.arguments.item = 'JACKET:CHILD:S'
+  regJackets.arguments.quantity = 12
+  regJackets.arguments.lotId = 'BR-001-LOT-3'
+  assert.equal((await runCommand(regJackets)).code, 'OK')
+
+  // Shelter A opens BOTH blankets (20) AND child jackets (12) requests independently
+  const reqBlanketA = event(managerA, 'request', 3, 'BR-001', 'A')
+  reqBlanketA.arguments.item = 'BLANKET'
+  reqBlanketA.arguments.quantity = 20
+  assert.equal((await runCommand(reqBlanketA)).code, 'OK')
+
+  const reqJacketA = event(managerA, 'request', 4, 'BR-001', 'A')
+  reqJacketA.arguments.item = 'JACKET:CHILD:S'
+  reqJacketA.arguments.quantity = 12
+  assert.equal((await runCommand(reqJacketA)).code, 'OK')
+
+  // Claim, pickup, and deliver blankets on BR-001 -> child jackets still unmet (12 needed), never mixed!
+  for (const cmd of [
+    event(volunteer1, 'claim', 5, 'BR-001', 'A'),
+    event(volunteer1, 'pickup', 6, 'BR-001', 'A'),
+    event(managerA, 'receive', 7, 'BR-001', 'A'),
+  ]) assert.equal((await runCommand(cmd)).code, 'OK')
+
+  const snapAfterBlankets = await read(coordinator)
+  assert.equal(snapAfterBlankets.itemTotals.BLANKET.delivered, 20)
+  assert.equal(snapAfterBlankets.itemTotals.BLANKET.available, 10)
+  assert.equal(snapAfterBlankets.itemTotals['JACKET:CHILD:S'].available, 12)
+  assert.equal(snapAfterBlankets.reconciliation.shelterNeeds.find(n => n.shelterId === 'A' && n.item === 'BLANKET').needed, 0)
+  assert.equal(snapAfterBlankets.reconciliation.shelterNeeds.find(n => n.shelterId === 'A' && n.item === 'JACKET:CHILD:S').needed, 12)
+
+  // 2. Named member scoping & revoked member protection + contact data minimization
+  const badInvite = event(coordinator, 'inviteMember', 8)
+  badInvite.arguments.memberId = 'partner-c'
+  badInvite.arguments.displayName = 'rita@example.org'
+  badInvite.arguments.memberRole = 'ShelterManager'
+  badInvite.arguments.assignedShelterIds = ['B']
+  assert.equal((await runCommand(badInvite)).code, 'INVALID_INPUT')
+
+  const goodInvite = event(coordinator, 'inviteMember', 8)
+  goodInvite.arguments.memberId = 'partner-b'
+  goodInvite.arguments.displayName = 'Asha B.'
+  goodInvite.arguments.memberRole = 'ShelterManager'
+  goodInvite.arguments.assignedShelterIds = ['B']
+  assert.equal((await runCommand(goodInvite)).code, 'OK')
+
+  // Invited partner-b can open Shelter B request WITHOUT Cognito group ShelterManagerB, and only sees Shelter B
+  const partnerIdentity = { sub: 'partner-b', groups: ['Volunteer'] }
+  const reqB = event(partnerIdentity, 'request', 9, 'BR-001', 'B')
+  reqB.arguments.item = 'BLANKET'
+  reqB.arguments.quantity = 15
+  assert.equal((await runCommand(reqB)).code, 'OK')
+  const partnerView = await read(partnerIdentity)
+  assert.deepEqual(partnerView.shelters.map(s => s.id), ['B'])
+
+  // 3. Exceed 100 events (event 101+ succeeds) & verify event pagination
+  let ver = 10
+  for (let i = 0; i < 96; i += 1) {
+    const rev = event(managerA, 'reviseRequest', ver, 'BR-001', 'A', 20 + (i % 2 === 0 ? 1 : 0))
+    rev.arguments.item = 'BLANKET'
+    const res = await runCommand(rev)
+    assert.equal(res.code, 'OK')
+    ver += 1
+  }
+  const page1Res = await getRun({ identity: coordinator, arguments: { eventOffset: 0, eventLimit: 50 } })
+  const page1 = JSON.parse(page1Res.snapshot)
+  assert.ok(page1.eventPagination.totalEvents > 100, `Expected > 100 events, got ${page1.eventPagination.totalEvents}`)
+  assert.equal(page1.eventPagination.hasMore, true)
+  assert.equal(page1.paginatedEvents.length, 50)
+
+  // 4. Close Shift 1 with physical audit -> export closeout -> open Shift 2 -> yesterday's delivered 20 BLANKET do NOT satisfy Shift 2!
+  const closeCmd = event(coordinator, 'closeShift', ver)
+  closeCmd.arguments.physicalCount = 22 // 10 blankets + 12 child jackets
+  closeCmd.arguments.reason = 'Midnight physical tally matches ledger'
+  assert.equal((await runCommand(closeCmd)).code, 'OK')
+
+  const exportedShift1 = await handler({
+    identity: coordinator,
+    info: { fieldName: 'exportShift' },
+    arguments: { shiftId: 'SHIFT#1' },
+  })
+  assert.equal(exportedShift1.ok, true)
+  assert.match(exportedShift1.csv, /shelterNeed,B,BLANKET/)
+
+  const openNextCmd = event(coordinator, 'openNextShift', ver + 1)
+  openNextCmd.arguments.nextShiftId = 'SHIFT#2'
+  openNextCmd.arguments.shiftLabel = 'Night Shift 2'
+  const nextShiftRes = await runCommand(openNextCmd)
+  assert.equal(nextShiftRes.code, 'OK')
+  const shift2 = JSON.parse(nextShiftRes.snapshot)
+  assert.equal(shift2.shiftId, 'SHIFT#2')
+  // Yesterday's delivered 20 blankets at A did NOT carry into Shift 2, while unmet 15 at B and 12 jackets at A did carry!
+  assert.equal(shift2.reconciliation.shelterNeeds.find(n => n.shelterId === 'B' && n.item === 'BLANKET').needed, 15)
+  assert.equal(shift2.reconciliation.shelterNeeds.find(n => n.shelterId === 'A' && n.item === 'JACKET:CHILD:S').needed, 12)
+  assert.equal(shift2.reconciliation.shelterNeeds.find(n => n.shelterId === 'A' && n.item === 'BLANKET'), undefined)
+
+  // Shelter A places a repeat request for 10 blankets on Shift 2; only Shift 2 donations (BR-001-LOT-2 = 10) satisfy it!
+  const repeatReqA = event(managerA, 'request', 0, 'BR-001', 'A')
+  repeatReqA.arguments.shiftId = 'SHIFT#2'
+  repeatReqA.arguments.item = 'BLANKET'
+  repeatReqA.arguments.quantity = 10
+  assert.equal((await runCommand(repeatReqA)).code, 'OK')
+  const s2Snap = JSON.parse((await getRun({ identity: coordinator, arguments: { shiftId: 'SHIFT#2' } })).snapshot)
+  assert.equal(s2Snap.reconciliation.shelterNeeds.find(n => n.shelterId === 'A' && n.item === 'BLANKET').received, 0)
+  assert.equal(s2Snap.reconciliation.shelterNeeds.find(n => n.shelterId === 'A' && n.item === 'BLANKET').needed, 10)
+
+  // 5. Organization isolation: ORG#ALPHA & ORG#BETA both use bundle label 'BR-001' without seeing each other's records
+  const alphaInvite = {
+    version: 0,
+    orgId: 'ORG#ALPHA',
+    shiftId: 'SHIFT#1',
+    bundles: {},
+    requests: {},
+    members: {
+      'alpha-coord': {
+        memberId: 'alpha-coord',
+        displayName: 'Alpha Coord',
+        orgId: 'ORG#ALPHA',
+        role: 'Coordinator',
+        assignedHubIds: [],
+        assignedShelterIds: [],
+        status: 'active',
+        invitedAt: at,
+        invitedBy: 'system',
+      },
+    },
+    events: [],
+  }
+  const betaLedger = {
+    ...alphaInvite,
+    orgId: 'ORG#BETA',
+    members: {
+      'beta-coord': {
+        ...alphaInvite.members['alpha-coord'],
+        memberId: 'beta-coord',
+        displayName: 'Beta Coord',
+        orgId: 'ORG#BETA',
+      },
+    },
+  }
+  table.items.set('RUN#ORG#ALPHA#SHIFT#1', alphaInvite)
+  table.items.set('RUN#ORG#BETA#SHIFT#1', betaLedger)
+
+  const alphaCoord = { sub: 'alpha-coord', groups: ['Coordinator'] }
+  const betaCoord = { sub: 'beta-coord', groups: ['Coordinator'] }
+
+  const regAlpha = event(alphaCoord, 'register', 0, 'BR-001', 'A')
+  regAlpha.arguments.orgId = 'ORG#ALPHA'
+  regAlpha.arguments.quantity = 14
+  assert.equal((await runCommand(regAlpha)).code, 'OK')
+
+  const regBeta = event(betaCoord, 'register', 0, 'BR-001', 'A')
+  regBeta.arguments.orgId = 'ORG#BETA'
+  regBeta.arguments.quantity = 9
+  assert.equal((await runCommand(regBeta)).code, 'OK')
+
+  const crossRead = await getRun({ identity: alphaCoord, arguments: { orgId: 'ORG#BETA', shiftId: 'SHIFT#1' } })
+  assert.equal(crossRead.code, 'FORBIDDEN')
+  const crossExport = await handler({
+    identity: alphaCoord,
+    info: { fieldName: 'exportShift' },
+    arguments: { orgId: 'ORG#BETA', shiftId: 'SHIFT#1' },
+  })
+  assert.equal(crossExport.code, 'FORBIDDEN')
+
+  // 6. Backup restore verification: restore ORG#ALPHA backup into verification shift and assert counts reconcile identically
+  const origAlpha = table.items.get('RUN#ORG#ALPHA#SHIFT#1')
+  const restoreRes = await handler({
+    identity: alphaCoord,
+    info: { fieldName: 'restoreShift' },
+    arguments: { orgId: 'ORG#ALPHA', shiftId: 'SHIFT#VERIFY', backupJson: JSON.stringify(origAlpha) },
+  })
+  assert.equal(restoreRes.ok, true)
+  const restoredSnap = JSON.parse(restoreRes.snapshot)
+  const origAlphaSnap = JSON.parse((await getRun({ identity: alphaCoord, arguments: { orgId: 'ORG#ALPHA', shiftId: 'SHIFT#1' } })).snapshot)
+  assert.deepEqual(restoredSnap.itemTotals, origAlphaSnap.itemTotals)
+  assert.deepEqual(restoredSnap.reconciliation, origAlphaSnap.reconciliation)
 })

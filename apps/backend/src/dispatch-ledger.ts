@@ -164,6 +164,31 @@ export interface DonorPledge {
   history: Array<{ at: string; label: string; count: number }>
 }
 
+export interface UnverifiedPhoneReport {
+  reportedAt: string
+  recordedBy: string
+  summary: string
+  bundleId?: BundleId | null
+  status: 'unverified-phone-report'
+}
+
+export interface ShiftHandoverRecord {
+  fromShiftId: string
+  outgoingCoordinator: string
+  incomingCoordinator: string | null
+  acceptedAt: string | null
+  status: 'pending-acceptance' | 'accepted' | 'escalated'
+  responsibleOwner: string
+  lastVerifiedHolder: string
+  lastContactAt: string | null
+  unresolvedCount: number
+  nextCheckAt: string
+  escalatedAt: string | null
+  supervisorOwner: string | null
+  unverifiedReports: UnverifiedPhoneReport[]
+  resolutionSummary: string | null
+}
+
 export interface CombinedStop {
   shelterId: ShelterId
   shelterName: string
@@ -198,6 +223,7 @@ export type CommandName =
   | 'registerLot' | 'inviteMember' | 'revokeMember' | 'closeShift' | 'openNextShift' | 'setPilotMode'
   | 'acceptCombinedPlan' | 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease'
   | 'pledgeDonation' | 'acceptPledgeIntake' | 'expirePledge'
+  | 'acceptShiftHandover' | 'escalateShiftHandover' | 'recordUnverifiedPhoneReport'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
@@ -306,6 +332,8 @@ export interface Ledger {
   members?: Record<string, OrgMember>
   dockLeases?: Record<string, DockLease>
   pledges?: Record<string, DonorPledge>
+  handover?: ShiftHandoverRecord
+  linkedResolution?: string
   events: Array<{ bundleId?: BundleId; shelterId?: ShelterId; event: ScopedEvents[number] }>
 }
 
@@ -342,6 +370,8 @@ function ledgerMeta(ledger: Ledger) {
     ...(ledger.members && Object.keys(ledger.members).length ? { members: ledger.members } : {}),
     ...(ledger.dockLeases && Object.keys(ledger.dockLeases).length ? { dockLeases: ledger.dockLeases } : {}),
     ...(ledger.pledges && Object.keys(ledger.pledges).length ? { pledges: ledger.pledges } : {}),
+    ...(ledger.handover ? { handover: ledger.handover } : {}),
+    ...(ledger.linkedResolution ? { linkedResolution: ledger.linkedResolution } : {}),
   }
 }
 
@@ -466,6 +496,9 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
     case 'setPilotMode':
     case 'acceptPledgeIntake':
     case 'expirePledge':
+    case 'acceptShiftHandover':
+    case 'escalateShiftHandover':
+    case 'recordUnverifiedPhoneReport':
     case 'updatePointInstructions': return hasEffectiveRole(caller, 'Coordinator', ledger)
     case 'pledgeDonation': return hasEffectiveRole(caller, 'Volunteer', ledger) || hasEffectiveRole(caller, 'Coordinator', ledger)
     case 'request':
@@ -1411,6 +1444,8 @@ export function dispatchSnapshot(
     members: authorized ? Object.values(ledger.members ?? {}) : [],
     pledges: visiblePledges,
     openAllocationByShelter,
+    handover: authorized ? (ledger.handover ?? null) : null,
+    linkedResolution: authorized ? (ledger.linkedResolution ?? ledger.handover?.resolutionSummary ?? null) : null,
     dockLeases: authorized ? Object.values(ledger.dockLeases ?? {}).filter(l => !isReservationExpired(l.expiresAt, nowIso)) : [],
     routes,
     reconciliation,
@@ -3009,6 +3044,35 @@ export function openNextShift(
     }
   }
 
+  const carriedUnresolved = Object.values(carriedBundles).filter(
+    (b): b is Bundle => Boolean(b && (b.status === 'reserved' || b.status === 'in transit' || b.status === 'return-pending')),
+  )
+  const unresolvedUnits = carriedUnresolved.reduce((sum, b) => sum + b.quantity, 0)
+  const outgoingCoord = closedLedger.physicalAudit?.verifiedBy ?? caller.sub
+  const latestContact = closedLedger.events.at(-1)?.event.at ?? at
+  const firstUnresolved = carriedUnresolved[0]
+  const lastVerifiedHolder = firstUnresolved?.owner
+    ? `Driver (${firstUnresolved.owner})`
+    : (firstUnresolved?.status === 'return-pending' ? 'Driver (return-pending)' : 'Yard')
+  const handoverRecord: ShiftHandoverRecord | undefined = unresolvedUnits > 0
+    ? {
+        fromShiftId: closedLedger.shiftId ?? DEFAULT_SHIFT_ID,
+        outgoingCoordinator: outgoingCoord,
+        incomingCoordinator: null,
+        acceptedAt: null,
+        status: 'pending-acceptance',
+        responsibleOwner: outgoingCoord,
+        lastVerifiedHolder,
+        lastContactAt: latestContact,
+        unresolvedCount: unresolvedUnits,
+        nextCheckAt: computeClaimExpiry(at, 15) ?? at,
+        escalatedAt: null,
+        supervisorOwner: null,
+        unverifiedReports: [],
+        resolutionSummary: null,
+      }
+    : undefined
+
   return {
     ok: true,
     ledger: {
@@ -3020,6 +3084,7 @@ export function openNextShift(
       ...(closedLedger.pilotMode ? { pilotMode: closedLedger.pilotMode } : {}),
       openedAt: at,
       carryForwardFromShiftId: closedLedger.shiftId ?? DEFAULT_SHIFT_ID,
+      ...(handoverRecord ? { handover: handoverRecord } : {}),
       bundles: carriedBundles,
       requests: carriedRequests,
       ...(Object.keys(carriedItemRequests).length ? { itemRequests: carriedItemRequests } : {}),
@@ -3039,11 +3104,44 @@ export function openNextShift(
   }
 }
 
+export function reconcileShiftFromEvents(ledger: Ledger) {
+  let available = 0
+  let reserved = 0
+  let inTransit = 0
+  let returnPending = 0
+  let delivered = 0
+  for (const { bundle } of activeBundles(ledger)) {
+    if (bundle.status === 'available') available += bundle.quantity
+    else if (bundle.status === 'reserved') reserved += bundle.quantity
+    else if (bundle.status === 'in transit') inTransit += bundle.quantity
+    else if (bundle.status === 'return-pending') returnPending += bundle.quantity
+    else if (bundle.status === 'delivered') delivered += bundle.quantity
+  }
+  const damaged = ledger.damagedTotal ?? 0
+  const missing = ledger.missingTotal ?? 0
+  const disputed = ledger.disputedTotal ?? 0
+  const eventCount = ledger.events.length
+  const totalAccounted = available + reserved + inTransit + returnPending + delivered + damaged + missing + disputed
+  return {
+    available,
+    reserved,
+    inTransit,
+    returnPending,
+    delivered,
+    damaged,
+    missing,
+    disputed,
+    eventCount,
+    totalAccounted,
+  }
+}
+
 export function exportShiftCloseout(ledger: Ledger, caller: Identity, nowIso = new Date().toISOString()) {
   if (!isCallerAuthorizedForOrg(caller, ledger)) {
     return reject('FORBIDDEN', 'Cross-organization export is denied.')
   }
   const snapshot = dispatchSnapshot(ledger, caller, nowIso)
+  const eventRebuiltTotals = reconcileShiftFromEvents(ledger)
   const redactRoleHolder = (holder: string) => {
     if (/Volunteer/i.test(holder)) return 'Assigned Volunteer (redacted)'
     if (/Shelter/i.test(holder)) return 'Shelter Team (redacted)'
@@ -3091,6 +3189,9 @@ export function exportShiftCloseout(ledger: Ledger, caller: Identity, nowIso = n
     version: snapshot.version,
     exportedAt: nowIso,
     physicalAudit: snapshot.physicalAudit,
+    handover: snapshot.handover,
+    linkedResolution: snapshot.linkedResolution,
+    eventRebuiltTotals,
     itemTotals: snapshot.itemTotals,
     damagedByItem: snapshot.damagedByItem,
     missingByItem: snapshot.missingByItem,
@@ -3629,6 +3730,154 @@ export function getDonorPledgeStatus(
   }
 }
 
+function refreshHandoverProgress(ledger: Ledger, at: string): Ledger {
+  if (!ledger.handover) return ledger
+  const unresolvedBundles = activeBundles(ledger).filter(
+    ({ bundle }) => bundle.status === 'reserved' || bundle.status === 'in transit' || bundle.status === 'return-pending',
+  )
+  const unresolvedCount = unresolvedBundles.reduce((sum, { bundle }) => sum + bundle.quantity, 0)
+  const resolutionSummary = unresolvedCount === 0
+    ? (ledger.handover.resolutionSummary
+      ?? `Resolved in ${ledger.shiftId ?? DEFAULT_SHIFT_ID} at ${at}: ${reconcileShiftFromEvents(ledger).delivered} delivered, ${ledger.damagedTotal ?? 0} damaged`)
+    : null
+  return {
+    ...ledger,
+    handover: {
+      ...ledger.handover,
+      unresolvedCount,
+      resolutionSummary,
+    },
+    ...(resolutionSummary ? { linkedResolution: resolutionSummary } : {}),
+  }
+}
+
+function acceptShiftHandover(ledger: Ledger, caller: Identity, at: string): Result {
+  if (!ledger.handover) {
+    return reject('INVALID_TRANSITION', 'This shift has no pending carry-forward handover record.')
+  }
+  if (ledger.handover.status === 'accepted') {
+    return reject('CONFLICT', `Shift handover already accepted by ${ledger.handover.incomingCoordinator}.`)
+  }
+  if (ledger.handover.status === 'escalated') {
+    return reject('CONFLICT', `Shift handover was escalated to supervisor ${ledger.handover.supervisorOwner}.`)
+  }
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      handover: {
+        ...ledger.handover,
+        status: 'accepted',
+        incomingCoordinator: caller.sub,
+        acceptedAt: at,
+        responsibleOwner: caller.sub,
+      },
+      events: [...ledger.events, {
+        event: {
+          actor: 'Coordinator',
+          label: `Incoming coordinator (${caller.sub}) accepted shift handover from ${ledger.handover.fromShiftId} (${ledger.handover.unresolvedCount} unresolved units)`,
+          at,
+        },
+      }],
+    },
+  }
+}
+
+function escalateShiftHandover(ledger: Ledger, caller: Identity, reason: string | null | undefined, at: string): Result {
+  if (!ledger.handover) {
+    return reject('INVALID_TRANSITION', 'No shift handover record exists to escalate.')
+  }
+  if (ledger.handover.escalatedAt) {
+    return reject('CONFLICT', 'Handover escalation already recorded once for this shift changeover.')
+  }
+  if (ledger.handover.status === 'accepted') {
+    return reject('CONFLICT', `Shift handover already accepted by ${ledger.handover.incomingCoordinator}.`)
+  }
+  const note = reason?.trim() || 'No incoming coordinator accepted handover; supervisor took over follow-up'
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      handover: {
+        ...ledger.handover,
+        status: 'escalated',
+        escalatedAt: at,
+        supervisorOwner: caller.sub,
+        responsibleOwner: caller.sub,
+      },
+      events: [...ledger.events, {
+        event: { actor: 'Coordinator', label: `Handover escalated once to supervisor (${caller.sub}): ${note}`, at },
+      }],
+    },
+  }
+}
+
+function recordUnverifiedPhoneReport(
+  ledger: Ledger,
+  caller: Identity,
+  bundleId: BundleId,
+  reason: string | null | undefined,
+  at: string,
+): Result {
+  const summary = (reason ?? '').trim()
+  if (summary.length < 4 || summary.length > 240) {
+    return reject('INVALID_INPUT', 'Enter a short summary of the phone call (4–240 characters).')
+  }
+  const baseHandover: ShiftHandoverRecord = ledger.handover ?? {
+    fromShiftId: ledger.carryForwardFromShiftId ?? ledger.shiftId ?? DEFAULT_SHIFT_ID,
+    outgoingCoordinator: caller.sub,
+    incomingCoordinator: caller.sub,
+    acceptedAt: at,
+    status: 'accepted',
+    responsibleOwner: caller.sub,
+    lastVerifiedHolder: 'Driver',
+    lastContactAt: at,
+    unresolvedCount: activeBundles(ledger)
+      .filter(({ bundle }) => bundle.status !== 'delivered' && bundle.status !== 'damaged')
+      .reduce((s, { bundle }) => s + bundle.quantity, 0),
+    nextCheckAt: computeClaimExpiry(at, 15) ?? at,
+    escalatedAt: null,
+    supervisorOwner: null,
+    unverifiedReports: [],
+    resolutionSummary: null,
+  }
+  const report: UnverifiedPhoneReport = {
+    reportedAt: at,
+    recordedBy: caller.sub,
+    summary,
+    bundleId,
+    status: 'unverified-phone-report',
+  }
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      handover: {
+        ...baseHandover,
+        lastContactAt: at,
+        unverifiedReports: [...baseHandover.unverifiedReports, report],
+      },
+      events: [...ledger.events, {
+        bundleId,
+        event: {
+          actor: 'Coordinator',
+          label: `Unverified phone report recorded (no inventory moved until physical check): ${summary}`,
+          at,
+        },
+      }],
+    },
+  }
+}
+
 export function applyCommand(
   ledger: Ledger,
   caller: Identity,
@@ -3643,11 +3892,15 @@ export function applyCommand(
 ): Result {
   const { bundleId, shelterId } = target
   if (!canCommand(caller, action, shelterId, ledger)) return reject('FORBIDDEN', 'This action requires the assigned demo role.')
+  const finishResult = (res: Result): Result => (res.ok ? { ...res, ledger: refreshHandoverProgress(res.ledger, at) } : res)
   if (action === 'openNextShift') return openNextShift(ledger, caller, extra?.shiftId, extra?.shiftLabel, at)
   if (action === 'setPilotMode') return setPilotMode(ledger, extra?.pilotMode, at)
   if (action === 'pledgeDonation') return pledgeDonation(ledger, caller, bundleId, shelterId, extra, at)
   if (action === 'acceptPledgeIntake') return acceptPledgeIntake(ledger, extra, at)
   if (action === 'expirePledge') return expirePledgeCmd(ledger, extra, at)
+  if (action === 'acceptShiftHandover') return acceptShiftHandover(ledger, caller, at)
+  if (action === 'escalateShiftHandover') return escalateShiftHandover(ledger, caller, extra?.reason, at)
+  if (action === 'recordUnverifiedPhoneReport') return recordUnverifiedPhoneReport(ledger, caller, bundleId, extra?.reason, at)
   if (ledger.shiftStatus === 'closed') {
     return reject('INVALID_TRANSITION', 'This shift is closed. Open a new shift before recording changes.')
   }
@@ -3688,7 +3941,7 @@ export function applyCommand(
   if (action === 'confirmRelay') return confirmRelay(ledger, target, at)
   if (action === 'refuseRelay') return refuseRelay(ledger, target, at)
   if (action === 'reportFailedHandoff') return reportFailedHandoff(ledger, caller, target, returnReason, at)
-  if (action === 'verifyReturn') return verifyReturn(ledger, target, returnedQuantity, at)
+  if (action === 'verifyReturn') return finishResult(verifyReturn(ledger, target, returnedQuantity, at))
 
   const bundle = ledger.bundles[bundleId]
   const requestOnly = action === 'request'
@@ -3896,10 +4149,8 @@ export function applyCommand(
         },
       }
     : ledger.itemRequests
-  return {
-    ok: true,
-    ledger: {
-      version: ledger.version + 1,
+  const nextLedgerState: Ledger = {
+    version: ledger.version + 1,
       bundles: savedBundle ? {
         ...ledger.bundles,
         [bundleId]: {
@@ -3947,6 +4198,6 @@ export function applyCommand(
         },
       } : {}),
       events: [...ledger.events, entry],
-    },
-  }
+    }
+  return finishResult({ ok: true, ledger: nextLedgerState })
 }

@@ -1477,6 +1477,9 @@ interface ShiftOperationsPanelProps {
     assignedShelterIds: string[]
   }) => void
   onRevokeMember?: (memberId: string) => void
+  onAcceptShiftHandover?: () => void
+  onEscalateShiftHandover?: (reason?: string) => void
+  onRecordPhoneReport?: (bundleId: string, summary: string) => void
 }
 
 export function ShiftOperationsPanel({
@@ -1490,6 +1493,9 @@ export function ShiftOperationsPanel({
   onSetPilotMode,
   onInviteMember,
   onRevokeMember,
+  onAcceptShiftHandover,
+  onEscalateShiftHandover,
+  onRecordPhoneReport,
 }: ShiftOperationsPanelProps) {
   const shiftId = snapshot.shiftId ?? 'SHIFT#1'
   const shiftStatus = snapshot.shiftStatus ?? 'open'
@@ -1507,6 +1513,7 @@ export function ShiftOperationsPanel({
   const [shelterScope, setShelterScope] = useState('A,B')
   const [exportStatus, setExportStatus] = useState<string | null>(null)
   const [copiedJson, setCopiedJson] = useState(false)
+  const [phoneSummary, setPhoneSummary] = useState('')
   const [rehearsalRows, setRehearsalRows] = useState(() => [
     { scenario: 'Normal delivery', order: 'Baseline -> Raahat', baselineSec: '', raahatSec: '', baselineMsgs: '', raahatMsgs: '', failedNote: '' },
     { scenario: 'Changed demand (20 -> 5)', order: 'Raahat -> Baseline', baselineSec: '', raahatSec: '', baselineMsgs: '', raahatMsgs: '', failedNote: '' },
@@ -2135,6 +2142,84 @@ export function ShiftOperationsPanel({
           </div>
         )}
       </div>
+
+      {snapshot.handover && (
+        <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--tint-amber)] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-primary)]">
+                M16 · Carry-forward shift handover ({snapshot.handover.fromShiftId} → {shiftId})
+              </p>
+              <p className="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
+                Status: <strong>{snapshot.handover.status}</strong> · Owner: <strong>{snapshot.handover.responsibleOwner}</strong> ·
+                Holder: <strong>{snapshot.handover.lastVerifiedHolder}</strong> · Unresolved: <strong className="tabular-nums">{snapshot.handover.unresolvedCount}</strong>
+              </p>
+              {snapshot.handover.resolutionSummary && (
+                <p className="mt-1 text-[11.5px] font-semibold text-[var(--status-mint-ink)]">
+                  Linked resolution: {snapshot.handover.resolutionSummary}
+                </p>
+              )}
+            </div>
+            {snapshot.canRegister && snapshot.handover.status === 'pending-acceptance' && (
+              <div className="flex flex-wrap gap-1.5">
+                {onAcceptShiftHandover && (
+                  <MagneticButton type="button" variant="primary" disabled={blocked} onClick={onAcceptShiftHandover} className="!px-3 !py-1 !text-[11px]">
+                    Accept handover
+                  </MagneticButton>
+                )}
+                {onEscalateShiftHandover && !snapshot.handover.escalatedAt && (
+                  <MagneticButton
+                    type="button"
+                    variant="secondary"
+                    disabled={blocked}
+                    onClick={() => onEscalateShiftHandover('No incoming response by check window')}
+                    className="!px-3 !py-1 !text-[11px]"
+                  >
+                    Escalate once
+                  </MagneticButton>
+                )}
+              </div>
+            )}
+          </div>
+          {snapshot.canRegister && onRecordPhoneReport && (
+            <form
+              onSubmit={e => {
+                e.preventDefault()
+                if (phoneSummary.trim().length >= 4) {
+                  onRecordPhoneReport('BR-001', phoneSummary.trim())
+                  setPhoneSummary('')
+                }
+              }}
+              className="mt-2 flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2"
+            >
+              <input
+                type="text"
+                placeholder="Log unverified phone report (no inventory moved)"
+                value={phoneSummary}
+                onChange={e => setPhoneSummary(e.target.value)}
+                disabled={blocked}
+                className="min-w-[210px] flex-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11.5px]"
+              />
+              <button
+                type="submit"
+                disabled={blocked || phoneSummary.trim().length < 4}
+                className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium disabled:opacity-40"
+              >
+                Save unverified call note
+              </button>
+            </form>
+          )}
+          {snapshot.handover.unverifiedReports.length > 0 && (
+            <ul className="mt-1.5 space-y-0.5 text-[11px] text-[var(--ink-secondary)]">
+              {snapshot.handover.unverifiedReports.map((rep, i) => (
+                <li key={`${rep.reportedAt}-${i}`}>
+                  [{rep.status}] {rep.summary} ({rep.recordedBy})
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
     </section>
   )
 }

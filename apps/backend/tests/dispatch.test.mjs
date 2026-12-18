@@ -63,7 +63,10 @@ function memoryTable(items = new Map()) {
 function client() {
   let commandCount = 0
   return {
-    read: async identity => JSON.parse((await getRun({ identity })).snapshot),
+    read: async (identity, orgId, shiftId) => JSON.parse((await getRun({
+      identity,
+      arguments: { ...(orgId ? { orgId } : {}), ...(shiftId ? { shiftId } : {}) },
+    })).snapshot),
     preview: (identity = volunteer1) => handler({
       identity, info: { fieldName: 'previewSplit' }, arguments: { bundleId: 'BR-001', shelterId: 'A' },
     }),
@@ -1821,4 +1824,106 @@ test('M15 links donor promise to partial yard intake, dispatch delivery, counts-
   expireCmd.arguments.pledgeId = 'PLG-M15-NOSHOW'
   assert.equal((await runCommand(expireCmd)).code, 'OK')
   assert.equal((await read(coordinator)).openAllocationByShelter['B:BLANKET'], 8)
+})
+
+test('M16 enforces explicit shift handover acceptance, unverified phone reports without moving inventory, late driver retry rejection, and cross-shift event rebuild', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { read, event } = client()
+
+  // Setup: SHIFT#1 closes while driver volunteer1 holds 15 blankets in transit for B (A already received 5)
+  const reg20 = event(coordinator, 'register', 0, 'BR-001', 'A')
+  reg20.arguments.item = 'BLANKET'
+  reg20.arguments.quantity = 20
+  assert.equal((await runCommand(reg20)).code, 'OK')
+  const reqA20 = event(managerA, 'request', 1, 'BR-001', 'A')
+  reqA20.arguments.item = 'BLANKET'
+  reqA20.arguments.quantity = 20
+  assert.equal((await runCommand(reqA20)).code, 'OK')
+  const reqB18 = event(managerB, 'request', 2, 'BR-001', 'B')
+  reqB18.arguments.item = 'BLANKET'
+  reqB18.arguments.quantity = 18
+  assert.equal((await runCommand(reqB18)).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'claim', 3, 'BR-001', 'A'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 4, 'BR-001', 'A'))).code, 'OK')
+  const revA5 = event(managerA, 'reviseRequest', 5, 'BR-001', 'A')
+  revA5.arguments.requestedTotal = 5
+  assert.equal((await runCommand(revA5)).code, 'OK')
+  const split = event(volunteer1, 'acceptSplit', 6, 'BR-001', 'A')
+  split.arguments.destinationShelterId = 'B'
+  assert.equal((await runCommand(split)).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'receive', 7, 'BR-001-A', 'A'))).code, 'OK')
+
+  // Close SHIFT#1 and open SHIFT#2 with 15 unresolved blankets carried forward on driver's dead phone
+  const close1 = event(coordinator, 'closeShift', 8, 'BR-001', 'A')
+  close1.arguments.physicalCount = 0
+  assert.equal((await runCommand(close1)).code, 'OK')
+
+  const open2 = event(coordinator, 'openNextShift', 9, 'BR-001', 'A')
+  open2.arguments.nextShiftId = 'SHIFT#2'
+  open2.arguments.shiftLabel = 'Night Shift 2'
+  assert.equal((await runCommand(open2)).code, 'OK')
+
+  const snap2Init = await read(coordinator, 'ORG#DEFAULT', 'SHIFT#2')
+  assert.equal(snap2Init.handover.status, 'pending-acceptance')
+  assert.equal(snap2Init.handover.responsibleOwner, coordinator.sub)
+  assert.equal(snap2Init.handover.unresolvedCount, 15)
+  assert.match(snap2Init.handover.lastVerifiedHolder, /Driver/)
+
+  // Recording an unverified phone report logs the call without moving any blankets out of driver's custody!
+  const callCmd = event(coordinator, 'recordUnverifiedPhoneReport', 0, 'BR-001-B', 'B')
+  callCmd.arguments.orgId = 'ORG#DEFAULT'
+  callCmd.arguments.shiftId = 'SHIFT#2'
+  callCmd.arguments.reason = 'Watchman called: driver near gate B, phone battery 1%'
+  const callRes = await runCommand(callCmd)
+  assert.equal(callRes.code, 'OK')
+  const afterCall = JSON.parse(callRes.snapshot)
+  assert.equal(afterCall.handover.unverifiedReports.length, 1)
+  assert.equal(afterCall.routes.find(r => r.deliveryBundleId === 'BR-001-B').state.bundle.status, 'in transit')
+  assert.equal(afterCall.routes.find(r => r.deliveryBundleId === 'BR-001-B').state.bundle.quantity, 15)
+
+  // Two incoming coordinators race to accept handover simultaneously at version 1 -> strictly ONE wins, second gets CONFLICT
+  const coord2 = { sub: 'coord-2', groups: ['Coordinator'] }
+  const accept1 = event(coord2, 'acceptShiftHandover', 1, 'BR-001', 'B')
+  accept1.arguments.orgId = 'ORG#DEFAULT'
+  accept1.arguments.shiftId = 'SHIFT#2'
+  const accept2Race = event(coordinator, 'acceptShiftHandover', 1, 'BR-001', 'B')
+  accept2Race.arguments.orgId = 'ORG#DEFAULT'
+  accept2Race.arguments.shiftId = 'SHIFT#2'
+
+  assert.equal((await runCommand(accept1)).code, 'OK')
+  assert.equal((await runCommand(accept2Race)).code, 'CONFLICT')
+
+  const afterAccept = await read(coord2, 'ORG#DEFAULT', 'SHIFT#2')
+  assert.equal(afterAccept.handover.status, 'accepted')
+  assert.equal(afterAccept.handover.responsibleOwner, 'coord-2')
+
+  // Shelter B confirms physical receipt of all 15 during SHIFT#2 -> resolves handover cleanly
+  const recv2 = event(managerB, 'receive', 2, 'BR-001-B', 'B')
+  recv2.arguments.orgId = 'ORG#DEFAULT'
+  recv2.arguments.shiftId = 'SHIFT#2'
+  const recv2Res = await runCommand(recv2)
+  assert.equal(recv2Res.code, 'OK')
+  const resolvedSnap2 = JSON.parse(recv2Res.snapshot)
+  assert.equal(resolvedSnap2.handover.unresolvedCount, 0)
+  assert.ok(resolvedSnap2.handover.resolutionSummary)
+
+  // Late driver reconnect retry CANNOT reopen a resolved trip
+  const lateDriverRetry = event(volunteer1, 'reportFailedHandoff', 1, 'BR-001-B', 'B')
+  lateDriverRetry.arguments.orgId = 'ORG#DEFAULT'
+  lateDriverRetry.arguments.shiftId = 'SHIFT#2'
+  lateDriverRetry.arguments.returnReason = 'Delayed offline retry'
+  const lateRes = await runCommand(lateDriverRetry)
+  assert.equal(lateRes.code, 'CONFLICT')
+
+  // Export reconciles 1:1 with eventRebuiltTotals
+  const export2 = await handler({
+    identity: coord2,
+    info: { fieldName: 'exportShift' },
+    arguments: { orgId: 'ORG#DEFAULT', shiftId: 'SHIFT#2' },
+  })
+  assert.equal(export2.ok, true)
+  const expPayload = JSON.parse(export2.json)
+  assert.equal(expPayload.eventRebuiltTotals.delivered, 15)
+  assert.equal(expPayload.linkedResolution, resolvedSnap2.handover.resolutionSummary)
 })

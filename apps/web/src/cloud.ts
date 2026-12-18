@@ -215,6 +215,23 @@ export interface Snapshot {
   members?: OrgMemberSummary[]
   pledges?: DonorPledgeSummary[]
   openAllocationByShelter?: Record<string, number>
+  handover?: {
+    fromShiftId: string
+    outgoingCoordinator: string
+    incomingCoordinator: string | null
+    acceptedAt: string | null
+    status: 'pending-acceptance' | 'accepted' | 'escalated'
+    responsibleOwner: string
+    lastVerifiedHolder: string
+    lastContactAt: string | null
+    unresolvedCount: number
+    nextCheckAt: string
+    escalatedAt: string | null
+    supervisorOwner: string | null
+    unverifiedReports: Array<{ reportedAt: string; recordedBy: string; summary: string; bundleId?: string | null; status: string }>
+    resolutionSummary: string | null
+  } | null
+  linkedResolution?: string | null
   dockLeases?: Array<{ slotId: string; holder: string; leasedAt: string; expiresAt: string }>
   eventPagination?: {
     totalEvents: number
@@ -352,6 +369,8 @@ export type CloudIntent = {
   | { action: 'pledgeDonation'; item?: Item; quantity: number; pledgeId?: string }
   | { action: 'acceptPledgeIntake'; pledgeId: string; acceptedQuantity: number; reason?: string }
   | { action: 'expirePledge'; pledgeId: string }
+  | { action: 'acceptShiftHandover' }
+  | { action: 'escalateShiftHandover' | 'recordUnverifiedPhoneReport'; reason?: string }
   | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'routeToBuffer' | 'escalateLateTransit' | 'requestDetourConfirm' | 'confirmDetour' }
   | { action: 'overridePriority'; reason?: string }
   | { action: 'expireReservation'; claimId?: string | null }

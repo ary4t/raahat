@@ -1,0 +1,764 @@
+import { useEffect, useMemo, useState } from 'react'
+import {
+  ArrowLeft,
+  ArrowRight,
+  Building2,
+  Calendar,
+  CheckCircle2,
+  Clock,
+  HeartHandshake,
+  MapPin,
+  Package,
+  ShieldCheck,
+  Truck,
+} from 'lucide-react'
+import { useAuth } from '../lib/auth.tsx'
+import {
+  clearDonationDraft,
+  loadDonationDraft,
+  saveDonationDraft,
+  type ContributionMethod,
+  type ItemCondition,
+} from '../lib/contributions.ts'
+import {
+  remainingOpenForRequirement,
+  usePlatform,
+  type PlatformCommitment,
+} from '../lib/platform-store.tsx'
+import {
+  NEARBY_COLLECTION_CENTRES,
+  SHELTER_SUMMARIES,
+  type NeedCategory,
+} from '../lib/public-data.ts'
+import { buildAuthRedirect, Link, ROUTES, useRouter } from '../lib/router.tsx'
+import { Button } from '../components/ui/Button.tsx'
+import { Card, CardBody, CardFooter, CardHeader } from '../components/ui/Card.tsx'
+import { HandoffQrBadge } from '../components/ui/HandoffQrBadge.tsx'
+import { ProgressBar } from '../components/ui/ProgressBar.tsx'
+import { StatusBadge } from '../components/ui/StatusBadge.tsx'
+
+const STEP_TITLES = [
+  'Quantity & condition',
+  'Contribution method',
+  'Date & time',
+  'Review & confirm',
+] as const
+
+const TIME_SLOTS = [
+  'Morning · 10:00 AM – 1:00 PM',
+  'Afternoon · 2:00 PM – 5:00 PM',
+  'Evening · 5:30 PM – 8:00 PM',
+] as const
+
+function getUpcomingDateOptions() {
+  const options: Array<{ value: string; label: string }> = []
+  const now = new Date()
+  for (let i = 0; i < 4; i++) {
+    const d = new Date(now)
+    d.setDate(now.getDate() + i)
+    const iso = d.toISOString().slice(0, 10)
+    const label =
+      i === 0
+        ? `Today (${d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })})`
+        : i === 1
+          ? `Tomorrow (${d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })})`
+          : d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })
+    options.push({ value: iso, label })
+  }
+  return options
+}
+
+export function DonatePage() {
+  const { status, user, onboardingProfile } = useAuth()
+  const { searchParams, navigate } = useRouter()
+  const { publicRequirements, createCommitment } = usePlatform()
+
+  const draft = useMemo(() => loadDonationDraft(), [])
+  const dateOptions = useMemo(() => getUpcomingDateOptions(), [])
+
+  const initialNeedId =
+    searchParams.get('need') ??
+    draft?.needId ??
+    publicRequirements.find(r => r.shelterId === searchParams.get('shelter'))?.id ??
+    publicRequirements[0]?.id ??
+    ''
+
+  const [selectedNeedId, setSelectedNeedId] = useState(initialNeedId)
+  const selectedNeed =
+    publicRequirements.find(r => r.id === selectedNeedId) ?? publicRequirements[0]
+  const shelter = selectedNeed ? SHELTER_SUMMARIES[selectedNeed.shelterId] : SHELTER_SUMMARIES['shelter-basera']
+  const remainingOpen = selectedNeed ? remainingOpenForRequirement(selectedNeed) : 0
+
+  const initialModeParam = searchParams.get('mode')
+  const initialGeneral = searchParams.get('general') === '1' || draft?.generalNgoDonation === true
+  const [generalNgoDonation, setGeneralNgoDonation] = useState<boolean>(initialGeneral)
+  const [generalCategory, setGeneralCategory] = useState<NeedCategory>('Blankets')
+  const [generalItemLabel, setGeneralItemLabel] = useState<string>('Clean winter blankets / clothes')
+
+  const [mode, setMode] = useState<'supplies' | 'delivery' | null>(() => {
+    if (initialModeParam === 'supplies' || initialModeParam === 'delivery') return initialModeParam
+    return draft?.mode ?? null
+  })
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(() => (draft?.step ? draft.step : 1))
+  const [snapshotVersion, setSnapshotVersion] = useState<number>(() => selectedNeed?.version ?? 1)
+  const [quantity, setQuantity] = useState<number>(() => {
+    const initial = draft?.quantity ?? Math.min(5, Math.max(1, remainingOpen))
+    return Math.max(1, Math.min(Math.max(1, remainingOpen), initial))
+  })
+  const [condition, setCondition] = useState<ItemCondition>(() => {
+    if (!generalNgoDonation && !shelter.acceptsUsedItems) return 'new_sealed'
+    return draft?.condition ?? 'new_sealed'
+  })
+  const [method, setMethod] = useState<ContributionMethod>(() => {
+    if (initialGeneral || !shelter.directDeliveryAvailable) return 'ngo'
+    return draft?.method ?? 'direct'
+  })
+
+  const partnerNgos = useMemo(() => {
+    if (generalNgoDonation) return NEARBY_COLLECTION_CENTRES
+    const matched = NEARBY_COLLECTION_CENTRES.filter(c => shelter.partnerNgos.some(p => p.id === c.id))
+    return matched.length > 0 ? matched : NEARBY_COLLECTION_CENTRES
+  }, [generalNgoDonation, shelter.partnerNgos])
+
+  const [selectedNgoId, setSelectedNgoId] = useState<string>(() => {
+    const fromParam = searchParams.get('ngo')
+    if (fromParam && partnerNgos.some(n => n.id === fromParam)) return fromParam
+    if (draft?.ngoId && partnerNgos.some(n => n.id === draft.ngoId)) return draft.ngoId
+    return partnerNgos[0].id
+  })
+  const [slotDate, setSlotDate] = useState<string>(() => draft?.slotDate || dateOptions[0].value)
+  const [slotTime, setSlotTime] = useState<string>(() => draft?.slotTime || TIME_SLOTS[0])
+  const [confirmed, setConfirmed] = useState<PlatformCommitment | null>(null)
+  const [error, setError] = useState('')
+  const isOffline = typeof navigator !== 'undefined' && !navigator.onLine
+
+  useEffect(() => {
+    if (selectedNeed) setSnapshotVersion(selectedNeed.version)
+  }, [selectedNeed?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!generalNgoDonation && !shelter.acceptsUsedItems && condition === 'gently_used_clean') {
+      setCondition('new_sealed')
+    }
+    if ((generalNgoDonation || !shelter.directDeliveryAvailable) && method === 'direct') {
+      setMethod('ngo')
+    }
+    if (!partnerNgos.some(n => n.id === selectedNgoId)) {
+      setSelectedNgoId(partnerNgos[0].id)
+    }
+  }, [generalNgoDonation, shelter, condition, method, partnerNgos, selectedNgoId])
+
+  useEffect(() => {
+    if (!generalNgoDonation) {
+      setQuantity(q => Math.max(1, Math.min(Math.max(1, remainingOpen), q)))
+    }
+  }, [generalNgoDonation, remainingOpen])
+
+  const selectedNgo = partnerNgos.find(n => n.id === selectedNgoId) ?? partnerNgos[0]
+  const activeDateLabel = dateOptions.find(d => d.value === slotDate)?.label ?? slotDate
+
+  const currentDonateUrl = generalNgoDonation
+    ? `${ROUTES.donate}?ngo=${encodeURIComponent(selectedNgo.id)}&general=1&mode=supplies`
+    : `${ROUTES.donate}?shelter=${encodeURIComponent(selectedNeed?.shelterId ?? shelter.id)}&need=${encodeURIComponent(selectedNeed?.id ?? '')}&mode=supplies`
+
+  const handleConfirm = () => {
+    setError('')
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setError('You appear to be offline. Reconnect to confirm your supply contribution safely.')
+      return
+    }
+    const maxAllowed = generalNgoDonation ? 200 : remainingOpen
+    if (!generalNgoDonation && remainingOpen <= 0) {
+      setError('This requirement has no remaining open quantity right now. Please select another open need.')
+      return
+    }
+    if (quantity < 1 || quantity > maxAllowed) {
+      setError(`Please select between 1 and ${maxAllowed} units.`)
+      return
+    }
+
+    if (status !== 'authenticated' || !user) {
+      saveDonationDraft({
+        shelterId: selectedNeed?.shelterId ?? shelter.id,
+        needId: selectedNeed?.id ?? '',
+        mode: 'supplies',
+        generalNgoDonation,
+        step: 4,
+        quantity,
+        condition,
+        method,
+        ngoId: selectedNgo.id,
+        slotDate,
+        slotTime,
+      })
+      navigate(buildAuthRedirect(ROUTES.login, currentDonateUrl))
+      return
+    }
+
+    const result = createCommitment({
+      userId: user.userId,
+      donorName: onboardingProfile?.fullName || user.email || 'Community donor',
+      needId: selectedNeed?.id ?? '',
+      expectedVersion: generalNgoDonation ? undefined : snapshotVersion,
+      isGeneralNgoDonation: generalNgoDonation,
+      category: generalNgoDonation ? generalCategory : (selectedNeed?.category ?? 'Blankets'),
+      itemTitle: generalNgoDonation
+        ? generalItemLabel.trim() || generalCategory
+        : (selectedNeed?.itemTitle ?? 'Relief supplies'),
+      quantity,
+      condition,
+      method,
+      destinationId: method === 'direct' ? shelter.id : selectedNgo.id,
+      slotDate: activeDateLabel,
+      slotTime,
+    })
+
+    if (!result.ok) {
+      setError(result.message)
+      if (selectedNeed) setSnapshotVersion(selectedNeed.version)
+      return
+    }
+
+    clearDonationDraft()
+    setConfirmed(result.data)
+  }
+
+  if (confirmed) {
+    return (
+      <div className="container-grid py-12">
+        <Card variant="elevated" padding="lg" className="mx-auto max-w-2xl">
+          <CardHeader>
+            <div className="flex items-center gap-3">
+              <span className="inline-flex h-11 w-11 items-center justify-center rounded-full bg-[var(--tint-mint)] text-[var(--accent-mint)]">
+                <CheckCircle2 className="h-6 w-6" />
+              </span>
+              <div>
+                <StatusBadge tone="pending">Promised stock recorded</StatusBadge>
+                <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">Contribution confirmed</h1>
+              </div>
+            </div>
+            <div className="rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-1.5 text-right">
+              <p className="text-[11px] uppercase tracking-wider text-[var(--ink-tertiary)]">Reference</p>
+              <p className="font-mono text-[15px] font-bold text-[var(--primary)]">{confirmed.referenceNumber}</p>
+            </div>
+          </CardHeader>
+
+          <CardBody className="space-y-4 text-[14.5px] text-[var(--ink-secondary)]">
+            <p>
+              You committed <strong className="text-[var(--ink-primary)]">{confirmed.quantity} × {confirmed.itemTitle}</strong>{' '}
+              for <strong className="text-[var(--ink-primary)]">{confirmed.shelterName}</strong>. This commitment is now
+              live as <strong>promised</strong> and will only count as <strong>received</strong> once{' '}
+              {confirmed.method === 'direct' ? confirmed.shelterName : confirmed.destinationName} physically confirms
+              handover.
+            </p>
+
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 space-y-2">
+              <p className="text-[13px] font-semibold text-[var(--ink-primary)]">Drop-off directions &amp; schedule</p>
+              <p className="inline-flex items-start gap-2 text-[13.5px]">
+                <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
+                <span>{confirmed.directions}</span>
+              </p>
+              <p className="inline-flex items-center gap-2 text-[13.5px]">
+                <Calendar className="h-4 w-4 shrink-0 text-[var(--primary)]" />
+                <span>
+                  {confirmed.slotDate} · {confirmed.slotTime}
+                </span>
+              </p>
+            </div>
+
+            <HandoffQrBadge
+              reference={confirmed.referenceNumber}
+              otp={confirmed.handoffOtp}
+              consumed={confirmed.otpConsumed}
+            />
+          </CardBody>
+
+          <CardFooter>
+            <Button to={ROUTES.explore} variant="secondary">
+              Explore more needs
+            </Button>
+            <Button to={ROUTES.volunteerDashboard} variant="primary" rightIcon={<ArrowRight className="h-4 w-4" />}>
+              Track in my dashboard
+            </Button>
+          </CardFooter>
+        </Card>
+      </div>
+    )
+  }
+
+  return (
+    <div className="container-grid py-10 sm:py-12">
+      <div className="mx-auto max-w-3xl">
+        <Link
+          to={`/shelters/${shelter.id}`}
+          className="inline-flex items-center gap-1.5 text-[14px] font-medium text-[var(--ink-secondary)] no-underline hover:text-[var(--ink-primary)]"
+        >
+          <ArrowLeft className="h-4 w-4" />
+          Back to {shelter.name}
+        </Link>
+
+        <div className="mt-4">
+          <p className="type-eyebrow text-[var(--ink-tertiary)]">Contribute · I can help</p>
+          <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">How would you like to help?</h1>
+        </div>
+
+        {mode === null && (
+          <div className="mt-7 grid gap-5 sm:grid-cols-2">
+            <Card variant="tinted" tint="sky" interactive className="flex flex-col justify-between">
+              <div>
+                <CardHeader>
+                  <span className="inline-flex h-11 w-11 items-center justify-center rounded-[var(--radius-md)] bg-[var(--surface-container-lowest)] text-[var(--primary)] shadow-[var(--shadow-card)]">
+                    <Package className="h-5.5 w-5.5" />
+                  </span>
+                  <StatusBadge tone="active">Have items</StatusBadge>
+                </CardHeader>
+                <CardBody>
+                  <h2 className="type-h3 text-[var(--ink-primary)]">Donate supplies</h2>
+                  <p className="mt-2 text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
+                    I have blankets, jackets, ration kits, or essentials to contribute directly to the shelter or via a
+                    nearby NGO hub.
+                  </p>
+                </CardBody>
+              </div>
+              <CardFooter>
+                <Button
+                  variant="primary"
+                  fullWidth
+                  onClick={() => {
+                    setMode('supplies')
+                    setStep(1)
+                  }}
+                  rightIcon={<ArrowRight className="h-4 w-4" />}
+                >
+                  Continue to donate supplies
+                </Button>
+              </CardFooter>
+            </Card>
+
+            <Card variant="tinted" tint="mint" interactive className="flex flex-col justify-between">
+              <div>
+                <CardHeader>
+                  <span className="inline-flex h-11 w-11 items-center justify-center rounded-[var(--radius-md)] bg-[var(--surface-container-lowest)] text-[var(--accent-mint)] shadow-[var(--shadow-card)]">
+                    <Truck className="h-5.5 w-5.5" />
+                  </span>
+                  <StatusBadge tone="verified">Transport</StatusBadge>
+                </CardHeader>
+                <CardBody>
+                  <h2 className="type-h3 text-[var(--ink-primary)]">Help with delivery</h2>
+                  <p className="mt-2 text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
+                    I can help pick up packed supplies from an NGO collection hub and deliver them to a verified shelter.
+                  </p>
+                </CardBody>
+              </div>
+              <CardFooter>
+                <Button
+                  to={
+                    status === 'authenticated'
+                      ? ROUTES.volunteerDashboard
+                      : buildAuthRedirect(ROUTES.login, ROUTES.volunteerDashboard)
+                  }
+                  variant="secondary"
+                  fullWidth
+                  rightIcon={<ArrowRight className="h-4 w-4" />}
+                >
+                  View delivery opportunities
+                </Button>
+              </CardFooter>
+            </Card>
+          </div>
+        )}
+
+        {mode === 'supplies' && (
+          <Card className="mt-6" padding="lg">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  if (step === 1) setMode(null)
+                  else setStep(prev => (prev - 1) as 1 | 2 | 3 | 4)
+                }}
+                className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                {step === 1 ? 'Change help type' : 'Previous step'}
+              </button>
+              <StatusBadge tone="active">
+                Step {step} of 4 · {STEP_TITLES[step - 1]}
+              </StatusBadge>
+            </div>
+
+            <ProgressBar className="mt-4" total={4} confirmed={step} />
+
+            {step === 1 && (
+              <div className="mt-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-4 py-3">
+                  <div>
+                    <p className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                      {generalNgoDonation
+                        ? `General donation to ${selectedNgo.name}`
+                        : `Direct support for ${shelter.name}`}
+                    </p>
+                    <p className="text-[12.5px] text-[var(--ink-secondary)]">
+                      {generalNgoDonation
+                        ? 'Held in NGO inventory until allocated to a matching shelter need.'
+                        : 'Targeted to a specific shelter requirement.'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setGeneralNgoDonation(prev => !prev)}
+                    className="rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+                  >
+                    {generalNgoDonation ? 'Switch to specific shelter' : 'Donate to NGO inventory instead'}
+                  </button>
+                </div>
+
+                {generalNgoDonation ? (
+                  <div className="space-y-4 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4">
+                    <label className="block text-[13.5px] font-medium text-[var(--ink-primary)]">
+                      Donation category accepted by {selectedNgo.name}
+                      <select
+                        value={generalCategory}
+                        onChange={e => setGeneralCategory(e.target.value as NeedCategory)}
+                        className="mt-1.5 w-full min-h-[42px] rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 text-[14px]"
+                      >
+                        {selectedNgo.acceptedCategories.map(cat => (
+                          <option key={cat} value={cat}>
+                            {cat}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="block text-[13.5px] font-medium text-[var(--ink-primary)]">
+                      What items are you contributing?
+                      <input
+                        type="text"
+                        value={generalItemLabel}
+                        onChange={e => setGeneralItemLabel(e.target.value)}
+                        placeholder="e.g. Clean woollen blankets & sweaters"
+                        className="mt-1.5 w-full min-h-[42px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-[14px]"
+                      />
+                    </label>
+                  </div>
+                ) : selectedNeed ? (
+                  <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-[12.5px] font-medium text-[var(--ink-tertiary)]">{shelter.name}</p>
+                        <h2 className="text-[18px] font-semibold text-[var(--ink-primary)]">{selectedNeed.itemTitle}</h2>
+                      </div>
+                      <span className="font-mono text-[13.5px] font-semibold text-[var(--primary)]">
+                        {remainingOpen} still needed
+                      </span>
+                    </div>
+
+                    <ProgressBar
+                      className="mt-3"
+                      total={selectedNeed.requested}
+                      confirmed={selectedNeed.received}
+                      promised={selectedNeed.promised + selectedNeed.reserved + selectedNeed.inTransit}
+                      showLegend
+                    />
+
+                    <label className="mt-3 block text-[12.5px] text-[var(--ink-secondary)]">
+                      Switch requirement
+                      <select
+                        value={selectedNeed.id}
+                        onChange={e => setSelectedNeedId(e.target.value)}
+                        className="mt-1 w-full min-h-[40px] rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 text-[13.5px] text-[var(--ink-primary)]"
+                      >
+                        {publicRequirements.map(req => (
+                          <option key={req.id} value={req.id}>
+                            {req.shelterName} — {req.itemTitle} ({remainingOpenForRequirement(req)} open)
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                ) : null}
+
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label htmlFor="donate-qty" className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                      How many units can you contribute?
+                    </label>
+                    {!generalNgoDonation && (
+                      <span className="text-[12.5px] text-[var(--ink-secondary)]">Max open: {remainingOpen}</span>
+                    )}
+                  </div>
+                  <div className="mt-2 flex items-center gap-3">
+                    <input
+                      id="donate-qty"
+                      type="number"
+                      min={1}
+                      max={generalNgoDonation ? 200 : Math.max(1, remainingOpen)}
+                      value={quantity}
+                      onChange={e => {
+                        const cap = generalNgoDonation ? 200 : Math.max(1, remainingOpen)
+                        setQuantity(Math.max(1, Math.min(cap, Number(e.target.value) || 1)))
+                      }}
+                      className="w-28 min-h-[44px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-container-low)] px-3 font-mono text-[16px] font-semibold text-[var(--ink-primary)]"
+                    />
+                    <span className="text-[13.5px] text-[var(--ink-secondary)]">
+                      {generalNgoDonation
+                        ? `Held in ${selectedNgo.name} inventory until matched to a shelter.`
+                        : `After your promise, ${Math.max(0, remainingOpen - quantity)} will remain open.`}
+                    </span>
+                  </div>
+                </div>
+
+                <div>
+                  <p className="text-[14px] font-semibold text-[var(--ink-primary)]">Item condition</p>
+                  <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      onClick={() => setCondition('new_sealed')}
+                      className={`rounded-[var(--radius-md)] border p-3.5 text-left transition-colors cursor-pointer ${
+                        condition === 'new_sealed'
+                          ? 'border-[var(--primary)] bg-[var(--primary-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)]'
+                      }`}
+                    >
+                      <p className="text-[14px] font-semibold text-[var(--ink-primary)]">New or sealed</p>
+                      <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">Unused items in clean packaging</p>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!generalNgoDonation && !shelter.acceptsUsedItems}
+                      onClick={() => setCondition('gently_used_clean')}
+                      className={`rounded-[var(--radius-md)] border p-3.5 text-left transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        condition === 'gently_used_clean'
+                          ? 'border-[var(--primary)] bg-[var(--primary-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)]'
+                      }`}
+                    >
+                      <p className="text-[14px] font-semibold text-[var(--ink-primary)]">Gently used &amp; clean</p>
+                      <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">
+                        {generalNgoDonation || shelter.acceptsUsedItems
+                          ? 'Freshly washed, intact zips & seams'
+                          : 'Not accepted for this item/shelter'}
+                      </p>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex justify-end border-t border-[var(--border-subtle)] pt-4">
+                  <Button
+                    variant="primary"
+                    disabled={!generalNgoDonation && remainingOpen <= 0}
+                    onClick={() => setStep(2)}
+                    rightIcon={<ArrowRight className="h-4 w-4" />}
+                  >
+                    Choose delivery method
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {step === 2 && (
+              <div className="mt-6 space-y-5">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    disabled={generalNgoDonation || !shelter.directDeliveryAvailable}
+                    onClick={() => setMethod('direct')}
+                    className={`rounded-[var(--radius-lg)] border p-5 text-left transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                      method === 'direct'
+                        ? 'border-[var(--primary)] bg-[var(--primary-soft)] ring-2 ring-[var(--primary)]/20'
+                        : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <Building2 className="h-5 w-5 text-[var(--primary)]" />
+                      <span className="font-mono text-[12px] text-[var(--ink-tertiary)]">
+                        ~{shelter.distanceKm.toFixed(1)} km
+                      </span>
+                    </div>
+                    <h2 className="mt-3 text-[16.5px] font-semibold text-[var(--ink-primary)]">
+                      Deliver directly to the shelter
+                    </h2>
+                    <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                      Bring supplies directly to {shelter.name}. Receiving hours: {shelter.directDeliveryHours}.
+                    </p>
+                    <p className="mt-2.5 text-[12px] font-medium text-[var(--primary)]">
+                      Responsibility: Shelter staff confirm physical receipt on arrival.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setMethod('ngo')}
+                    className={`rounded-[var(--radius-lg)] border p-5 text-left transition-all cursor-pointer ${
+                      method === 'ngo'
+                        ? 'border-[var(--primary)] bg-[var(--primary-soft)] ring-2 ring-[var(--primary)]/20'
+                        : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] hover:border-[var(--border-strong)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <HeartHandshake className="h-5 w-5 text-[var(--accent-mint)]" />
+                      <span className="font-mono text-[12px] text-[var(--ink-tertiary)]">
+                        ~{selectedNgo.distanceKm.toFixed(1)} km
+                      </span>
+                    </div>
+                    <h2 className="mt-3 text-[16.5px] font-semibold text-[var(--ink-primary)]">
+                      Drop off at a nearby NGO
+                    </h2>
+                    <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                      Drop off at an authorised collection centre ({selectedNgo.hours}).
+                    </p>
+                    <p className="mt-2.5 text-[12px] font-medium text-[var(--accent-mint)]">
+                      Responsibility: The NGO accepts custody and coordinates onward shelter delivery.
+                    </p>
+                  </button>
+                </div>
+
+                {method === 'ngo' && (
+                  <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4">
+                    <label className="block text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                      Select partner NGO collection centre
+                      <select
+                        value={selectedNgo.id}
+                        onChange={e => setSelectedNgoId(e.target.value)}
+                        className="mt-2 w-full min-h-[42px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-[14px] text-[var(--ink-primary)]"
+                      >
+                        {partnerNgos.map(ngo => (
+                          <option key={ngo.id} value={ngo.id}>
+                            {ngo.name} — {ngo.area} (~{ngo.distanceKm.toFixed(1)} km · {ngo.hours})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                )}
+
+                <div className="flex justify-end border-t border-[var(--border-subtle)] pt-4">
+                  <Button variant="primary" onClick={() => setStep(3)} rightIcon={<ArrowRight className="h-4 w-4" />}>
+                    Pick date &amp; time
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {step === 3 && (
+              <div className="mt-6 space-y-5">
+                <div>
+                  <p className="text-[14px] font-semibold text-[var(--ink-primary)]">Select preferred date</p>
+                  <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
+                    {dateOptions.map(opt => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setSlotDate(opt.value)}
+                        className={`flex min-h-[44px] items-center gap-2 rounded-[var(--radius-sm)] border px-3.5 text-[14px] font-medium cursor-pointer ${
+                          slotDate === opt.value
+                            ? 'border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--primary)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-primary)]'
+                        }`}
+                      >
+                        <Calendar className="h-4 w-4" />
+                        <span>{opt.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="text-[14px] font-semibold text-[var(--ink-primary)]">Select arrival time window</p>
+                  <div className="mt-2.5 space-y-2">
+                    {TIME_SLOTS.map(slot => (
+                      <button
+                        key={slot}
+                        type="button"
+                        onClick={() => setSlotTime(slot)}
+                        className={`flex w-full min-h-[44px] items-center gap-2.5 rounded-[var(--radius-sm)] border px-3.5 text-left text-[14px] font-medium cursor-pointer ${
+                          slotTime === slot
+                            ? 'border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--primary)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-primary)]'
+                        }`}
+                      >
+                        <Clock className="h-4 w-4" />
+                        <span>{slot}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex justify-end border-t border-[var(--border-subtle)] pt-4">
+                  <Button variant="primary" onClick={() => setStep(4)} rightIcon={<ArrowRight className="h-4 w-4" />}>
+                    Review summary
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {step === 4 && (
+              <div className="mt-6 space-y-5">
+                <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-5">
+                  <h2 className="type-h3 text-[var(--ink-primary)]">Contribution summary</h2>
+                  <dl className="mt-4 grid gap-3 text-[14px] sm:grid-cols-2">
+                    <div>
+                      <dt className="text-[12px] text-[var(--ink-tertiary)]">Item &amp; condition</dt>
+                      <dd className="font-semibold text-[var(--ink-primary)]">
+                        {quantity} × {generalNgoDonation ? generalItemLabel || generalCategory : selectedNeed?.itemTitle} (
+                        {condition === 'new_sealed' ? 'New / sealed' : 'Gently used & clean'})
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[12px] text-[var(--ink-tertiary)]">
+                        {generalNgoDonation ? 'Inventory allocation' : 'Beneficiary shelter'}
+                      </dt>
+                      <dd className="font-semibold text-[var(--ink-primary)]">
+                        {generalNgoDonation ? `${selectedNgo.name} (General Inventory)` : shelter.name}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[12px] text-[var(--ink-tertiary)]">Delivery method</dt>
+                      <dd className="font-semibold text-[var(--ink-primary)]">
+                        {method === 'direct'
+                          ? 'Direct delivery to shelter'
+                          : `Drop off at NGO (${selectedNgo.name})`}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[12px] text-[var(--ink-tertiary)]">Expected time</dt>
+                      <dd className="font-semibold text-[var(--ink-primary)]">
+                        {activeDateLabel} · {slotTime}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+
+                <div className="flex items-start gap-2.5 rounded-[var(--radius-md)] bg-[var(--tint-sky)] p-3.5 text-[13px] text-[var(--ink-secondary)]">
+                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
+                  <p className="m-0">
+                    Confirming records these {quantity} units as <strong className="text-[var(--ink-primary)]">promised stock</strong>{' '}
+                    with version lock protection. They only count as received once physically verified at handover.
+                  </p>
+                </div>
+
+                {error && (
+                  <p role="alert" className="rounded-[var(--radius-sm)] bg-[var(--error-bg)] px-3 py-2 text-[13px] font-medium text-[var(--error-ink)]">
+                    {error}
+                  </p>
+                )}
+
+                <div className="flex justify-end border-t border-[var(--border-subtle)] pt-4">
+                  <Button
+                    variant="primary"
+                    size="lg"
+                    disabled={isOffline}
+                    onClick={handleConfirm}
+                    rightIcon={<CheckCircle2 className="h-4 w-4" />}
+                  >
+                    {status === 'authenticated' ? 'Confirm contribution' : 'Sign in to confirm contribution'}
+                  </Button>
+                </div>
+              </div>
+            )}
+          </Card>
+        )}
+      </div>
+    </div>
+  )
+}

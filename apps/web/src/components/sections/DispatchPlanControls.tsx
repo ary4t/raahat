@@ -851,6 +851,27 @@ export function ReconciliationPanel({
   cloudMode: boolean
 }) {
   const { groups, shelterNeeds } = summary
+  const totalsByBucket = groups.reduce(
+    (acc, g) => ({
+      available: acc.available + g.states.available,
+      reserved: acc.reserved + g.states.reserved,
+      inTransit: acc.inTransit + g.states.inTransit,
+      returnPending: acc.returnPending + g.states.returnPending,
+      delivered: acc.delivered + g.states.delivered,
+    }),
+    { available: 0, reserved: 0, inTransit: 0, returnPending: 0, delivered: 0 },
+  )
+  const grandTotal =
+    totalsByBucket.available +
+    totalsByBucket.reserved +
+    totalsByBucket.inTransit +
+    totalsByBucket.returnPending +
+    totalsByBucket.delivered +
+    damagedTotal +
+    missingTotal +
+    disputedTotal
+  const primaryNextOwner = groups.find(g => g.nextAction !== 'All units reconciled')?.nextAction ?? 'All units reconciled'
+
   return (
     <section
       aria-label="Live unit reconciliation"
@@ -860,7 +881,7 @@ export function ReconciliationPanel({
         <div>
           <h3 className="text-[14px] font-bold text-[var(--ink-primary)]">Live unit reconciliation</h3>
           <p className="text-[12px] text-[var(--ink-secondary)]">
-            Counts strictly leaf bundles · Pending returns stay excluded from incoming and available stock
+            Every unit accounted at a glance · Pending returns stay excluded from incoming and available stock
           </p>
         </div>
         <span className={`rounded-full border border-[var(--border-subtle)] px-2.5 py-0.5 font-mono text-[11px] font-semibold ${
@@ -871,6 +892,37 @@ export function ReconciliationPanel({
           {cloudMode ? 'AWS live ledger' : 'Local simulation (browser only)'}
         </span>
       </div>
+
+      {groups.length > 0 && (
+        <div className="grid gap-2 rounded-[10px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] p-3 text-[12px] sm:grid-cols-3">
+          <div>
+            <p className="type-mono text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-tertiary)]">
+              Where are all {grandTotal} units?
+            </p>
+            <p className="mt-1 font-mono font-semibold text-[var(--ink-primary)] tabular-nums">
+              {totalsByBucket.delivered} received · {totalsByBucket.inTransit + totalsByBucket.returnPending} with driver ·{' '}
+              {totalsByBucket.available + totalsByBucket.reserved} yard · {damagedTotal} damaged
+              {missingTotal + disputedTotal > 0 ? ` · ${missingTotal + disputedTotal} unresolved` : ''}
+            </p>
+          </div>
+          <div>
+            <p className="type-mono text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-tertiary)]">
+              Remaining shelter need
+            </p>
+            <p className="mt-1 font-semibold text-[var(--ink-primary)] tabular-nums">
+              {shelterNeeds.some(s => s.needed > 0)
+                ? shelterNeeds.filter(s => s.needed > 0).map(s => `${s.shelterId} still needs ${s.needed}`).join(' · ')
+                : 'All open needs met'}
+            </p>
+          </div>
+          <div>
+            <p className="type-mono text-[10.5px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-tertiary)]">
+              Who acts next?
+            </p>
+            <p className="mt-1 font-semibold text-[var(--primary)]">{primaryNextOwner}</p>
+          </div>
+        </div>
+      )}
 
       {groups.length === 0 ? (
         <p className="text-[13px] text-[var(--ink-secondary)]">
@@ -959,7 +1011,11 @@ export function ReconciliationPanel({
                       ? 'bg-[var(--tint-peach)] text-[var(--accent-coral)]'
                       : 'bg-[var(--tint-mint)] text-[var(--accent-mint)]'
                 }`}>
-                  {s.temporarilyClosed ? 'Closed tonight' : s.needed > 0 ? `Needs ${s.needed}` : 'Met'}
+                  {s.temporarilyClosed
+                    ? (s.needed > 0 ? `Closed · still needs ${s.needed}` : 'Closed tonight')
+                    : s.needed > 0
+                      ? `Still needs ${s.needed}`
+                      : 'Met'}
                 </span>
               </div>
             ))}

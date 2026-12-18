@@ -1,88 +1,95 @@
 # Raahat
 
-**Get donated relief supplies from a collection point to night shelters that need them, even when demand changes mid-route.**
+**Get donated relief supplies from a collection yard to night shelters that need them — with zero lost units even when demand drops or gates shut mid-route.**
 
-Raahat is a winter relief dispatch prototype for [WeMakeDevs Winter Hacks](https://www.wemakedevs.org/aws/winter). A coordinator registers stock, a volunteer claims and collects it, and the shelter confirms what actually arrived.
+Raahat is a winter relief dispatch system for [WeMakeDevs Winter Hacks](https://www.wemakedevs.org/aws/winter). Coordinators register checked stock (`BLANKET`, thermal mats, hot meals, ration kits, sized jackets, medical kits), volunteers claim and deliver batches, and shelters independently confirm what physically arrived.
 
 [Run locally](#run-locally) · [AWS sandbox](#aws-sandbox) · [Demo scenario](#demo-scenario) · [Architecture](#architecture)
 
-## What works today
+---
 
-| Flow | What you can verify |
+## Platform Capabilities
+
+| Layer | Verified capability |
 | --- | --- |
-| Local web demo | Register, request, claim, pick up and confirm receipt across winter relief categories (blankets, thermal mats, hot meals, ration kits, jackets, medical kits). |
-| Backend dispatch | Scoped Cognito roles, concurrent claim protection and retry-safe writes. |
-| Web & API rerouting | Revise shelter demand in transit, preview and accept a split with stale-plan refresh, and confirm each shelter’s delivery independently. |
+| **Authoritative AWS Ledger (`/dispatch`)** | Cognito group RBAC, AppSync GraphQL queries/mutations, Lambda conditional DynamoDB transactions (`TransactWriteCommand`), compact idempotent operation receipts (30-day TTL), DynamoDB PITR backups, paginated event history, multi-org/multi-shift carry-forward, and scoped shift closeout CSV/JSON/redacted exports. |
+| **Mid-route & Gate Resilience** | Direct 2-way splits (`previewSplit` / `acceptSplit`), shelter relay storage (`BR-001-RELAY`), failed-handoff custody (`return-pending`) with usable vs. damaged yard audit (`verifyReturn`), partial receipts (`missing`/`disputed`), deduplicated night-shift exception queue, reopen cutoff assessment (`leave-by`), bounded 2-stop combined pre-pickup claims, and 10m handoff dock leases. |
+| **Field Tools & Bilingual UI** | Verified gate entrance pins + external directions links without GPS permission, non-mutating delivery QR/short verification codes (`inspectHandoffCode`), English / Hindi (`EN / हिंदी`) custody labels + reviewable voice draft notes, and blanket-only shadow pilot boundary (`setPilotMode`). |
+| **Device-Local Practice Mode (`Donate` & Dashboards)** | Donor promise walkthroughs outside `/dispatch` explicitly save in browser storage on the current device (`Practice donation · saved on this device`) so sample pledges never mint fake AWS dispatchable inventory. |
 
-The web workspace now covers both single-route runs and mid-route demand revision / split deliveries. Live AWS sandbox deployment and end-to-end AWS walkthrough are next (M5).
+---
 
 ## Run locally
 
-Use Node.js **22.18+** and run these commands from the repository root.
+Use Node.js **22.18+** from the repository root:
 
 ```sh
 npm ci
 npm run dev
 ```
 
-Open the URL Vite prints. In **Live Dispatch**, choose a supply category and quantity (e.g. 20 blankets, meal packs, or jackets) at the collection point, open a matching request at the shelter, claim and collect as a volunteer, then confirm receipt at the shelter. The run ends with **all units received and zero incoming**. Refreshing resets the simulation.
+Run verification checks across all three workspaces (`packages/workflow`, `apps/backend`, `apps/web`):
 
 ```sh
-npm test          # Shared workflow and backend handler tests
-npm run typecheck # Amplify backend TypeScript
-npm run build     # Frontend TypeScript and Vite output in apps/web/dist
+npm test          # 39 passing unit + mocked-DynamoDB handler tests (8 workflow, 26 backend, 5 web)
+npm run typecheck # Amplify Gen 2 backend TypeScript check
+npm run build     # Frontend TypeScript check + Vite production bundle
 ```
+
+---
 
 ## AWS sandbox
 
-With an AWS development profile configured for the intended account and region, run this from the repository root. Replace `raahat-dev` with the profile name.
+With an AWS CLI profile configured in your target account and region (e.g. `ap-southeast-2`), deploy the backend from the repo root:
 
 ```sh
-npm run sandbox -- --profile raahat-dev
+npm run sandbox -- --profile raahat-dev --once
 ```
 
-This provisions an Amplify Gen 2 sandbox and writes its client configuration to `apps/web/amplify_outputs.json`. The generated file stays local. [Amplify sandbox documentation](https://docs.amplify.aws/react/deploy-and-host/sandbox-environments/features/)
+This synthesizes and deploys Cognito, AppSync GraphQL, AWS Lambda, and DynamoDB (`RunLedger` with Point-in-Time Recovery and TTL receipts), writing client configuration to gitignored `apps/web/amplify_outputs.json`. Invite demo users (`Coordinator`, `Volunteer`, `ShelterManager`, `ShelterManagerB`) into the Cognito user pool per [the AWS sandbox guide](docs/aws-sandbox.md) and start `npm run dev` to run live AWS sync in **Live Dispatch** (`/dispatch`).
 
-Invite a coordinator, two volunteers, and one manager for each shelter in the sandbox Cognito user pool. Assign their groups using the [AWS sandbox guide](docs/aws-sandbox.md#sandbox). Start or restart the web app with `npm run dev`. After sign-in, **AWS sandbox** indicates the connected mode.
+---
 
-## Demo scenario
+## Demo scenario (Demand drop -> Closed gate -> Return audit -> Second delivery)
 
-A volunteer picks up 20 blankets for Shelter A. While they are on the road, A reduces its request to 5. Shelter B has requested 18.
+Start at physically checked yard stock (`BR-001`): **20 blankets** registered at the yard. Shelter A asks for 20; Shelter B asks for 18. A volunteer collects all 20 for A, and while in transit A revises its request down to **5**:
 
-| Moment | With volunteer | A received | B received | B still needs |
-| --- | ---: | ---: | ---: | ---: |
-| A reduces demand | 20 | 0 | 0 | 18 |
-| Volunteer previews the split | 20 | 0 | 0 | 18 |
-| Volunteer accepts 5 for A and 15 for B | 20 | 0 | 0 | 3 |
-| A confirms its portion | 15 | 5 | 0 | 3 |
-| B confirms its portion | 0 | 5 | 15 | 3 |
+| Checkpoint | A received | B received | Yard (usable) | With driver | Damaged | B still needs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A reduces `20 -> 5`; split accepted | 0 | 0 | 0 | 20 | 0 | 3 |
+| A confirms `5`; B gate is closed (failed handoff) | 5 | 0 | 0 | 15 (`return-pending`) | 0 | 18 |
+| Yard inspects return (`12 usable`, `3 damaged`) | 5 | 0 | 12 | 0 | 3 | 18 |
+| B reopens `21:05–21:40` (cutoff `21:15`), second pickup & receipt | 5 | 12 | 0 | 0 | 3 | 6 |
 
-The backend rejects an outdated preview if another write changes the ledger before acceptance. The volunteer keeps custody of the original bundle until a plan commits. [API walkthrough](docs/aws-sandbox.md#preview-and-accept-a-split)
+All 20 original units remain accounted (`5 + 12 + 0 + 0 + 3 = 20`) at every single step, while Shelter B's open shortfall stays separated from incoming stock until physical confirmation. See [the AWS API walkthrough](docs/aws-sandbox.md#preview-and-accept-a-split).
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Web["React and Vite"] -->|sign in| Cognito["Amazon Cognito"]
-    Web -->|queries and commands| AppSync["AWS AppSync"]
-    AppSync --> Lambda["AWS Lambda"]
-    Lambda -->|versioned ledger and operation receipt| DynamoDB["Amazon DynamoDB"]
-    Rules["Shared TypeScript workflow"] -.-> Web
+    Web["React + TypeScript + Vite"] -->|Auth SRP / Groups| Cognito["Amazon Cognito"]
+    Web -->|Queries & Commands| AppSync["AWS AppSync GraphQL"]
+    AppSync --> Lambda["AWS Lambda Handler"]
+    Lambda -->|Versioned Ledger + 30d TTL Receipts + PITR| DynamoDB["Amazon DynamoDB"]
+    Rules["Shared @raahat/workflow"] -.-> Web
     Rules -.-> Lambda
 ```
 
-| Directory | Responsibility |
+| Workspace | Responsibility |
 | --- | --- |
-| [apps/web](apps/web) | React dispatch workspace, local simulation and authenticated API client |
-| [apps/backend](apps/backend) | Amplify resources, Lambda dispatch rules and transaction tests |
-| [packages/workflow](packages/workflow) | Shared stock transitions and quantity rules tested independently |
+| [apps/web](apps/web) | React dispatch workspace (`/dispatch`), practice flows, bilingual EN/HI field controls, and Amplify API client |
+| [apps/backend](apps/backend) | Amplify Gen 2 resources (`backend.ts`), GraphQL schema, Lambda command router, DynamoDB transactions, and tests |
+| [packages/workflow](packages/workflow) | Pure TypeScript item catalog, quantity/size matching, reservation expiry, and custody state machine |
 
-A claim checks the shelter’s remaining demand and writes the updated ledger and operation receipt in one DynamoDB transaction. A conditional ledger version lets only one of two competing writes commit. Retrying with the original operation ID returns the saved outcome. The demo uses two fixture collection points and shelters with a bounded event ledger.
+Every state transition checks the caller's Cognito role & org scope, validates current stock and demand on the server, and commits both the version-locked ledger (`#version = :expected`) and a compact operation receipt (`operationId`) in a single DynamoDB `TransactWriteCommand`. Retrying a dropped response with the exact `operationId` replays the saved outcome without double-counting stock.
 
-## Winter Hacks submission
+---
 
-Submit once per team on the event’s submission form by **Sunday, December 20, 2026, at midnight IST**. Include a public GitHub repository, a public or unlisted YouTube demo **under three minutes** that shows AWS in use, and a short write-up covering the problem, what you built and where AWS fits. List AI tools used in the write-up. [Event schedule](https://www.wemakedevs.org/aws/winter) · [Official submission rules](https://www.wemakedevs.org/aws/winter/rules)
+## Winter Hacks submission & Credits
 
-## Credits
-
-Developed for [WeMakeDevs Winter Hacks](https://www.wemakedevs.org/aws/winter) (Winter & Festive Season open brief on AWS). AI coding assistants (OpenAI Codex and Antigravity) assisted with development and documentation. Attribution from the frontend is preserved in [the Motion Primitives license notice](apps/web/MOTION-PRIMITIVES-LICENSE.md).
+- Prepared for [WeMakeDevs Winter Hacks](https://www.wemakedevs.org/aws/winter) (`20 December 2026`).
+- [Official submission rules](https://www.wemakedevs.org/aws/winter/rules)
+- AI coding assistants used during development and documentation: **Antigravity** and **OpenAI Codex**.
+- Motion attribution preserved in [the Motion Primitives license notice](apps/web/MOTION-PRIMITIVES-LICENSE.md).

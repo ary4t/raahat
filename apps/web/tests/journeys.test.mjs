@@ -184,3 +184,13 @@ test('M9B durable records isolate cached snapshots and pending commands per user
   assert.equal(store.getItem('raahat-draft-handoff:user-a:BR-001'), null)
   assert.equal(store.getItem('raahat-theme-preference'), 'dark')
 })
+
+test('M12 separates device-local practice pledges from AWS dispatchable stock', () => {
+  const req = { id: 'req-18', version: 1, requested: 18, promised: 0, reserved: 0, inTransit: 0, received: 0, status: 'active' }
+  const committed = applyDonorPromise(req, 12, 1)
+  assert.equal(committed.ok, true)
+  // A practice promise reduces local remaining open preview without minting AWS physical received stock
+  assert.equal(committed.req.received, 0)
+  assert.equal(committed.req.inTransit, 0)
+  assert.equal(committed.req.reserved, 0)
+})

@@ -176,7 +176,7 @@ export function VolunteerDashboard() {
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       greetingTitle={`Welcome back, ${greetingName}`}
-      greetingSubtitle="Contribute supplies, track live NGO/shelter confirmations, or transport bundles from one account."
+      greetingSubtitle="Practice donor pledges and sample delivery trips on this device. Use Live Dispatch Workspace for shared AWS runs."
       headerActions={
         <>
           <Button to={ROUTES.explore} variant="primary" size="md" leftIcon={<Package className="h-4 w-4" />}>

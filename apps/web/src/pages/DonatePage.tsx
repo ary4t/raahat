@@ -233,8 +233,8 @@ export function DonatePage() {
                 <CheckCircle2 className="h-6 w-6" />
               </span>
               <div>
-                <StatusBadge tone="pending">Promised stock recorded</StatusBadge>
-                <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">Contribution confirmed</h1>
+                <StatusBadge tone="pending">Practice donation · saved on this device</StatusBadge>
+                <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">Practice receipt saved</h1>
               </div>
             </div>
             <div className="rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-1.5 text-right">
@@ -245,9 +245,10 @@ export function DonatePage() {
 
           <CardBody className="space-y-4 text-[14.5px] text-[var(--ink-secondary)]">
             <p>
-              You committed <strong className="text-[var(--ink-primary)]">{confirmed.quantity} × {confirmed.itemTitle}</strong>{' '}
-              for <strong className="text-[var(--ink-primary)]">{confirmed.shelterName}</strong>. This commitment is now
-              live as <strong>promised</strong> and will only count as <strong>received</strong> once{' '}
+              You recorded <strong className="text-[var(--ink-primary)]">{confirmed.quantity} × {confirmed.itemTitle}</strong>{' '}
+              for <strong className="text-[var(--ink-primary)]">{confirmed.shelterName}</strong> as a{' '}
+              <strong>Practice donation · saved on this device</strong> (separate from AWS checked yard stock). It only
+              counts as <strong>received</strong> once{' '}
               {confirmed.method === 'direct' ? confirmed.shelterName : confirmed.destinationName} physically confirms
               handover.
             </p>
@@ -729,12 +730,15 @@ export function DonatePage() {
                   </dl>
                 </div>
 
-                <div className="flex items-start gap-2.5 rounded-[var(--radius-md)] bg-[var(--tint-sky)] p-3.5 text-[13px] text-[var(--ink-secondary)]">
-                  <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
-                  <p className="m-0">
-                    Confirming records these {quantity} units as <strong className="text-[var(--ink-primary)]">promised stock</strong>{' '}
-                    with version lock protection. They only count as received once physically verified at handover.
-                  </p>
+                <div className="space-y-2 rounded-[var(--radius-md)] bg-[var(--tint-sky)] p-3.5 text-[13px] text-[var(--ink-secondary)]">
+                  <StatusBadge tone="pending">Practice donation · saved on this device</StatusBadge>
+                  <div className="flex items-start gap-2.5">
+                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
+                    <p className="m-0">
+                      Confirming saves these {quantity} units locally on this device only (zero AWS dispatchable stock created).
+                      Cross-device sync starts at physically checked yard stock in Live Dispatch.
+                    </p>
+                  </div>
                 </div>
 
                 {error && (

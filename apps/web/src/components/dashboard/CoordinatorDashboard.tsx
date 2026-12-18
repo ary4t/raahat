@@ -206,7 +206,7 @@ export function CoordinatorDashboard() {
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       greetingTitle={`Today at ${orgName}`}
-      greetingSubtitle={`Signed in as ${greetingName}. Donor drop-offs, hub inventory, and shelter allocations stay synchronised live.`}
+      greetingSubtitle={`Signed in as ${greetingName}. Practice hub totals are saved on this device (separate from AWS Live Dispatch checked stock).`}
       headerActions={
         <>
           <Button

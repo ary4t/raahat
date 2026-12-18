@@ -35,6 +35,7 @@ const schema = a.schema({
     json: a.string().required(),
     csv: a.string().required(),
     summary: a.string().required(),
+    redactedReport: a.string().required(),
   }),
   getPublicDiscovery: a.query()
     .returns(a.ref('PublicDiscoveryResult'))
@@ -104,6 +105,7 @@ const schema = a.schema({
       nextShiftId: a.string(),
       shiftLabel: a.string(),
       physicalCount: a.integer(),
+      pilotMode: a.string(),
     })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])

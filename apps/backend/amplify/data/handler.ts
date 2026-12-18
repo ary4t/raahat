@@ -119,15 +119,15 @@ export const getRun = (async (event: QueryEvent) => {
 export const exportShift = (async (event: ExportEvent) => {
   const caller = identityOf(event.identity)
   if (!caller) {
-    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.', json: '{}', csv: '', summary: '' }
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.', json: '{}', csv: '', summary: '', redactedReport: '' }
   }
   const args = (event.arguments ?? {}) as { orgId?: string | null; shiftId?: string | null }
   const ledger = await readLedger(args.orgId, args.shiftId)
   const exported = exportShiftCloseout(ledger, caller)
   if (!exported.ok) {
-    return { ok: false, code: exported.code, message: exported.message, json: '{}', csv: '', summary: '' }
+    return { ok: false, code: exported.code, message: exported.message, json: '{}', csv: '', summary: '', redactedReport: '' }
   }
-  return { ok: true, code: 'OK', message: '', json: exported.json, csv: exported.csv, summary: exported.summary }
+  return { ok: true, code: 'OK', message: '', json: exported.json, csv: exported.csv, summary: exported.summary, redactedReport: exported.redactedReport }
 }) satisfies ExportHandler
 
 export const restoreShift = (async (event: RestoreEvent) => {
@@ -182,7 +182,7 @@ export const runCommand = (async (event: CommandEvent) => {
     returnReason, returnedQuantity, item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity, claimId,
     acceptingUntil, temporarilyClosed, reason, acceptedQuantity, discrepancyStatus, exceptionKey,
     pickupHours, landmark, gateNotes, lotId, memberId, displayName, memberRole, assignedHubIds, assignedShelterIds,
-    nextShiftId, shiftLabel, physicalCount,
+    nextShiftId, shiftLabel, physicalCount, pilotMode,
   } = event.arguments
   const scope = resolveScope(orgId, shiftId)
   const name = action as CommandName
@@ -215,6 +215,7 @@ export const runCommand = (async (event: CommandEvent) => {
     || (name !== 'inviteMember' && (displayName != null || memberRole != null || assignedHubIds != null || assignedShelterIds != null))
     || (name !== 'openNextShift' && (nextShiftId != null || shiftLabel != null))
     || (name !== 'closeShift' && physicalCount != null)
+    || (name !== 'setPilotMode' && pilotMode != null)
     || (!['receive', 'overridePriority', 'updateShelterStatus', 'declineException', 'declineDetour', 'resolveDiscrepancy', 'acknowledgePartialRemaining', 'closeShift'].includes(name) && reason != null)) {
     return response(current, caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
@@ -253,6 +254,7 @@ export const runCommand = (async (event: CommandEvent) => {
     : name === 'inviteMember' || name === 'revokeMember' ? `${routeFingerprint}:${(memberId ?? '').trim()}:${memberRole ?? ''}`
     : name === 'closeShift' ? `${routeFingerprint}:${physicalCount ?? ''}:${(reason ?? '').trim()}`
     : name === 'openNextShift' ? `${routeFingerprint}:${nextShiftId ?? ''}:${shiftLabel ?? ''}`
+    : name === 'setPilotMode' ? `${routeFingerprint}:${pilotMode ?? ''}`
     : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)
@@ -289,6 +291,7 @@ export const runCommand = (async (event: CommandEvent) => {
       shiftId: nextShiftId ?? undefined,
       shiftLabel,
       physicalCount,
+      pilotMode,
     })
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger

@@ -175,6 +175,7 @@ interface HeroStageProps {
   onCloseShift?: (physicalCount: number, reason?: string) => void
   onOpenNextShift?: (nextShiftId?: string, shiftLabel?: string) => void
   onExportShift?: () => Promise<import('../../cloud.ts').ShiftExportResult | null>
+  onSetPilotMode?: (pilotMode: 'all' | 'blanket-only') => void
   onSwitchShift?: (shiftId: string) => void
   onPageEvents?: (nextOffset: number) => void
   onSyncNow?: () => void
@@ -228,6 +229,7 @@ export function HeroStage({
   onCloseShift,
   onOpenNextShift,
   onExportShift,
+  onSetPilotMode,
   onSwitchShift,
   onPageEvents,
   onSyncNow,
@@ -1783,6 +1785,7 @@ export function HeroStage({
                           onCloseShift={onCloseShift}
                           onOpenNextShift={onOpenNextShift}
                           onExportShift={onExportShift}
+                          onSetPilotMode={onSetPilotMode}
                           onInviteMember={onInviteMember}
                           onRevokeMember={onRevokeMember}
                         />

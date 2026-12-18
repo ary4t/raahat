@@ -42,6 +42,7 @@ export interface PointOps {
   shiftId?: string | null
   shiftLabel?: string | null
   physicalCount?: number | null
+  pilotMode?: string | null
 }
 
 export interface ShelterOps {
@@ -132,6 +133,7 @@ export interface PhysicalAudit {
 export const DEFAULT_ORG_ID = 'ORG#DEFAULT'
 export const DEFAULT_SHIFT_ID = 'SHIFT#1'
 export const EVENT_PAGE_SIZE = 50
+export type PilotMode = 'all' | 'blanket-only'
 
 export type CommandName =
   | 'register' | 'request' | 'claim' | 'release' | 'pickup' | 'receive'
@@ -142,7 +144,7 @@ export type CommandName =
   | 'updateShelterStatus' | 'updatePointInstructions' | 'requestDetourConfirm' | 'confirmDetour' | 'declineDetour'
   | 'acknowledgePartialRemaining' | 'resolveDiscrepancy'
   | 'acknowledgeException' | 'declineException' | 'escalateException'
-  | 'registerLot' | 'inviteMember' | 'revokeMember' | 'closeShift' | 'openNextShift'
+  | 'registerLot' | 'inviteMember' | 'revokeMember' | 'closeShift' | 'openNextShift' | 'setPilotMode'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
@@ -224,6 +226,7 @@ export interface Ledger {
   shiftId?: string
   shiftLabel?: string
   shiftStatus?: 'open' | 'closed'
+  pilotMode?: PilotMode
   openedAt?: string
   closedAt?: string
   carryForwardFromShiftId?: string
@@ -259,6 +262,7 @@ function ledgerMeta(ledger: Ledger) {
     ...(ledger.shiftId ? { shiftId: ledger.shiftId } : {}),
     ...(ledger.shiftLabel ? { shiftLabel: ledger.shiftLabel } : {}),
     ...(ledger.shiftStatus ? { shiftStatus: ledger.shiftStatus } : {}),
+    ...(ledger.pilotMode ? { pilotMode: ledger.pilotMode } : {}),
     ...(ledger.openedAt ? { openedAt: ledger.openedAt } : {}),
     ...(ledger.closedAt ? { closedAt: ledger.closedAt } : {}),
     ...(ledger.carryForwardFromShiftId ? { carryForwardFromShiftId: ledger.carryForwardFromShiftId } : {}),
@@ -398,6 +402,7 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
     case 'revokeMember':
     case 'closeShift':
     case 'openNextShift':
+    case 'setPilotMode':
     case 'updatePointInstructions': return hasEffectiveRole(caller, 'Coordinator', ledger)
     case 'request':
     case 'reviseRequest':
@@ -1155,6 +1160,7 @@ export function dispatchSnapshot(
     shiftId: ledger.shiftId ?? DEFAULT_SHIFT_ID,
     shiftLabel: ledger.shiftLabel ?? 'Night Shift 1',
     shiftStatus: ledger.shiftStatus ?? 'open',
+    pilotMode: ledger.pilotMode ?? 'all',
     carryForwardFromShiftId: ledger.carryForwardFromShiftId ?? null,
     physicalAudit: ledger.physicalAudit ?? null,
     authorized,
@@ -1304,6 +1310,8 @@ function reviseRequest(
     return reject('INVALID_INPUT', 'Enter a nonnegative whole requested total.')
   }
   if (!request) return reject('INVALID_TRANSITION', 'Open the shelter request before revising it.')
+  const pilotBlocked = enforcePilotBoundary(ledger, request.item)
+  if (pilotBlocked) return pilotBlocked
   if (urgency != null && !isValidUrgency(urgency)) {
     return reject('INVALID_INPUT', 'Choose a valid request urgency level.')
   }
@@ -2108,6 +2116,7 @@ export interface CommandArgs {
   shiftId?: string | null
   shiftLabel?: string | null
   physicalCount?: number | null
+  pilotMode?: string | null
 }
 
 function updateShelterStatus(ledger: Ledger, shelterId: ShelterId, extra: CommandArgs | undefined, at: string): Result {
@@ -2501,6 +2510,42 @@ function handleExceptionCommand(
   }
 }
 
+function enforcePilotBoundary(ledger: Ledger, item: Item): Rejection | null {
+  if (ledger.pilotMode !== 'blanket-only') return null
+  if (item !== 'BLANKET') {
+    return reject(
+      'PILOT_SCOPE_BLOCKED',
+      'Shadow pilot is restricted to BLANKET only; keep food and medical supplies outside the pilot pending category-specific handling procedures.',
+    )
+  }
+  return null
+}
+
+function setPilotMode(ledger: Ledger, modeRaw: string | null | undefined, at: string): Result {
+  if (modeRaw !== 'all' && modeRaw !== 'blanket-only') {
+    return reject('INVALID_INPUT', 'Choose either all supplies or blanket-only shadow pilot mode.')
+  }
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      pilotMode: modeRaw,
+      events: [...ledger.events, {
+        event: {
+          actor: 'Coordinator',
+          label: modeRaw === 'blanket-only'
+            ? 'Shadow pilot boundary enabled: BLANKET only (food and medical supplies excluded)'
+            : 'Supply scope switched to all categories',
+          at,
+        },
+      }],
+    },
+  }
+}
+
 function registerLot(ledger: Ledger, locationId: BundleId, extra: CommandArgs | undefined, at: string): Result {
   if (!allPoints(ledger).some(p => p.id === locationId)) {
     return reject('INVALID_TRANSITION', 'Choose an existing collection yard to register a lot.')
@@ -2510,6 +2555,8 @@ function registerLot(ledger: Ledger, locationId: BundleId, extra: CommandArgs | 
   if (!isValidItem(rawItem) || !Number.isSafeInteger(qty) || qty <= 0 || qty > 10_000) {
     return reject('INVALID_INPUT', 'Choose a valid supply item and quantity between 1 and 10,000.')
   }
+  const pilotBlocked = enforcePilotBoundary(ledger, rawItem)
+  if (pilotBlocked) return pilotBlocked
   let lotId = extra?.lotId?.trim()
   if (!lotId) {
     if (!ledger.bundles[locationId]) {
@@ -2732,6 +2779,7 @@ export function openNextShift(
       shiftId: targetShiftId,
       shiftLabel: targetLabel,
       shiftStatus: 'open',
+      ...(closedLedger.pilotMode ? { pilotMode: closedLedger.pilotMode } : {}),
       openedAt: at,
       carryForwardFromShiftId: closedLedger.shiftId ?? DEFAULT_SHIFT_ID,
       bundles: carriedBundles,
@@ -2758,11 +2806,50 @@ export function exportShiftCloseout(ledger: Ledger, caller: Identity, nowIso = n
     return reject('FORBIDDEN', 'Cross-organization export is denied.')
   }
   const snapshot = dispatchSnapshot(ledger, caller, nowIso)
+  const redactRoleHolder = (holder: string) => {
+    if (/Volunteer/i.test(holder)) return 'Assigned Volunteer (redacted)'
+    if (/Shelter/i.test(holder)) return 'Shelter Team (redacted)'
+    if (/Coordinator/i.test(holder)) return 'Coordinator (redacted)'
+    return 'Assigned Partner Role (redacted)'
+  }
+  const carryForwardOwners = snapshot.reconciliation.groups.flatMap(g =>
+    g.leaves
+      .filter(l => l.status !== 'delivered' && l.status !== 'damaged')
+      .map(l => ({ bundleId: l.bundleId, status: l.status, quantity: l.quantity, holder: redactRoleHolder(l.holder) })))
+  const itemLines = Object.entries(snapshot.itemTotals).map(([item, totals]) =>
+    `| ${itemShortLabel(item as Item)} | ${totals?.available ?? 0} | ${(totals?.reserved ?? 0) + (totals?.inTransit ?? 0) + (totals?.returnPending ?? 0)} | ${totals?.delivered ?? 0} | ${totals?.damaged ?? 0} | ${(totals?.missing ?? 0) + (totals?.disputed ?? 0)} |`)
+  const openNeedLines = snapshot.reconciliation.shelterNeeds
+    .filter(n => n.needed > 0 || n.incoming > 0)
+    .map(n => `- Shelter ${n.shelterId}: needs ${n.needed} ${itemShortLabel(n.item)} (incoming ${n.incoming}, urgency ${n.urgency})`)
+  const redactedReport = [
+    `# Raahat M10B Redacted Shift Report`,
+    `- Organization scope: \`${snapshot.orgId}\``,
+    `- Shift: \`${snapshot.shiftId}\` (${snapshot.shiftLabel}) · Status: **${snapshot.shiftStatus}** · Pilot Mode: **${snapshot.pilotMode}**`,
+    `- Exported at: \`${nowIso}\` (zero personal account IDs, phone numbers, or emails exported)`,
+    snapshot.physicalAudit
+      ? `- Physical Yard Audit: expected \`${snapshot.physicalAudit.expectedYardUnits}\`, observed \`${snapshot.physicalAudit.observedPhysicalUnits}\`, variance \`${snapshot.physicalAudit.variance}\``
+      : `- Physical Yard Audit: pending shift closeout count`,
+    ``,
+    `## Item Accounting`,
+    `| Item | Yard | Held / In Transit | Delivered | Damaged | Missing / Disputed |`,
+    `| --- | ---: | ---: | ---: | ---: | ---: |`,
+    ...(itemLines.length ? itemLines : ['| (none) | 0 | 0 | 0 | 0 | 0 |']),
+    ``,
+    `## Unmet Shelter Needs (${openNeedLines.length})`,
+    ...(openNeedLines.length ? openNeedLines : ['- None open']),
+    ``,
+    `## Held / Unresolved Custody Owners (${carryForwardOwners.length})`,
+    ...(carryForwardOwners.length
+      ? carryForwardOwners.map(o => `- \`${o.bundleId}\`: ${o.quantity} units (${o.status}) · Owner: ${o.holder}`)
+      : ['- All active lots delivered or verified']),
+  ].join('\n')
+
   const payload = {
     orgId: snapshot.orgId,
     shiftId: snapshot.shiftId,
     shiftLabel: snapshot.shiftLabel,
     shiftStatus: snapshot.shiftStatus,
+    pilotMode: snapshot.pilotMode,
     version: snapshot.version,
     exportedAt: nowIso,
     physicalAudit: snapshot.physicalAudit,
@@ -2770,25 +2857,23 @@ export function exportShiftCloseout(ledger: Ledger, caller: Identity, nowIso = n
     damagedByItem: snapshot.damagedByItem,
     missingByItem: snapshot.missingByItem,
     shelterNeeds: snapshot.reconciliation.shelterNeeds,
-    carryForwardOwners: snapshot.reconciliation.groups.flatMap(g =>
-      g.leaves
-        .filter(l => l.status !== 'delivered' && l.status !== 'damaged')
-        .map(l => ({ bundleId: l.bundleId, status: l.status, quantity: l.quantity, holder: l.holder }))),
+    carryForwardOwners,
   }
   const csvRows = [
     'recordType,id,item,statusOrUrgency,quantity,needed,holderOrShelter',
     ...Object.entries(snapshot.itemTotals).map(([item, totals]) =>
       `itemSummary,${item},${item},delivered,${totals?.delivered ?? 0},0,damaged=${totals?.damaged ?? 0}|missing=${totals?.missing ?? 0}`),
     ...snapshot.reconciliation.groups.flatMap(g =>
-      g.leaves.map(l => `lotLeaf,${l.bundleId},${g.item},${l.status},${l.quantity},0,${JSON.stringify(l.holder)}`)),
+      g.leaves.map(l => `lotLeaf,${l.bundleId},${g.item},${l.status},${l.quantity},0,${JSON.stringify(redactRoleHolder(l.holder))}`)),
     ...snapshot.reconciliation.shelterNeeds.map(n =>
-      `shelterNeed,${n.shelterId},${n.item},${n.urgency},${n.requested},${n.needed},${JSON.stringify(n.shelterName)}`),
+      `shelterNeed,${n.shelterId},${n.item},${n.urgency},${n.requested},${n.needed},${JSON.stringify(`Shelter ${n.shelterId}`)}`),
   ].join('\n')
   return {
     ok: true as const,
     json: JSON.stringify(payload, null, 2),
     csv: csvRows,
     summary: snapshot.handoffSummary,
+    redactedReport,
     payload,
   }
 }
@@ -2838,6 +2923,7 @@ export function applyCommand(
   const { bundleId, shelterId } = target
   if (!canCommand(caller, action, shelterId, ledger)) return reject('FORBIDDEN', 'This action requires the assigned demo role.')
   if (action === 'openNextShift') return openNextShift(ledger, caller, extra?.shiftId, extra?.shiftLabel, at)
+  if (action === 'setPilotMode') return setPilotMode(ledger, extra?.pilotMode, at)
   if (ledger.shiftStatus === 'closed') {
     return reject('INVALID_TRANSITION', 'This shift is closed. Open a new shift before recording changes.')
   }
@@ -2986,6 +3072,10 @@ export function applyCommand(
   const rawUrgency = extra?.urgency
   if (!isValidItem(rawItem) || !Number.isSafeInteger(chosenQty) || chosenQty <= 0 || chosenQty > 10_000) {
     return reject('INVALID_INPUT', 'Choose a valid supply item and quantity between 1 and 10,000.')
+  }
+  if (requestOnly || stockOnly) {
+    const pilotBlocked = enforcePilotBoundary(ledger, rawItem)
+    if (pilotBlocked) return pilotBlocked
   }
   if (rawUrgency != null && !isValidUrgency(rawUrgency)) {
     return reject('INVALID_INPUT', 'Choose a valid urgency level.')

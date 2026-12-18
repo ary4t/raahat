@@ -33,16 +33,7 @@ export interface PointOps {
   pickupHours?: string | null
   landmark?: string | null
   gateNotes?: string | null
-  lotId?: string | null
-  memberId?: string | null
-  displayName?: string | null
-  memberRole?: 'Coordinator' | 'Volunteer' | 'ShelterManager' | null
-  assignedHubIds?: string[] | null
-  assignedShelterIds?: string[] | null
-  shiftId?: string | null
-  shiftLabel?: string | null
-  physicalCount?: number | null
-  pilotMode?: string | null
+  entrancePin?: string | null
 }
 
 export interface ShelterOps {
@@ -53,6 +44,7 @@ export interface ShelterOps {
   closureReason?: string | null
   landmark?: string | null
   gateNotes?: string | null
+  entrancePin?: string | null
 }
 
 export interface DetourOffer {
@@ -130,9 +122,33 @@ export interface PhysicalAudit {
   note?: string
 }
 
+export interface DockLease {
+  slotId: string
+  holder: string
+  leasedAt: string
+  expiresAt: string
+}
+
+export interface CombinedStop {
+  shelterId: ShelterId
+  shelterName: string
+  quantity: number
+  distanceKm: number
+}
+
+export interface CombinedPlan {
+  version: number
+  bundleId: BundleId
+  totalQuantity: number
+  totalDistanceKm: number
+  stops: CombinedStop[]
+}
+
 export const DEFAULT_ORG_ID = 'ORG#DEFAULT'
 export const DEFAULT_SHIFT_ID = 'SHIFT#1'
 export const EVENT_PAGE_SIZE = 50
+export const DOCK_LEASE_MINUTES = 10
+export const MAX_COMBINED_DISTANCE_KM = 12
 export type PilotMode = 'all' | 'blanket-only'
 
 export type CommandName =
@@ -145,6 +161,7 @@ export type CommandName =
   | 'acknowledgePartialRemaining' | 'resolveDiscrepancy'
   | 'acknowledgeException' | 'declineException' | 'escalateException'
   | 'registerLot' | 'inviteMember' | 'revokeMember' | 'closeShift' | 'openNextShift' | 'setPilotMode'
+  | 'acceptCombinedPlan' | 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
@@ -218,6 +235,7 @@ type Bundle = NonNullable<DemoState['bundle']> & {
   rootLotId?: string
   requestId?: string
   deliveryId?: string
+  handoffCode?: string
 }
 
 export interface Ledger {
@@ -247,6 +265,7 @@ export interface Ledger {
   detourOffers?: Partial<Record<BundleId, DetourOffer>>
   exceptionStates?: Record<string, ExceptionStateEntry>
   members?: Record<string, OrgMember>
+  dockLeases?: Record<string, DockLease>
   events: Array<{ bundleId?: BundleId; shelterId?: ShelterId; event: ScopedEvents[number] }>
 }
 
@@ -281,6 +300,7 @@ function ledgerMeta(ledger: Ledger) {
     ...(ledger.detourOffers && Object.keys(ledger.detourOffers).length ? { detourOffers: ledger.detourOffers } : {}),
     ...(ledger.exceptionStates && Object.keys(ledger.exceptionStates).length ? { exceptionStates: ledger.exceptionStates } : {}),
     ...(ledger.members && Object.keys(ledger.members).length ? { members: ledger.members } : {}),
+    ...(ledger.dockLeases && Object.keys(ledger.dockLeases).length ? { dockLeases: ledger.dockLeases } : {}),
   }
 }
 
@@ -419,8 +439,12 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
     case 'requestDetourConfirm':
     case 'acknowledgePartialRemaining':
     case 'reportFailedHandoff':
+    case 'acceptCombinedPlan':
     case 'acceptSplit': return hasEffectiveRole(caller, 'Volunteer', ledger)
     case 'expireReservation':
+    case 'acquireDockLease':
+    case 'renewDockLease':
+    case 'releaseDockLease':
     case 'escalateLateTransit': return hasEffectiveRole(caller, 'Coordinator', ledger) || hasEffectiveRole(caller, 'Volunteer', ledger)
     case 'resolveDiscrepancy':
     case 'acknowledgeException':
@@ -481,13 +505,21 @@ function urgencyTag(urgency: Urgency) {
   return urgency === 'CRITICAL' ? 'Critical urgency' : urgency === 'HIGH' ? 'High urgency' : 'Normal urgency'
 }
 
-function pointInstructionsFor(ledger: Ledger, bundleId: BundleId): { pickupHours: string; landmark: string; gateNotes: string } {
+function formatHandoffCode(bundleId: string, revision = 1): string {
+  const clean = bundleId.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 8)
+  const suffix = String(Math.max(1, revision)).padStart(2, '0')
+  return `RHT-${clean}-${suffix}`
+}
+
+function pointInstructionsFor(ledger: Ledger, bundleId: BundleId): { pickupHours: string; landmark: string; gateNotes: string; entrancePin: string | null } {
   const rootId = bundleId.split('-')[0] === 'BR' ? bundleId.split('-').slice(0, 2).join('-') : bundleId
   const custom = ledger.pointOps?.[rootId] ?? ledger.pointOps?.[bundleId]
+  const defaultPin = rootId === 'BR-002' ? '28.6289,77.2167' : '28.6139,77.2090'
   return {
     pickupHours: custom?.pickupHours?.trim() || '18:00–02:00 IST',
     landmark: custom?.landmark?.trim() || 'Main community yard gate',
     gateNotes: custom?.gateNotes?.trim() || 'Count sealed bundles before pickup',
+    entrancePin: custom?.entrancePin === undefined ? defaultPin : (custom.entrancePin?.trim() || null),
   }
 }
 
@@ -705,8 +737,11 @@ function routeFor(
     discrepancy: visible ? (record.discrepancy ?? null) : null,
     detourOffer: ledger.detourOffers?.[bundleId] ?? null,
     pickupInstructions: canSeeInstructions ? pointInstructionsFor(ledger, hubLocationId) : null,
-    shelterInstructions: canSeeInstructions && (shelterOps?.landmark || shelterOps?.gateNotes)
-      ? { landmark: shelterOps.landmark ?? null, gateNotes: shelterOps.gateNotes ?? null }
+    shelterInstructions: canSeeInstructions && (shelterOps?.landmark || shelterOps?.gateNotes || shelterOps?.entrancePin)
+      ? { landmark: shelterOps.landmark ?? null, gateNotes: shelterOps.gateNotes ?? null, entrancePin: shelterOps.entrancePin ?? null }
+      : null,
+    handoffCode: canSeeInstructions && visible && record && (record.status === 'reserved' || record.status === 'in transit' || record.status === 'delivered')
+      ? (record.handoffCode ?? formatHandoffCode(deliveryId, record.claimVersion ?? ledger.version))
       : null,
     matchRankings: visible ? computeMatchRankings(ledger, visibleShelters, record, nowIso) : [],
     assignedToMe: Boolean(visible && record.owner === caller.sub),
@@ -1193,6 +1228,7 @@ export function dispatchSnapshot(
       }
     }),
     members: authorized ? Object.values(ledger.members ?? {}) : [],
+    dockLeases: authorized ? Object.values(ledger.dockLeases ?? {}).filter(l => !isReservationExpired(l.expiresAt, nowIso)) : [],
     routes,
     reconciliation,
     exceptions,
@@ -1465,6 +1501,7 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
     status: 'in transit',
     parentId: plan.bundleId,
     rootLotId: parent.rootLotId ?? parent.lotId ?? plan.bundleId,
+    handoffCode: formatHandoffCode(shelterId === plan.sourceShelterId ? sourceId : destinationId, claimVersion ?? ledger.version + 1),
     ...(parent.locationId ? { locationId: parent.locationId } : {}),
     ...(claimVersion !== undefined ? { claimVersion } : {}),
     ...(parent.inTransitSince ? { inTransitSince: parent.inTransitSince } : {}),
@@ -2117,6 +2154,9 @@ export interface CommandArgs {
   shiftLabel?: string | null
   physicalCount?: number | null
   pilotMode?: string | null
+  entrancePin?: string | null
+  handoffCode?: string | null
+  dockSlotId?: string | null
 }
 
 function updateShelterStatus(ledger: Ledger, shelterId: ShelterId, extra: CommandArgs | undefined, at: string): Result {
@@ -2133,6 +2173,7 @@ function updateShelterStatus(ledger: Ledger, shelterId: ShelterId, extra: Comman
     closureReason: temporarilyClosed ? closureReason : null,
     ...(extra?.landmark !== undefined ? { landmark: extra.landmark?.trim() || null } : {}),
     ...(extra?.gateNotes !== undefined ? { gateNotes: extra.gateNotes?.trim() || null } : {}),
+    ...(extra?.entrancePin !== undefined ? { entrancePin: extra.entrancePin?.trim() || null } : {}),
     lastConfirmedAt: at,
     nextConfirmationDue: computeClaimExpiry(at, 120) ?? null,
   }
@@ -2165,6 +2206,7 @@ function updatePointInstructions(ledger: Ledger, bundleId: BundleId, extra: Comm
     pickupHours: extra?.pickupHours?.trim() || prev.pickupHours || '18:00–02:00 IST',
     landmark: extra?.landmark?.trim() || prev.landmark || null,
     gateNotes: extra?.gateNotes?.trim() || prev.gateNotes || null,
+    entrancePin: extra?.entrancePin !== undefined ? (extra.entrancePin?.trim() || null) : (prev.entrancePin ?? null),
   }
   return {
     ok: true,
@@ -2908,6 +2950,255 @@ export function restoreShiftBackup(
   return { ok: true, ledger: restored }
 }
 
+export function inspectHandoffCode(
+  ledger: Ledger,
+  caller: Identity | null,
+  rawCode: string,
+  expectedShelterId?: ShelterId | null,
+  nowIso = new Date().toISOString(),
+) {
+  if (!caller || !isCallerAuthorizedForOrg(caller, ledger)) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Authorized organization membership required.' }
+  }
+  const query = rawCode.trim().toUpperCase()
+  if (!query) {
+    return { ok: false, code: 'INVALID_INPUT', message: 'Enter or scan a handoff code or delivery ID.' }
+  }
+  const allEntries = Object.entries(ledger.bundles).filter((pair): pair is [string, Bundle] => Boolean(pair[1]))
+  const matched = allEntries.find(([id, bundle]) => {
+    const code = (bundle.handoffCode ?? formatHandoffCode(id, bundle.claimVersion ?? ledger.version)).toUpperCase()
+    return code === query || id.toUpperCase() === query
+  })
+  if (!matched) {
+    return { ok: false, code: 'NOT_FOUND', message: `No active or historical bundle matches code ${query}.` }
+  }
+  const [bundleId, bundle] = matched
+  if (bundle.childIds && bundle.childIds.length > 0) {
+    return { ok: false, code: 'INVALID_PARENT_CODE', message: 'Parent bundle was split. Scan the child delivery code instead.' }
+  }
+  if (bundle.status === 'delivered' || bundle.status === 'damaged') {
+    return { ok: false, code: 'DUPLICATE_HANDOFF', message: 'This delivery code has already been confirmed.' }
+  }
+  if (bundle.status === 'reserved' && isReservationExpired(bundle.claimExpiresAt, nowIso)) {
+    return { ok: false, code: 'EXPIRED_CODE', message: 'This reservation hold expired before pickup.' }
+  }
+  if (!bundle.shelterId) {
+    return { ok: false, code: 'INVALID_TRANSITION', message: 'This bundle has not been claimed for a shelter yet.' }
+  }
+  const shelterTarget = expectedShelterId?.trim() || undefined
+  const isNetworkWide = hasEffectiveRole(caller, 'Coordinator', ledger) || hasEffectiveRole(caller, 'Volunteer', ledger)
+  if ((shelterTarget && bundle.shelterId !== shelterTarget) || (!isNetworkWide && !manages(caller, bundle.shelterId, ledger))) {
+    return {
+      ok: false,
+      code: 'WRONG_SHELTER',
+      message: `Code belongs to shelter ${bundle.shelterId}, not ${shelterTarget ?? 'this shelter'}.`,
+    }
+  }
+  const shelterName = allShelters(ledger).find(s => s.id === bundle.shelterId)?.name ?? bundle.shelterId
+  const handoffCode = bundle.handoffCode ?? formatHandoffCode(bundleId, bundle.claimVersion ?? ledger.version)
+  return {
+    ok: true,
+    code: 'OK',
+    message: 'Code matches expected shelter and count. Confirm physical handoff to commit.',
+    bundleId,
+    shelterId: bundle.shelterId,
+    shelterName,
+    item: bundle.item,
+    quantity: bundle.quantity,
+    status: bundle.status,
+    handoffCode,
+  }
+}
+
+export function proposeCombinedPlan(
+  ledger: Ledger,
+  caller: Identity,
+  bundleId: BundleId,
+  shelterId1: ShelterId,
+  shelterId2: ShelterId,
+  nowIso = new Date().toISOString(),
+): { ok: true; plan: CombinedPlan } | Rejection {
+  if (!hasEffectiveRole(caller, 'Volunteer', ledger)) {
+    return reject('FORBIDDEN', 'Only a volunteer can preview a combined two-stop claim.')
+  }
+  const bundle = ledger.bundles[bundleId]
+  if (!bundle || bundle.childIds || bundle.status !== 'available') {
+    return reject('INVALID_TRANSITION', 'Choose an available unsplit yard bundle for a combined two-stop claim.')
+  }
+  if (!shelterId1 || !shelterId2 || shelterId1 === shelterId2) {
+    return reject('INVALID_INPUT', 'Select two different night shelters.')
+  }
+  const s1 = allShelters(ledger).find(s => s.id === shelterId1)
+  const s2 = allShelters(ledger).find(s => s.id === shelterId2)
+  if (!s1 || !s2) {
+    return reject('INVALID_INPUT', 'Both selected shelters must exist in this organization.')
+  }
+  const r1 = shelterExclusionReason(ledger, s1.id, bundle.item, 1, nowIso, bundle)
+  const r2 = shelterExclusionReason(ledger, s2.id, bundle.item, 1, nowIso, bundle)
+  if (r1) return reject('CONFLICT', `${s1.name}: ${r1}`)
+  if (r2) return reject('CONFLICT', `${s2.name}: ${r2}`)
+  const d1 = demandFor(ledger, s1.id, bundle.item).needed
+  const d2 = demandFor(ledger, s2.id, bundle.item).needed
+  if (d1 + d2 < bundle.quantity || bundle.quantity < 2) {
+    return reject('CONFLICT', 'Combined remaining demand across both shelters is smaller than the bundle quantity.')
+  }
+  const totalDistanceKm = Number((s1.distanceKm + s2.distanceKm).toFixed(2))
+  if (totalDistanceKm > MAX_COMBINED_DISTANCE_KM) {
+    return reject('INVALID_TRANSITION', `Combined route distance (${totalDistanceKm} km) exceeds the ${MAX_COMBINED_DISTANCE_KM} km route bound.`)
+  }
+  const qty1 = Math.min(d1, bundle.quantity - 1)
+  const qty2 = bundle.quantity - qty1
+  if (qty1 <= 0 || qty2 <= 0 || qty2 > d2) {
+    return reject('CONFLICT', 'Cannot fit both shelter requests cleanly into this bundle.')
+  }
+  return {
+    ok: true,
+    plan: {
+      version: ledger.version,
+      bundleId,
+      totalQuantity: bundle.quantity,
+      totalDistanceKm,
+      stops: [
+        { shelterId: s1.id, shelterName: s1.name, quantity: qty1, distanceKm: s1.distanceKm },
+        { shelterId: s2.id, shelterName: s2.name, quantity: qty2, distanceKm: s2.distanceKm },
+      ],
+    },
+  }
+}
+
+function acceptCombinedPlan(
+  ledger: Ledger,
+  caller: Identity,
+  target: Target,
+  destinationShelterId: ShelterId,
+  at: string,
+): Result {
+  const preview = proposeCombinedPlan(ledger, caller, target.bundleId, target.shelterId, destinationShelterId, at)
+  if (!preview.ok) return preview
+  const plan = preview.plan
+  const parent = ledger.bundles[plan.bundleId]!
+  const [stop1, stop2] = plan.stops
+  const child1Id = splitBundleId(plan.bundleId, stop1.shelterId)
+  const child2Id = splitBundleId(plan.bundleId, stop2.shelterId)
+  const ttlMinutes = configuredTtlMinutes()
+  const claimExpiry = computeClaimExpiry(at, ttlMinutes)
+  const claimVer = ledger.version + 1
+  const buildStopBundle = (childId: string, shelterId: string, quantity: number): Bundle => ({
+    item: parent.item,
+    quantity,
+    status: 'reserved',
+    owner: caller.sub,
+    shelterId,
+    parentId: plan.bundleId,
+    rootLotId: parent.rootLotId ?? parent.lotId ?? plan.bundleId,
+    handoffCode: formatHandoffCode(childId, claimVer),
+    claimVersion: claimVer,
+    claimId: `CLAIM#${claimVer}#${shelterId}`,
+    claimedAt: at,
+    ...(claimExpiry ? { claimExpiresAt: claimExpiry } : {}),
+    ...(parent.locationId ? { locationId: parent.locationId } : {}),
+    ...(ledger.shiftId ? { shiftId: ledger.shiftId } : {}),
+    ...(ledger.orgId ? { orgId: ledger.orgId } : {}),
+  })
+  return {
+    ok: true,
+    ledger: {
+      version: claimVer,
+      bundles: {
+        ...ledger.bundles,
+        [plan.bundleId]: { ...parent, childIds: [child1Id, child2Id] },
+        [child1Id]: buildStopBundle(child1Id, stop1.shelterId, stop1.quantity),
+        [child2Id]: buildStopBundle(child2Id, stop2.shelterId, stop2.quantity),
+      },
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      events: [
+        ...ledger.events,
+        {
+          bundleId: child1Id,
+          shelterId: stop1.shelterId,
+          event: { actor: 'Volunteer', label: `Combined 2-stop claim: ${stop1.quantity} reserved for ${stop1.shelterName}`, at },
+        },
+        {
+          bundleId: child2Id,
+          shelterId: stop2.shelterId,
+          event: { actor: 'Volunteer', label: `Combined 2-stop claim: ${stop2.quantity} reserved for ${stop2.shelterName}`, at },
+        },
+      ],
+    },
+  }
+}
+
+function handleDockLease(
+  ledger: Ledger,
+  caller: Identity,
+  mode: 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease',
+  slotRaw: string | null | undefined,
+  at: string,
+): Result {
+  const slotId = (slotRaw?.trim() || 'DOCK#BR-001').toUpperCase()
+  const existing = ledger.dockLeases?.[slotId]
+  const active = Boolean(existing && !isReservationExpired(existing.expiresAt, at))
+  const nextLeases = { ...(ledger.dockLeases ?? {}) }
+
+  if (mode === 'acquireDockLease') {
+    if (active && existing && existing.holder !== caller.sub) {
+      return reject('CONFLICT', `Handoff dock slot ${slotId} is leased by another volunteer until ${existing.expiresAt}. Read-only views remain open.`)
+    }
+    const expiresAt = computeClaimExpiry(at, DOCK_LEASE_MINUTES)!
+    nextLeases[slotId] = { slotId, holder: caller.sub, leasedAt: at, expiresAt }
+    return {
+      ok: true,
+      ledger: {
+        version: ledger.version + 1,
+        bundles: ledger.bundles,
+        requests: ledger.requests,
+        ...ledgerMeta(ledger),
+        dockLeases: nextLeases,
+        events: [...ledger.events, {
+          event: { actor: 'Volunteer', label: `Acquired ${DOCK_LEASE_MINUTES}m handoff dock lease (${slotId}) without locking stock`, at },
+        }],
+      },
+    }
+  }
+  if (mode === 'renewDockLease') {
+    if (!active || !existing || (existing.holder !== caller.sub && !hasEffectiveRole(caller, 'Coordinator', ledger))) {
+      return reject('INVALID_TRANSITION', 'Acquire an active dock slot lease before renewing it.')
+    }
+    nextLeases[slotId] = { ...existing, leasedAt: at, expiresAt: computeClaimExpiry(at, DOCK_LEASE_MINUTES)! }
+    return {
+      ok: true,
+      ledger: {
+        version: ledger.version + 1,
+        bundles: ledger.bundles,
+        requests: ledger.requests,
+        ...ledgerMeta(ledger),
+        dockLeases: nextLeases,
+        events: [...ledger.events, {
+          event: { actor: 'Volunteer', label: `Renewed handoff dock lease (${slotId}) for ${DOCK_LEASE_MINUTES}m`, at },
+        }],
+      },
+    }
+  }
+  if (existing && existing.holder !== caller.sub && !hasEffectiveRole(caller, 'Coordinator', ledger)) {
+    return reject('FORBIDDEN', 'Only the dock lease holder or coordinator can release an active dock slot early.')
+  }
+  delete nextLeases[slotId]
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: ledger.bundles,
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      dockLeases: nextLeases,
+      events: [...ledger.events, {
+        event: { actor: 'Volunteer', label: `Released handoff dock lease (${slotId})`, at },
+      }],
+    },
+  }
+}
+
 export function applyCommand(
   ledger: Ledger,
   caller: Identity,
@@ -2953,6 +3244,13 @@ export function applyCommand(
     if (!destinationShelterId) return reject('INVALID_INPUT', 'Choose the destination from the split preview.')
     return acceptSplit(ledger, caller, target, destinationShelterId, at)
   }
+  if (action === 'acceptCombinedPlan') {
+    if (!destinationShelterId) return reject('INVALID_INPUT', 'Choose the second shelter before confirming a combined two-stop claim.')
+    return acceptCombinedPlan(ledger, caller, target, destinationShelterId, at)
+  }
+  if (action === 'acquireDockLease' || action === 'renewDockLease' || action === 'releaseDockLease') {
+    return handleDockLease(ledger, caller, action, extra?.dockSlotId, at)
+  }
   if (action === 'requestRelay') return requestRelay(ledger, caller, target, at)
   if (action === 'confirmRelay') return confirmRelay(ledger, target, at)
   if (action === 'refuseRelay') return refuseRelay(ledger, target, at)
@@ -2979,18 +3277,27 @@ export function applyCommand(
   if (action === 'claim' && bundle?.heldAtShelterId === shelterId) {
     return reject('INVALID_TRANSITION', 'This transferable stock is already stored at this shelter.')
   }
-  if (action === 'receive' && bundle?.status === 'in transit') {
-    const maxRetained = retainedQuantities(ledger, shelterId)[bundleId] ?? 0
-    if (extra?.acceptedQuantity != null) {
-      if (extra.acceptedQuantity > maxRetained) {
-        return reject('INVALID_TRANSITION', 'Accepted partial quantity cannot exceed remaining shelter need.')
-      }
-      if (extra.acceptedQuantity < bundle.quantity) {
-        return partialReceive(ledger, caller, bundleId, shelterId, extra.acceptedQuantity, extra.reason, at)
+  if (action === 'receive') {
+    if (extra?.handoffCode?.trim()) {
+      const checked = inspectHandoffCode(ledger, caller, extra.handoffCode, shelterId, at)
+      if (!checked.ok) return reject(checked.code as Rejection['code'], checked.message)
+      if (checked.bundleId && checked.bundleId !== bundleId) {
+        return reject('WRONG_SHELTER', `Code matches delivery ${checked.bundleId}, not ${bundleId}.`)
       }
     }
-    if (maxRetained < bundle.quantity) {
-      return reject('INVALID_TRANSITION', 'Review the revised delivery quantity before recording receipt.')
+    if (bundle?.status === 'in transit') {
+      const maxRetained = retainedQuantities(ledger, shelterId)[bundleId] ?? 0
+      if (extra?.acceptedQuantity != null) {
+        if (extra.acceptedQuantity > maxRetained) {
+          return reject('INVALID_TRANSITION', 'Accepted partial quantity cannot exceed remaining shelter need.')
+        }
+        if (extra.acceptedQuantity < bundle.quantity) {
+          return partialReceive(ledger, caller, bundleId, shelterId, extra.acceptedQuantity, extra.reason, at)
+        }
+      }
+      if (maxRetained < bundle.quantity) {
+        return reject('INVALID_TRANSITION', 'Review the revised delivery quantity before recording receipt.')
+      }
     }
   }
   if (action === 'claim' && bundle && (ledger.shelterOps?.[shelterId]?.temporarilyClosed || isShelterWindowClosed(ledger.shelterOps?.[shelterId], at))) {
@@ -3152,6 +3459,9 @@ export function applyCommand(
           ...(inTransitSince ? { inTransitSince } : {}),
           ...(escalatedAt ? { escalatedAt } : {}),
           ...(bundle?.parentId ? { parentId: bundle.parentId } : {}),
+          ...(savedBundle.status !== 'available'
+            ? { handoffCode: action === 'claim' ? formatHandoffCode(bundleId, ledger.version + 1) : (bundle?.handoffCode ?? formatHandoffCode(bundleId, claimVersion ?? ledger.version)) }
+            : {}),
           ...(locationId ? { locationId } : {}),
           ...(rootLotId ? { rootLotId } : {}),
           ...(ledger.shiftId ? { shiftId: ledger.shiftId } : {}),

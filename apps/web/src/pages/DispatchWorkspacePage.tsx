@@ -71,6 +71,10 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   closeShift: 'Shift closed with verified physical count',
   openNextShift: 'Next night shift opened with carried-forward stock and unmet needs',
   setPilotMode: 'Shift pilot supply boundary updated',
+  acceptCombinedPlan: '2-stop combined claim reserved across both shelters',
+  acquireDockLease: 'Dock slot leased for 10 minutes',
+  renewDockLease: 'Dock slot lease renewed',
+  releaseDockLease: 'Dock slot lease released',
 }
 
 interface DispatchWorkspaceProps {
@@ -687,6 +691,51 @@ function DispatchWorkspaceInner({
     })
   }
 
+  const previewCombinedPlanAction = async (bundleId: string, shelterId: string, destinationShelterId: string) => {
+    if (!cloud) throw new Error('Combined multi-stop previews require the AWS sandbox.')
+    const result = await cloud.previewCombinedPlan(bundleId, shelterId, destinationShelterId, activeOrgId, activeShiftId)
+    updateSnapshot(result.snapshot)
+    return result
+  }
+
+  const acceptCombinedPlanAction = (bundleId: string, shelterId: string, destinationShelterId: string) => {
+    if (!snapshot) return
+    submitCloud({
+      action: 'acceptCombinedPlan',
+      version: snapshot.version,
+      bundleId,
+      shelterId,
+      destinationShelterId,
+    })
+  }
+
+  const inspectHandoffCodeAction = async (code: string, shelterId?: string) => {
+    if (!cloud) return null
+    return cloud.inspectHandoffCode(code, shelterId, activeOrgId, activeShiftId)
+  }
+
+  const receiveWithCodeAction = (handoffCode: string, bundleId: string, shelterId: string) => {
+    if (!snapshot) return
+    submitCloud({
+      action: 'receive',
+      version: snapshot.version,
+      bundleId,
+      shelterId,
+      handoffCode,
+    })
+  }
+
+  const dockLeaseAction = (mode: 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease', dockSlotId: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: mode,
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      dockSlotId,
+    })
+  }
+
   const syncNow = () => {
     if (pending.current) void send(pending.current)
     else void refreshNow()
@@ -790,6 +839,11 @@ function DispatchWorkspaceInner({
           onOpenNextShift={openNextShiftAction}
           onExportShift={exportShiftAction}
           onSetPilotMode={setPilotModeAction}
+          onPreviewCombinedPlan={previewCombinedPlanAction}
+          onAcceptCombinedPlan={acceptCombinedPlanAction}
+          onInspectHandoffCode={inspectHandoffCodeAction}
+          onReceiveWithCode={receiveWithCodeAction}
+          onDockLease={dockLeaseAction}
           onSwitchShift={shiftId => {
             setActiveShiftId(shiftId)
             setEventOffset(0)

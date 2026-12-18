@@ -36,6 +36,7 @@ import {
   DiscrepancyResolutionPanel,
   ExceptionQueuePanel,
   FailedHandoffForm,
+  FieldToolsPanel,
   MatchRankingsPanel,
   NetworkExpansionControls,
   OrphanSurplusControls,
@@ -176,6 +177,11 @@ interface HeroStageProps {
   onOpenNextShift?: (nextShiftId?: string, shiftLabel?: string) => void
   onExportShift?: () => Promise<import('../../cloud.ts').ShiftExportResult | null>
   onSetPilotMode?: (pilotMode: 'all' | 'blanket-only') => void
+  onPreviewCombinedPlan?: (bundleId: string, shelterId: string, destinationShelterId: string) => Promise<import('../../cloud.ts').CombinedPreviewResult>
+  onAcceptCombinedPlan?: (bundleId: string, shelterId: string, destinationShelterId: string) => void
+  onInspectHandoffCode?: (code: string, shelterId?: string) => Promise<import('../../cloud.ts').HandoffInspection | null>
+  onReceiveWithCode?: (handoffCode: string, bundleId: string, shelterId: string) => void
+  onDockLease?: (mode: 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease', dockSlotId: string) => void
   onSwitchShift?: (shiftId: string) => void
   onPageEvents?: (nextOffset: number) => void
   onSyncNow?: () => void
@@ -230,6 +236,11 @@ export function HeroStage({
   onOpenNextShift,
   onExportShift,
   onSetPilotMode,
+  onPreviewCombinedPlan,
+  onAcceptCombinedPlan,
+  onInspectHandoffCode,
+  onReceiveWithCode,
+  onDockLease,
   onSwitchShift,
   onPageEvents,
   onSyncNow,
@@ -1482,9 +1493,29 @@ export function HeroStage({
                                       )}
                                     </p>
                                     {route?.pickupInstructions && (
-                                      <div className="rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-3.5 py-2.5 text-[12.5px] text-[var(--ink-primary)]">
-                                        <strong>Pickup instructions (assigned volunteer):</strong>{' '}
-                                        {route.pickupInstructions.pickupHours} · {route.pickupInstructions.landmark} · {route.pickupInstructions.gateNotes}
+                                      <div className="space-y-1 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-3.5 py-2.5 text-[12.5px] text-[var(--ink-primary)]">
+                                        <p>
+                                          <strong>Pickup instructions (assigned volunteer):</strong>{' '}
+                                          {route.pickupInstructions.pickupHours} · {route.pickupInstructions.landmark} · {route.pickupInstructions.gateNotes}
+                                        </p>
+                                        {route.pickupInstructions.entrancePin && (
+                                          <p className="flex flex-wrap items-center gap-2 text-[11.5px]">
+                                            <span className="font-mono">Entrance pin: {route.pickupInstructions.entrancePin}</span>
+                                            <a
+                                              href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(route.pickupInstructions.entrancePin)}`}
+                                              target="_blank"
+                                              rel="noreferrer"
+                                              className="font-medium text-[var(--primary)] underline-offset-4 hover:underline"
+                                            >
+                                              Open directions →
+                                            </a>
+                                            {route.handoffCode && (
+                                              <span className="font-mono rounded bg-[var(--surface-container-lowest)] px-1.5 py-0.5">
+                                                Code: {route.handoffCode}
+                                              </span>
+                                            )}
+                                          </p>
+                                        )}
                                       </div>
                                     )}
                                     <div className="relative flex flex-wrap gap-2">
@@ -1788,6 +1819,20 @@ export function HeroStage({
                           onSetPilotMode={onSetPilotMode}
                           onInviteMember={onInviteMember}
                           onRevokeMember={onRevokeMember}
+                        />
+                      </div>
+                    )}
+                    {cloudMode && snapshot && (
+                      <div className="order-11 lg:order-10">
+                        <FieldToolsPanel
+                          snapshot={snapshot}
+                          route={route}
+                          blocked={custodyBlocked}
+                          onPreviewCombinedPlan={onPreviewCombinedPlan}
+                          onAcceptCombinedPlan={onAcceptCombinedPlan}
+                          onInspectHandoffCode={onInspectHandoffCode}
+                          onReceiveWithCode={onReceiveWithCode}
+                          onDockLease={onDockLease}
                         />
                       </div>
                     )}

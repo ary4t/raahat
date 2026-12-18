@@ -878,3 +878,37 @@ test('full cancellation after pickup reroutes cleanly or uses supervised return 
   assert.deepEqual(br2Group.states, { available: 0, reserved: 0, inTransit: 0, returnPending: 20, delivered: 0 })
   assert.match(br2Group.nextAction, /count pending return/i)
 })
+
+test('getPublicDiscovery exposes approved shelter needs without private owner or event details', { timeout: 3000 }, async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event } = client()
+
+  for (const cmd of [
+    event(coordinator, 'register', 0),
+    event(managerA, 'request', 1),
+    event(volunteer1, 'claim', 2),
+  ]) assert.equal((await runCommand(cmd)).code, 'OK')
+
+  const publicResult = await handler({
+    identity: null,
+    info: { fieldName: 'getPublicDiscovery' },
+    arguments: {},
+  })
+  assert.equal(publicResult.ok, true)
+  const parsed = JSON.parse(publicResult.snapshot)
+  assert.equal(parsed.version, 3)
+  assert.equal(parsed.shelterNeeds.length, 1)
+  assert.equal(parsed.shelterNeeds[0].shelterId, 'A')
+  assert.equal(parsed.shelterNeeds[0].requested, 20)
+  assert.equal(parsed.shelterNeeds[0].reserved, 20)
+  assert.equal(parsed.shelterNeeds[0].inTransit, 0)
+  assert.equal(parsed.shelterNeeds[0].received, 0)
+  assert.equal(parsed.shelterNeeds[0].needed, 0)
+
+  const rawText = publicResult.snapshot
+  assert.equal(rawText.includes('volunteer-1'), false)
+  assert.equal(rawText.includes('events'), false)
+  assert.equal(rawText.includes('claimVersion'), false)
+  assert.equal(rawText.includes('returnReason'), false)
+})

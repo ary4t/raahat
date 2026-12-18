@@ -19,6 +19,15 @@ const schema = a.schema({
     snapshot: a.string().required(),
     plan: a.ref('SplitPlan'),
   }),
+  PublicDiscoveryResult: a.customType({
+    ok: a.boolean().required(),
+    version: a.integer().required(),
+    snapshot: a.string().required(),
+  }),
+  getPublicDiscovery: a.query()
+    .returns(a.ref('PublicDiscoveryResult'))
+    .authorization(allow => [allow.guest(), allow.groups(dispatchGroups)])
+    .handler(a.handler.function(dispatch)),
   getRun: a.query()
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])

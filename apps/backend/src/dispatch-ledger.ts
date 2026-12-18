@@ -591,6 +591,79 @@ export function dispatchSnapshot(ledger: Ledger, caller: Identity | null, nowIso
 
 export type DispatchSnapshot = ReturnType<typeof dispatchSnapshot>
 
+export interface PublicShelterNeedSummary {
+  shelterId: ShelterId
+  shelterName: string
+  distanceKm: number
+  item: Item
+  itemLabel: string
+  urgency: Urgency
+  requested: number
+  promised: number
+  reserved: number
+  inTransit: number
+  received: number
+  needed: number
+}
+
+export interface PublicDiscoverySnapshot {
+  version: number
+  points: Array<{ id: string; name: string }>
+  shelterNeeds: PublicShelterNeedSummary[]
+  availableByItem: Partial<Record<Item, number>>
+}
+
+/**
+ * Builds a public-only discovery summary that excludes private volunteer IDs,
+ * operational event logs, failed-handoff reasons, and internal claim metadata.
+ */
+export function publicDiscoverySnapshot(ledger: Ledger): PublicDiscoverySnapshot {
+  const sheltersList = allShelters(ledger)
+  const pointsList = allPoints(ledger)
+  const leaves = activeBundles(ledger)
+
+  const availableByItem: Partial<Record<Item, number>> = {}
+  for (const { bundle } of leaves) {
+    if (bundle.status === 'available') {
+      availableByItem[bundle.item] = (availableByItem[bundle.item] ?? 0) + bundle.quantity
+    }
+  }
+
+  const shelterNeeds: PublicShelterNeedSummary[] = sheltersList.flatMap(shelter => {
+    const req = ledger.requests[shelter.id]
+    if (!req) return []
+    const demand = demandFor(ledger, shelter.id)
+    let reserved = 0
+    let inTransit = 0
+    for (const { bundle } of leaves) {
+      if (bundle.shelterId !== shelter.id || bundle.item !== req.item) continue
+      if (bundle.status === 'reserved') reserved += bundle.quantity
+      else if (bundle.status === 'in transit') inTransit += bundle.quantity
+    }
+    return [{
+      shelterId: shelter.id,
+      shelterName: shelter.name,
+      distanceKm: shelter.distanceKm,
+      item: req.item,
+      itemLabel: itemLabel(req.item),
+      urgency: req.urgency ?? 'NORMAL',
+      requested: demand.requested,
+      promised: 0,
+      reserved,
+      inTransit,
+      received: demand.received,
+      needed: demand.needed,
+    }]
+  })
+
+  return {
+    version: ledger.version,
+    points: pointsList.map(({ id, name }) => ({ id, name })),
+    shelterNeeds,
+    availableByItem,
+  }
+}
+
 type Rejection = { ok: false; code: string; message: string }
 type Result = { ok: true; ledger: Ledger; code?: string; message?: string } | Rejection
 

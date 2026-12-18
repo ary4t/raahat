@@ -1233,6 +1233,20 @@ export function ExceptionQueuePanel({
                 <div className="text-[11.5px] text-[var(--ink-secondary)]">
                   Holder: <strong>{ex.holder}</strong> · Owner: <strong>{ex.responsibleRole}</strong> · Next: {ex.nextAction}
                 </div>
+                {ex.cutoff && (
+                  <div className="rounded-[6px] border border-[var(--border)] bg-[var(--surface-soft)] px-2.5 py-1.5 text-[11px] text-[var(--ink-secondary)]">
+                    <span className={`font-semibold ${ex.cutoff.feasible ? 'text-[var(--status-mint-ink)]' : 'text-[var(--danger-ink)]'}`}>
+                      {ex.cutoff.feasible && ex.cutoff.leaveByIso
+                        ? `Leave by ${ex.cutoff.leaveByIso.slice(11, 16)} UTC`
+                        : 'Cutoff missed / needs review'}
+                    </span>
+                    {' · '}
+                    <span>{ex.cutoff.confirmedBy}</span>
+                    {ex.cutoff.confirmedAt ? ` (${ex.cutoff.confirmedAt.slice(11, 16)} UTC)` : ''}
+                    {' · '}
+                    <span>{ex.cutoff.estimateSource}</span>
+                  </div>
+                )}
               </div>
               {onActException && (
                 <div className="flex flex-wrap gap-1.5">

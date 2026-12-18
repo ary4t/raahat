@@ -19,9 +19,23 @@ export interface MatchRanking {
   reason: string
 }
 
+export interface CutoffAssessment {
+  feasible: boolean
+  estimateKnown: boolean
+  travelMinutes: number | null
+  handoffMinutes: number
+  delayMinutes: number
+  leaveByIso: string | null
+  acceptingUntil: string
+  confirmedBy: string
+  confirmedAt: string | null
+  estimateSource: string
+  explanation: string
+}
+
 export interface ExceptionItem {
   key: string
-  kind: 'changed-trip' | 'unclaimed-critical' | 'expiring-relay' | 'late-transit' | 'pending-return' | 'disputed-receipt'
+  kind: 'changed-trip' | 'unclaimed-critical' | 'expiring-relay' | 'late-transit' | 'pending-return' | 'disputed-receipt' | 'missed-cutoff' | 'reopen-window'
   whatChanged: string
   holder: string
   responsibleRole: 'Coordinator' | 'Volunteer' | 'Shelter manager'
@@ -34,6 +48,7 @@ export interface ExceptionItem {
   escalatedAt: string | null
   bundleId?: string
   shelterId?: string
+  cutoff?: CutoffAssessment | null
 }
 
 export interface BundleDiscrepancy {
@@ -243,6 +258,7 @@ export interface DispatchRoute {
   pickupInstructions?: { pickupHours: string; landmark: string; gateNotes: string; entrancePin?: string | null } | null
   shelterInstructions?: { landmark: string | null; gateNotes: string | null; entrancePin?: string | null } | null
   handoffCode?: string | null
+  cutoff?: CutoffAssessment | null
   matchRankings?: MatchRanking[]
 }
 

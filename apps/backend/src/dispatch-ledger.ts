@@ -45,6 +45,8 @@ export interface ShelterOps {
   landmark?: string | null
   gateNotes?: string | null
   entrancePin?: string | null
+  confirmedBy?: string | null
+  windowSource?: string | null
 }
 
 export interface DetourOffer {
@@ -65,9 +67,23 @@ export interface ExceptionStateEntry {
   escalatedAt?: string
 }
 
+export interface CutoffAssessment {
+  feasible: boolean
+  estimateKnown: boolean
+  travelMinutes: number | null
+  handoffMinutes: number
+  delayMinutes: number
+  leaveByIso: string | null
+  acceptingUntil: string
+  confirmedBy: string
+  confirmedAt: string | null
+  estimateSource: string
+  explanation: string
+}
+
 export interface ExceptionItem {
   key: string
-  kind: 'changed-trip' | 'unclaimed-critical' | 'expiring-relay' | 'late-transit' | 'pending-return' | 'disputed-receipt'
+  kind: 'changed-trip' | 'unclaimed-critical' | 'expiring-relay' | 'late-transit' | 'pending-return' | 'disputed-receipt' | 'missed-cutoff' | 'reopen-window'
   whatChanged: string
   holder: string
   responsibleRole: 'Coordinator' | 'Volunteer' | 'Shelter manager'
@@ -80,6 +96,7 @@ export interface ExceptionItem {
   escalatedAt: string | null
   bundleId?: BundleId
   shelterId?: ShelterId
+  cutoff?: CutoffAssessment | null
 }
 
 export interface BundleDiscrepancy {
@@ -236,6 +253,7 @@ type Bundle = NonNullable<DemoState['bundle']> & {
   requestId?: string
   deliveryId?: string
   handoffCode?: string
+  verifiedReturn?: boolean
 }
 
 export interface Ledger {
@@ -523,6 +541,76 @@ function pointInstructionsFor(ledger: Ledger, bundleId: BundleId): { pickupHours
   }
 }
 
+function assessCutoffWindow(ledger: Ledger, shelterId: ShelterId, nowIso: string): CutoffAssessment | null {
+  const ops = ledger.shelterOps?.[shelterId]
+  if (!ops?.acceptingUntil) return null
+  const untilMs = Date.parse(ops.acceptingUntil)
+  if (!Number.isFinite(untilMs)) return null
+  const shelter = allShelters(ledger).find(s => s.id === shelterId)
+  const distanceKm = shelter?.distanceKm
+  const estimateKnown = typeof distanceKm === 'number' && Number.isFinite(distanceKm) && distanceKm > 0
+  const travelMinutes = estimateKnown
+    ? (Math.abs(distanceKm - 2.8) < 0.05 ? 15 : Math.max(4, Math.round(distanceKm * 5.36)))
+    : null
+  const handoffMinutes = 5
+  const delayMinutes = 5
+  const bufferMinutes = travelMinutes !== null ? travelMinutes + handoffMinutes + delayMinutes : null
+  const leaveByIso = bufferMinutes !== null ? new Date(untilMs - bufferMinutes * 60_000).toISOString() : null
+  const nowMs = Date.parse(nowIso)
+  const confirmedBy = ops.confirmedBy?.trim() || 'Shelter manager'
+  const estimateSource = ops.windowSource?.trim()
+    || (estimateKnown ? `Manual yard distance estimate (${distanceKm} km)` : 'Travel estimate unknown')
+
+  if (ops.temporarilyClosed) {
+    return {
+      feasible: false,
+      estimateKnown,
+      travelMinutes,
+      handoffMinutes,
+      delayMinutes,
+      leaveByIso,
+      acceptingUntil: ops.acceptingUntil,
+      confirmedBy,
+      confirmedAt: ops.lastConfirmedAt ?? null,
+      estimateSource,
+      explanation: `Gate temporarily closed (${ops.closureReason ?? 'needs shelter confirmation'}) — review before dispatch.`,
+    }
+  }
+  if (!estimateKnown || !leaveByIso) {
+    return {
+      feasible: false,
+      estimateKnown: false,
+      travelMinutes: null,
+      handoffMinutes,
+      delayMinutes,
+      leaveByIso: null,
+      acceptingUntil: ops.acceptingUntil,
+      confirmedBy,
+      confirmedAt: ops.lastConfirmedAt ?? null,
+      estimateSource: 'Travel estimate unknown',
+      explanation: 'Travel estimate unknown — requires coordinator review before dispatch.',
+    }
+  }
+  const feasible = Number.isFinite(nowMs) && nowMs <= Date.parse(leaveByIso)
+  const hhmm = leaveByIso.slice(11, 16)
+  const explanation = feasible
+    ? `Leave by ${hhmm} UTC (${travelMinutes}m travel + ${handoffMinutes}m handoff + ${delayMinutes}m delay · ${estimateSource})`
+    : `Missed leave-by cutoff (${hhmm} UTC) — review window with ${confirmedBy} (${estimateSource}).`
+  return {
+    feasible,
+    estimateKnown,
+    travelMinutes,
+    handoffMinutes,
+    delayMinutes,
+    leaveByIso,
+    acceptingUntil: ops.acceptingUntil,
+    confirmedBy,
+    confirmedAt: ops.lastConfirmedAt ?? null,
+    estimateSource,
+    explanation,
+  }
+}
+
 function isShelterWindowClosed(ops: ShelterOps | undefined, nowIso: string): boolean {
   if (!ops?.acceptingUntil) return false
   const untilMs = Date.parse(ops.acceptingUntil)
@@ -743,6 +831,7 @@ function routeFor(
     handoffCode: canSeeInstructions && visible && record && (record.status === 'reserved' || record.status === 'in transit' || record.status === 'delivered')
       ? (record.handoffCode ?? formatHandoffCode(deliveryId, record.claimVersion ?? ledger.version))
       : null,
+    cutoff: visible ? assessCutoffWindow(ledger, shelterId, nowIso) : null,
     matchRankings: visible ? computeMatchRankings(ledger, visibleShelters, record, nowIso) : [],
     assignedToMe: Boolean(visible && record.owner === caller.sub),
     bundleAtAnotherShelter: Boolean(!visible && (record || childElsewhere) && (hasEffectiveRole(caller, 'Coordinator', ledger) || hasEffectiveRole(caller, 'Volunteer', ledger))),
@@ -1026,6 +1115,23 @@ function buildExceptions(
           shelterId: bundle.shelterId,
         }))
       }
+      const inTransitCutoff = assessCutoffWindow(ledger, bundle.shelterId, nowIso)
+      if (inTransitCutoff && !inTransitCutoff.feasible) {
+        items.push(decorate({
+          key: `missed-cutoff:${id}`,
+          kind: 'missed-cutoff',
+          whatChanged: `${id} (${bundle.quantity} ${itemShortLabel(bundle.item)}) missed gate cutoff while in transit to ${shelterName}`,
+          holder,
+          responsibleRole: 'Coordinator',
+          nextAction: `${inTransitCutoff.explanation} Stock stays with driver.`,
+          sinceAt: inTransitCutoff.leaveByIso ?? latestEventAt,
+          ageMinutes: minutesBetween(inTransitCutoff.leaveByIso ?? latestEventAt, nowIso),
+          revision: bundle.claimVersion ?? ledger.version,
+          bundleId: id,
+          shelterId: bundle.shelterId,
+          cutoff: inTransitCutoff,
+        }))
+      }
     }
 
     if (bundle.status === 'in transit' && bundle.relayStatus === 'requested' && bundle.shelterId) {
@@ -1090,25 +1196,46 @@ function buildExceptions(
   }
 
   for (const shelter of visibleShelters) {
+    const ops = ledger.shelterOps?.[shelter.id]
+    const cutoff = assessCutoffWindow(ledger, shelter.id, nowIso)
+    const inspectedUsable = activeBundles(ledger).find(({ bundle }) => bundle.status === 'available' && bundle.verifiedReturn)
     for (const req of shelterItemRequests(ledger, shelter.id)) {
-      if (req.urgency !== 'CRITICAL') continue
-      const ops = ledger.shelterOps?.[shelter.id]
-      if (ops?.temporarilyClosed || isShelterWindowClosed(ops, nowIso)) continue
       const demand = demandFor(ledger, shelter.id, req.item)
-      if (demand.needed > 0 && demand.incoming === 0) {
+      if (demand.needed <= 0 || demand.incoming > 0) continue
+      if (cutoff && !ops?.temporarilyClosed && !isShelterWindowClosed(ops, nowIso) && inspectedUsable) {
         items.push(decorate({
-          key: `unclaimed-critical:${shelter.id}:${req.item}`,
-          kind: 'unclaimed-critical',
-          whatChanged: `${shelter.name} has ${demand.needed} unclaimed CRITICAL ${itemShortLabel(req.item)}`,
-          holder: 'Unassigned',
-          responsibleRole: 'Coordinator',
-          nextAction: 'Assign available matching bundle or split surplus',
+          key: `reopen-window:${shelter.id}:${req.item}`,
+          kind: 'reopen-window',
+          whatChanged: `${shelter.name} reopened until ${ops?.acceptingUntil ?? ''} (${demand.needed} needed · ${inspectedUsable.bundle.quantity} inspected usable at yard)`,
+          holder: 'Collection yard',
+          responsibleRole: cutoff.feasible ? 'Volunteer' : 'Coordinator',
+          nextAction: cutoff.feasible
+            ? `${cutoff.explanation} · Confirm capacity & claim ${inspectedUsable.id}`
+            : cutoff.explanation,
           sinceAt: ops?.lastConfirmedAt ?? latestEventAt,
           ageMinutes: minutesBetween(ops?.lastConfirmedAt ?? latestEventAt, nowIso),
           revision: ledger.version,
+          bundleId: inspectedUsable.id,
           shelterId: shelter.id,
+          cutoff,
         }))
+        continue
       }
+      if (req.urgency !== 'CRITICAL') continue
+      if (ops?.temporarilyClosed || isShelterWindowClosed(ops, nowIso)) continue
+      items.push(decorate({
+        key: `unclaimed-critical:${shelter.id}:${req.item}`,
+        kind: 'unclaimed-critical',
+        whatChanged: `${shelter.name} has ${demand.needed} unclaimed CRITICAL ${itemShortLabel(req.item)}`,
+        holder: 'Unassigned',
+        responsibleRole: 'Coordinator',
+        nextAction: 'Assign available matching bundle or split surplus',
+        sinceAt: ops?.lastConfirmedAt ?? latestEventAt,
+        ageMinutes: minutesBetween(ops?.lastConfirmedAt ?? latestEventAt, nowIso),
+        revision: ledger.version,
+        shelterId: shelter.id,
+        cutoff,
+      }))
     }
   }
 
@@ -1727,7 +1854,10 @@ function verifyReturn(
         status: 'available',
         owner: null,
         shelterId: null,
+        verifiedReturn: true,
         ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
+        ...(bundle.rootLotId ? { rootLotId: bundle.rootLotId } : {}),
+        ...(bundle.locationId ? { locationId: bundle.locationId } : {}),
         ...(bundle.bufferPool ? { bufferPool: true } : {}),
       }
     : {
@@ -2159,13 +2289,20 @@ export interface CommandArgs {
   dockSlotId?: string | null
 }
 
-function updateShelterStatus(ledger: Ledger, shelterId: ShelterId, extra: CommandArgs | undefined, at: string): Result {
+function updateShelterStatus(ledger: Ledger, shelterId: ShelterId, extra: CommandArgs | undefined, at: string, caller?: Identity): Result {
   const prev = ledger.shelterOps?.[shelterId] ?? {}
   if (extra?.acceptingUntil && Number.isNaN(Date.parse(extra.acceptingUntil))) {
     return reject('INVALID_INPUT', 'Enter a valid accepting-until time.')
   }
   const temporarilyClosed = extra?.temporarilyClosed ?? prev.temporarilyClosed ?? false
   const closureReason = extra?.reason?.trim() ?? prev.closureReason ?? null
+  const shelterNode = allShelters(ledger).find(s => s.id === shelterId)
+  const confirmedBy = caller && hasEffectiveRole(caller, 'Coordinator', ledger)
+    ? `Coordinator (${caller.sub})`
+    : `Shelter ${shelterId} manager`
+  const windowSource = shelterNode && shelterNode.distanceKm > 0
+    ? `Manual yard distance estimate (${shelterNode.distanceKm} km)`
+    : 'Unknown travel estimate'
   const nextOps: ShelterOps = {
     ...prev,
     ...(extra?.acceptingUntil !== undefined ? { acceptingUntil: extra.acceptingUntil } : {}),
@@ -2174,10 +2311,12 @@ function updateShelterStatus(ledger: Ledger, shelterId: ShelterId, extra: Comman
     ...(extra?.landmark !== undefined ? { landmark: extra.landmark?.trim() || null } : {}),
     ...(extra?.gateNotes !== undefined ? { gateNotes: extra.gateNotes?.trim() || null } : {}),
     ...(extra?.entrancePin !== undefined ? { entrancePin: extra.entrancePin?.trim() || null } : {}),
+    confirmedBy,
+    windowSource,
     lastConfirmedAt: at,
     nextConfirmationDue: computeClaimExpiry(at, 120) ?? null,
   }
-  const shelterName = allShelters(ledger).find(s => s.id === shelterId)?.name ?? shelterId
+  const shelterName = shelterNode?.name ?? shelterId
   return {
     ok: true,
     ledger: {
@@ -3229,7 +3368,7 @@ export function applyCommand(
   if (action === 'repackBundle') return repackBundle(ledger, target, extra?.splitQuantity, at)
   if (action === 'expireReservation') return expireReservation(ledger, target, at, extra?.claimId)
   if (action === 'escalateLateTransit') return escalateLateTransit(ledger, target, at)
-  if (action === 'updateShelterStatus') return updateShelterStatus(ledger, shelterId, extra, at)
+  if (action === 'updateShelterStatus') return updateShelterStatus(ledger, shelterId, extra, at, caller)
   if (action === 'updatePointInstructions') return updatePointInstructions(ledger, bundleId, extra, at)
   if (action === 'requestDetourConfirm') return requestDetourConfirm(ledger, caller, target, at)
   if (action === 'confirmDetour') return decideDetour(ledger, target, true, extra?.reason, at)
@@ -3300,8 +3439,14 @@ export function applyCommand(
       }
     }
   }
-  if (action === 'claim' && bundle && (ledger.shelterOps?.[shelterId]?.temporarilyClosed || isShelterWindowClosed(ledger.shelterOps?.[shelterId], at))) {
-    return reject('INVALID_TRANSITION', 'This shelter is temporarily closed or outside its accepting window.')
+  if (action === 'claim' && bundle) {
+    if (ledger.shelterOps?.[shelterId]?.temporarilyClosed || isShelterWindowClosed(ledger.shelterOps?.[shelterId], at)) {
+      return reject('INVALID_TRANSITION', 'This shelter is temporarily closed or outside its accepting window.')
+    }
+    const claimCutoff = assessCutoffWindow(ledger, shelterId, at)
+    if (claimCutoff && !claimCutoff.feasible) {
+      return reject('INVALID_TRANSITION', claimCutoff.explanation)
+    }
   }
 
   if (action === 'pickup' && bundle?.status === 'reserved') {
@@ -3340,11 +3485,19 @@ export function applyCommand(
     }
     const req = findRequestFor(ledger, shelterId, bundle.item)
     const retained = retainedQuantities(ledger, shelterId, bundle.item)[bundleId] ?? 0
-    if (!req || req.item !== bundle.item || retained < bundle.quantity) {
+    const pickupCutoff = assessCutoffWindow(ledger, shelterId, at)
+    const pickupBlockedByGateOrCutoff = Boolean(
+      ledger.shelterOps?.[shelterId]?.temporarilyClosed
+      || isShelterWindowClosed(ledger.shelterOps?.[shelterId], at)
+      || (pickupCutoff && !pickupCutoff.feasible),
+    )
+    if (!req || req.item !== bundle.item || retained < bundle.quantity || pickupBlockedByGateOrCutoff) {
       return {
         ok: true,
         code: 'CLAIM_RELEASED',
-        message: 'Claim released. Leave the bundle at the pickup point.',
+        message: pickupBlockedByGateOrCutoff && pickupCutoff && !pickupCutoff.feasible
+          ? `Claim released at pickup: ${pickupCutoff.explanation}`
+          : 'Claim released. Leave the bundle at the pickup point.',
         ledger: {
           version: ledger.version + 1,
           bundles: {
@@ -3355,6 +3508,7 @@ export function applyCommand(
               status: 'available',
               owner: null,
               shelterId: null,
+              ...(bundle.verifiedReturn ? { verifiedReturn: true } : {}),
               ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
               ...(bundle.rootLotId ? { rootLotId: bundle.rootLotId } : {}),
               ...(bundle.locationId ? { locationId: bundle.locationId } : {}),
@@ -3367,7 +3521,13 @@ export function applyCommand(
           events: [...ledger.events, {
             bundleId,
             shelterId,
-            event: { actor: 'Volunteer', label: 'Claim released at pickup because destination demand no longer fits', at },
+            event: {
+              actor: 'Volunteer',
+              label: pickupBlockedByGateOrCutoff
+                ? `Claim released at pickup: ${pickupCutoff?.explanation ?? 'shelter gate changed'}`
+                : 'Claim released at pickup because destination demand no longer fits',
+              at,
+            },
           }],
         },
       }

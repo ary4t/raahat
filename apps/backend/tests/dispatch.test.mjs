@@ -1554,3 +1554,50 @@ test('M11 supports verified entrance pins, non-mutating handoff codes with guard
   const postTakeoverSnap = JSON.parse(takeoverRes.snapshot)
   assert.equal(postTakeoverSnap.routes.find(r => r.deliveryBundleId === 'BR-001-B').state.bundle.status, 'reserved')
 })
+
+test('M12 verifies two independent accounts reconcile dropped pickup with zero duplicate custody change and zero credential/pledge leaks', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { read, event } = client()
+
+  // Start at physically checked stock at yard BR-001 (18 blanket need at Shelter A, 12 checked in)
+  const reg12 = event(coordinator, 'register', 0, 'BR-001', 'A')
+  reg12.arguments.item = 'BLANKET'
+  reg12.arguments.quantity = 12
+  assert.equal((await runCommand(reg12)).code, 'OK')
+
+  const req18 = event(managerA, 'request', 1, 'BR-001', 'A')
+  req18.arguments.item = 'BLANKET'
+  req18.arguments.quantity = 18
+  assert.equal((await runCommand(req18)).code, 'OK')
+
+  // Phone A (volunteer1) claims and submits pickup whose response drops before receipt is read by client
+  assert.equal((await runCommand(event(volunteer1, 'claim', 2, 'BR-001', 'A'))).code, 'OK')
+  const droppedPickup = event(volunteer1, 'pickup', 3, 'BR-001', 'A')
+  const firstPickupOutcome = await runCommand(droppedPickup)
+  assert.equal(firstPickupOutcome.code, 'OK')
+
+  // Phone A reloads and reconciles using the EXACT operationId -> idempotent replay produces ONE pickup event (version unchanged)
+  const replayOutcome = await runCommand(droppedPickup)
+  assert.equal(replayOutcome.code, 'OK')
+  const afterReplay = JSON.parse(replayOutcome.snapshot)
+  assert.equal(afterReplay.version, 4)
+  assert.equal(afterReplay.routes.find(r => r.bundleId === 'BR-001' && r.shelterId === 'A').state.events.filter(e => e.label.includes('collected the bundle')).length, 1)
+
+  // Phone B (managerA, separate account) performs a fresh read -> sees exact same bundle, version 4, quantity 12, then confirms receipt
+  const phoneBSnap = await read(managerA)
+  assert.equal(phoneBSnap.version, 4)
+  const routeOnB = phoneBSnap.routes.find(r => r.bundleId === 'BR-001' && r.shelterId === 'A')
+  assert.equal(routeOnB.state.bundle.status, 'in transit')
+  assert.equal(routeOnB.state.bundle.quantity, 12)
+
+  assert.equal((await runCommand(event(managerA, 'receive', 4, 'BR-001', 'A'))).code, 'OK')
+
+  // Signed-out / public discovery read sees no private user IDs, credentials, or donor pledges
+  const pubRaw = (await handler({ info: { fieldName: 'getPublicDiscovery' }, arguments: {} })).snapshot
+  assert.equal(pubRaw.includes('v1@'), false)
+  assert.equal(pubRaw.includes('operationId'), false)
+  const pubSnap = JSON.parse(pubRaw)
+  assert.equal(pubSnap.shelterNeeds.find(n => n.shelterId === 'A').received, 12)
+  assert.equal(pubSnap.shelterNeeds.find(n => n.shelterId === 'A').needed, 6)
+})

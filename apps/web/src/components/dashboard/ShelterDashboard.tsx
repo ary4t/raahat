@@ -212,7 +212,7 @@ export function ShelterDashboard() {
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       greetingTitle={`Hello, ${greetingName}`}
-      greetingSubtitle={`Published needs sync live to Explore Needs. Confirming receipts updates open quantities immediately.`}
+      greetingSubtitle={`Practice shelter board on this device. Open Live Dispatch Workspace for shared multi-device AWS custody updates.`}
       headerActions={
         <Button variant="primary" size="md" onClick={openNewRequestForm} leftIcon={<Plus className="h-4 w-4" />}>
           Request supplies

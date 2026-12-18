@@ -60,7 +60,7 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
             Welcome{onboardingProfile?.fullName ? `, ${onboardingProfile.fullName}` : user?.email ? `, ${user.email}` : ''}
           </h1>
           <p className="type-body mt-1 text-[var(--ink-secondary)]">
-            All three role dashboards and the public discovery site stay synchronised on live unit counts.
+            Sample pledge &amp; dashboard practice runs are saved on this device; open Live Dispatch Workspace for shared AWS stock.
           </p>
         </div>
 
@@ -77,12 +77,17 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
 
       <div className="mt-6 flex flex-wrap items-center gap-2 text-[13px] text-[var(--ink-secondary)]">
         <span>Connection:</span>
-        <StatusBadge tone={cloudMode ? 'active' : 'neutral'}>
-          {cloudMode ? 'Cloud sync active' : 'Live community sync'}
+        <StatusBadge tone="neutral">
+          Sample/practice tabs: this device only
         </StatusBadge>
+        {cloudMode && (
+          <StatusBadge tone="active">
+            AWS dispatch available at /dispatch
+          </StatusBadge>
+        )}
         {cloudDiscovery && (
           <StatusBadge tone="verified">
-            Live directory ({cloudDiscovery.shelterNeeds.length} shelter requests)
+            AWS public directory ({cloudDiscovery.shelterNeeds.length} shelter requests)
           </StatusBadge>
         )}
         {user?.groups.length ? (
@@ -127,7 +132,7 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
         <Card variant="tinted" tint="sky">
           <CardHeader>
             <HandHeart className="h-5 w-5 text-[var(--primary)]" />
-            <StatusBadge tone="active">Live now</StatusBadge>
+            <StatusBadge tone="neutral">Practice · this device</StatusBadge>
           </CardHeader>
           <CardBody>
             <h2 className="type-h3 text-[var(--ink-primary)]">Volunteer workspace</h2>
@@ -145,7 +150,7 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
         <Card variant="tinted" tint="peach">
           <CardHeader>
             <Building2 className="h-5 w-5 text-[var(--tertiary)]" />
-            <StatusBadge tone="active">Live now</StatusBadge>
+            <StatusBadge tone="neutral">Practice · this device</StatusBadge>
           </CardHeader>
           <CardBody>
             <h2 className="type-h3 text-[var(--ink-primary)]">Shelter workspace</h2>
@@ -163,7 +168,7 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
         <Card variant="tinted" tint="mint">
           <CardHeader>
             <HeartHandshake className="h-5 w-5 text-[var(--accent-mint)]" />
-            <StatusBadge tone="active">Live now</StatusBadge>
+            <StatusBadge tone="neutral">Practice · this device</StatusBadge>
           </CardHeader>
           <CardBody>
             <h2 className="type-h3 text-[var(--ink-primary)]">Coordinator &amp; Dispatch</h2>
@@ -184,11 +189,10 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 id="my-commitments-heading" className="type-h3 text-[var(--ink-primary)]">
-              My supply commitments
+              Practice donations · saved on this device
             </h2>
             <p className="text-[13.5px] text-[var(--ink-secondary)]">
-              Promised contributions release automatically if expired before drop-off and count as received only upon
-              physical confirmation.
+              Sample pledges stay on this browser only and create zero AWS dispatchable stock until M15 hub intake links.
             </p>
           </div>
           <Button to={ROUTES.explore} variant="outline" size="sm">

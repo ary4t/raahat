@@ -16,12 +16,38 @@ const schema = a.schema({
     destinationShelterId: a.string().required(),
     destinationQuantity: a.integer().required(),
   }),
+  CombinedStop: a.customType({
+    shelterId: a.string().required(),
+    shelterName: a.string().required(),
+    quantity: a.integer().required(),
+    distanceKm: a.float().required(),
+  }),
+  CombinedPlan: a.customType({
+    version: a.integer().required(),
+    bundleId: a.string().required(),
+    totalQuantity: a.integer().required(),
+    totalDistanceKm: a.float().required(),
+    stops: a.ref('CombinedStop').array().required(),
+  }),
+  HandoffInspection: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    bundleId: a.string(),
+    shelterId: a.string(),
+    shelterName: a.string(),
+    item: a.string(),
+    quantity: a.integer(),
+    status: a.string(),
+    handoffCode: a.string(),
+  }),
   DispatchResult: a.customType({
     ok: a.boolean().required(),
     code: a.string().required(),
     message: a.string().required(),
     snapshot: a.string().required(),
     plan: a.ref('SplitPlan'),
+    combinedPlan: a.ref('CombinedPlan'),
   }),
   PublicDiscoveryResult: a.customType({
     ok: a.boolean().required(),
@@ -66,6 +92,27 @@ const schema = a.schema({
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(['Volunteer'])])
     .handler(a.handler.function(dispatch)),
+  previewCombinedPlan: a.query()
+    .arguments({
+      bundleId: a.string().required(),
+      shelterId: a.string().required(),
+      destinationShelterId: a.string().required(),
+      orgId: a.string(),
+      shiftId: a.string(),
+    })
+    .returns(a.ref('DispatchResult'))
+    .authorization(allow => [allow.groups(['Volunteer'])])
+    .handler(a.handler.function(dispatch)),
+  inspectHandoffCode: a.query()
+    .arguments({
+      code: a.string().required(),
+      shelterId: a.string(),
+      orgId: a.string(),
+      shiftId: a.string(),
+    })
+    .returns(a.ref('HandoffInspection'))
+    .authorization(allow => [allow.groups(dispatchGroups)])
+    .handler(a.handler.function(dispatch)),
   runCommand: a.mutation()
     .arguments({
       operationId: a.string().required(),
@@ -106,6 +153,9 @@ const schema = a.schema({
       shiftLabel: a.string(),
       physicalCount: a.integer(),
       pilotMode: a.string(),
+      entrancePin: a.string(),
+      handoffCode: a.string(),
+      dockSlotId: a.string(),
     })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])

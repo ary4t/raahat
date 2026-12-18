@@ -2,8 +2,11 @@ import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { ITEM_CATALOG, itemShortLabel, type Item, type Urgency } from '@raahat/workflow'
 import type {
   BundleDiscrepancy,
+  CombinedPreviewResult,
   DetourOffer,
+  DispatchRoute,
   ExceptionItem,
+  HandoffInspection,
   MatchRanking,
   OrgMemberSummary,
   ReconciliationSummary,
@@ -12,6 +15,7 @@ import type {
   SplitPlan,
   SplitPreviewResult,
 } from '../../cloud.ts'
+import { fieldText, translateCustodyStatus, type DispatchLocale } from '../../lib/i18n.ts'
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 
 function readDraftValue(draftKey: string | undefined): string | null {
@@ -2058,6 +2062,333 @@ export function ShiftOperationsPanel({
             </div>
           </div>
         )}
+      </div>
+    </section>
+  )
+}
+
+interface FieldToolsPanelProps {
+  snapshot: Snapshot
+  route?: DispatchRoute
+  blocked: boolean
+  onPreviewCombinedPlan?: (bundleId: string, shelterId: string, destinationShelterId: string) => Promise<CombinedPreviewResult>
+  onAcceptCombinedPlan?: (bundleId: string, shelterId: string, destinationShelterId: string) => void
+  onInspectHandoffCode?: (code: string, shelterId?: string) => Promise<HandoffInspection | null>
+  onReceiveWithCode?: (handoffCode: string, bundleId: string, shelterId: string) => void
+  onDockLease?: (mode: 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease', dockSlotId: string) => void
+}
+
+export function FieldToolsPanel({
+  snapshot,
+  route,
+  blocked,
+  onPreviewCombinedPlan,
+  onAcceptCombinedPlan,
+  onInspectHandoffCode,
+  onReceiveWithCode,
+  onDockLease,
+}: FieldToolsPanelProps) {
+  const [locale, setLocale] = useState<DispatchLocale>('en')
+  const copy = fieldText(locale)
+  const [scanInput, setScanInput] = useState('')
+  const [inspection, setInspection] = useState<HandoffInspection | null>(null)
+  const [voiceDraft, setVoiceDraft] = useState('')
+  const [listening, setListening] = useState(false)
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null)
+  const [stop1, setStop1] = useState(snapshot.shelters[0]?.id ?? 'A')
+  const [stop2, setStop2] = useState(snapshot.shelters[1]?.id ?? 'B')
+  const [combinedPreview, setCombinedPreview] = useState<CombinedPreviewResult | null>(null)
+  const [dockSlotId, setDockSlotId] = useState(`DOCK#${route?.bundleId ?? 'BR-001'}`)
+  const scanInputId = useId()
+  const voiceInputId = useId()
+
+  useEffect(() => {
+    if (route?.handoffCode) setScanInput(route.handoffCode)
+  }, [route?.handoffCode])
+
+  function startVoiceDraft() {
+    type SpeechWindow = Window & {
+      SpeechRecognition?: new () => { lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onerror: () => void; start: () => void }
+      webkitSpeechRecognition?: new () => { lang: string; onresult: (e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void; onerror: () => void; start: () => void }
+    }
+    const win = window as SpeechWindow
+    const Recognition = win.SpeechRecognition ?? win.webkitSpeechRecognition
+    if (!Recognition) {
+      setVoiceNotice(copy.voiceUnsupported)
+      setVoiceDraft(prev => prev || (locale === 'hi' ? 'शेल्टर पर सप्लाई पहुंच गई — समीक्षा के बाद पक्का करें' : 'Arrived at gate — review before confirming receipt'))
+      return
+    }
+    const rec = new Recognition()
+    rec.lang = locale === 'hi' ? 'hi-IN' : 'en-IN'
+    setListening(true)
+    setVoiceNotice(copy.voiceListening)
+    rec.onresult = event => {
+      const spoken = event.results[0]?.[0]?.transcript ?? ''
+      setVoiceDraft(spoken)
+      setListening(false)
+      setVoiceNotice('Draft ready — review before submitting')
+    }
+    rec.onerror = () => {
+      setListening(false)
+      setVoiceNotice(copy.voiceUnsupported)
+    }
+    rec.start()
+  }
+
+  async function handleInspectCode(e: FormEvent) {
+    e.preventDefault()
+    if (!onInspectHandoffCode || !scanInput.trim()) return
+    const result = await onInspectHandoffCode(scanInput.trim(), route?.shelterId)
+    setInspection(result)
+  }
+
+  async function handlePreviewCombined() {
+    if (!onPreviewCombinedPlan || !route) return
+    const res = await onPreviewCombinedPlan(route.bundleId, stop1, stop2)
+    setCombinedPreview(res)
+  }
+
+  const activeLeases = snapshot.dockLeases ?? []
+  const currentStatus = route?.state.bundle?.status ?? 'available'
+  const activeBundleId = route?.deliveryBundleId ?? route?.bundleId ?? 'BR-001'
+  const pin = route?.pickupInstructions?.entrancePin ?? route?.shelterInstructions?.entrancePin ?? null
+
+  return (
+    <section
+      aria-label="M11 field verification and dispatch tools"
+      className="card-tactile rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
+        <div>
+          <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--ink-tertiary)]">
+            M11 · FIELD TOOLS & HANDOFF SAFETY
+          </p>
+          <h3 className="text-[15px] font-semibold text-[var(--ink-primary)]">{copy.title}</h3>
+        </div>
+        <button
+          type="button"
+          onClick={() => setLocale(prev => (prev === 'en' ? 'hi' : 'en'))}
+          className="type-mono rounded-[6px] border border-[var(--primary)] bg-[var(--tint-sky)] px-3 py-1 text-[11px] font-semibold text-[var(--primary)]"
+        >
+          {copy.langToggle}
+        </button>
+      </div>
+
+      <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+        <p className="text-[12px] font-semibold text-[var(--ink-primary)]">
+          {locale === 'hi' ? 'वर्तमान स्थिति (हिंदी / EN):' : 'Current bundle meaning:'}{' '}
+          <span className="font-normal text-[var(--ink-secondary)]">
+            {translateCustodyStatus(currentStatus, locale)}
+          </span>
+        </p>
+        {pin && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--ink-secondary)]">
+            <span className="type-mono rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5">
+              {copy.entrancePinLabel}: <strong>{pin}</strong>
+            </span>
+            <a
+              href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(pin)}`}
+              target="_blank"
+              rel="noreferrer"
+              className="font-medium text-[var(--primary)] underline-offset-4 hover:underline"
+            >
+              {copy.gateDirections} →
+            </a>
+          </div>
+        )}
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={startVoiceDraft}
+            className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)]"
+          >
+            {listening ? copy.voiceListening : copy.voiceDraftBtn}
+          </button>
+          <input
+            id={voiceInputId}
+            type="text"
+            value={voiceDraft}
+            onChange={e => setVoiceDraft(e.target.value)}
+            placeholder={voiceNotice ?? 'Draft field note — never auto-submitted'}
+            aria-label="Field voice draft note"
+            className="min-w-[200px] flex-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+          />
+        </div>
+      </div>
+
+      <div className="mt-3 grid gap-3 lg:grid-cols-2">
+        <div className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+          <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
+            {copy.handoffCodeLabel}
+          </p>
+          {route?.handoffCode && (
+            <p className="mt-1 text-[12px] text-[var(--ink-secondary)]">
+              Active delivery code ({activeBundleId}):{' '}
+              <strong className="type-mono rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--ink-primary)]">
+                {route.handoffCode}
+              </strong>
+            </p>
+          )}
+          <form onSubmit={e => void handleInspectCode(e)} className="mt-2 flex flex-wrap items-center gap-2">
+            <label htmlFor={scanInputId} className="sr-only">Handoff verification code</label>
+            <input
+              id={scanInputId}
+              type="text"
+              value={scanInput}
+              onChange={e => setScanInput(e.target.value)}
+              placeholder={copy.scanPlaceholder}
+              className="type-mono min-w-[160px] flex-1 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+            />
+            <MagneticButton type="submit" variant="secondary" disabled={!onInspectHandoffCode} className="!px-2.5 !py-1 !text-[11px]">
+              {copy.verifyCodeBtn}
+            </MagneticButton>
+          </form>
+          {inspection && (
+            <div className={`mt-2 rounded border px-2.5 py-2 text-[11.5px] ${
+              inspection.ok
+                ? 'border-[var(--status-mint-ink)] bg-[var(--tint-mint)] text-[var(--ink-primary)]'
+                : 'border-[var(--danger-ink)] bg-[var(--error-bg)] text-[var(--error-ink)]'
+            }`}>
+              <p className="font-semibold">
+                [{inspection.code}] {inspection.message}
+              </p>
+              {inspection.ok && inspection.bundleId && inspection.shelterId && (
+                <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Destination: <strong>{inspection.shelterName}</strong> · Count: <strong>{inspection.quantity}</strong>{' '}
+                    ({inspection.status})
+                  </span>
+                  {inspection.status === 'in transit' && onReceiveWithCode && (
+                    <MagneticButton
+                      type="button"
+                      variant="primary"
+                      disabled={blocked}
+                      onClick={() => onReceiveWithCode(inspection.handoffCode ?? scanInput, inspection.bundleId!, inspection.shelterId!)}
+                      className="!px-2.5 !py-1 !text-[11px]"
+                    >
+                      {copy.confirmWithCodeBtn}
+                    </MagneticButton>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+          <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
+            {copy.combinedTitle}
+          </p>
+          {snapshot.shelters.length >= 2 && route && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <select
+                value={stop1}
+                onChange={e => setStop1(e.target.value)}
+                aria-label="Stop 1 shelter"
+                className="rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+              >
+                {snapshot.shelters.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+              <span className="text-[11px] text-[var(--ink-tertiary)]">+</span>
+              <select
+                value={stop2}
+                onChange={e => setStop2(e.target.value)}
+                aria-label="Stop 2 shelter"
+                className="rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[12px]"
+              >
+                {snapshot.shelters.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+              </select>
+              {onPreviewCombinedPlan && (
+                <MagneticButton
+                  type="button"
+                  variant="secondary"
+                  disabled={blocked || !snapshot.canVolunteer}
+                  onClick={() => void handlePreviewCombined()}
+                  className="!px-2.5 !py-1 !text-[11px]"
+                >
+                  {copy.previewCombinedBtn}
+                </MagneticButton>
+              )}
+            </div>
+          )}
+          {combinedPreview && (
+            <div className="mt-2 rounded border border-[var(--border)] bg-[var(--surface)] p-2 text-[11.5px]">
+              {combinedPreview.ok && combinedPreview.combinedPlan ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {combinedPreview.combinedPlan.stops.map(s => `${s.shelterName}: ${s.quantity}`).join(' + ')} (
+                    {combinedPreview.combinedPlan.totalDistanceKm} km)
+                  </span>
+                  {onAcceptCombinedPlan && (
+                    <MagneticButton
+                      type="button"
+                      variant="primary"
+                      disabled={blocked}
+                      onClick={() =>
+                        onAcceptCombinedPlan(
+                          combinedPreview.combinedPlan!.bundleId,
+                          combinedPreview.combinedPlan!.stops[0].shelterId,
+                          combinedPreview.combinedPlan!.stops[1].shelterId,
+                        )
+                      }
+                      className="!px-2.5 !py-1 !text-[11px]"
+                    >
+                      {copy.acceptCombinedBtn}
+                    </MagneticButton>
+                  )}
+                </div>
+              ) : (
+                <span className="text-[var(--danger-ink)]">{combinedPreview.message}</span>
+              )}
+            </div>
+          )}
+
+          {onDockLease && (
+            <div className="mt-2.5 border-t border-[var(--border)] pt-2.5">
+              <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
+                {copy.dockTitle}
+              </p>
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={dockSlotId}
+                  onChange={e => setDockSlotId(e.target.value)}
+                  aria-label="Dock slot ID"
+                  className="type-mono w-32 rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px]"
+                />
+                <button
+                  type="button"
+                  disabled={blocked}
+                  onClick={() => onDockLease('acquireDockLease', dockSlotId)}
+                  className="type-mono rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] hover:border-[var(--primary)] disabled:opacity-40"
+                >
+                  {copy.acquireDockBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={blocked}
+                  onClick={() => onDockLease('renewDockLease', dockSlotId)}
+                  className="type-mono rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] hover:border-[var(--primary)] disabled:opacity-40"
+                >
+                  {copy.renewDockBtn}
+                </button>
+                <button
+                  type="button"
+                  disabled={blocked}
+                  onClick={() => onDockLease('releaseDockLease', dockSlotId)}
+                  className="type-mono rounded border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-[11px] hover:border-[var(--primary)] disabled:opacity-40"
+                >
+                  {copy.releaseDockBtn}
+                </button>
+              </div>
+              {activeLeases.length > 0 && (
+                <p className="type-mono mt-1.5 text-[10.5px] text-[var(--ink-tertiary)]">
+                  Active slot lease: {activeLeases.map(l => `${l.slotId} (until ${l.expiresAt.slice(11, 16)} UTC)`).join(', ')}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </section>
   )

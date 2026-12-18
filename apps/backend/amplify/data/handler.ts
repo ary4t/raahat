@@ -3,9 +3,9 @@ import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-s
 import type { Schema } from './resource'
 import {
   applyCommand, canCommand, DEFAULT_ORG_ID, DEFAULT_SHIFT_ID, dispatchGroups, dispatchSnapshot,
-  emptyLedger, exportShiftCloseout, findShelter, findTarget, isCallerAuthorizedForOrg, normalizeLedger,
-  proposeSplit, publicDiscoverySnapshot, restoreShiftBackup,
-  type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
+  emptyLedger, exportShiftCloseout, findShelter, findTarget, inspectHandoffCode, isCallerAuthorizedForOrg,
+  normalizeLedger, proposeCombinedPlan, proposeSplit, publicDiscoverySnapshot, restoreShiftBackup,
+  type CombinedPlan, type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
 } from '../../src/dispatch-ledger.ts'
 
 type Receipt = {
@@ -25,12 +25,16 @@ type ExportHandler = Schema['exportShift']['functionHandler']
 type RestoreHandler = Schema['restoreShift']['functionHandler']
 type CommandHandler = Schema['runCommand']['functionHandler']
 type PreviewHandler = Schema['previewSplit']['functionHandler']
+type PreviewCombinedHandler = Schema['previewCombinedPlan']['functionHandler']
+type InspectCodeHandler = Schema['inspectHandoffCode']['functionHandler']
 type QueryEvent = Parameters<QueryHandler>[0]
 type PublicDiscoveryEvent = Parameters<PublicDiscoveryHandler>[0]
 type ExportEvent = Parameters<ExportHandler>[0]
 type RestoreEvent = Parameters<RestoreHandler>[0]
 type CommandEvent = Parameters<CommandHandler>[0]
 type PreviewEvent = Parameters<PreviewHandler>[0]
+type PreviewCombinedEvent = Parameters<PreviewCombinedHandler>[0]
+type InspectCodeEvent = Parameters<InspectCodeHandler>[0]
 
 const table = process.env.RUN_TABLE!
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
@@ -80,6 +84,7 @@ function response(
   message = '',
   plan: SplitPlan | null = null,
   pagination?: { eventOffset?: number | null; eventLimit?: number | null },
+  combinedPlan: CombinedPlan | null = null,
 ) {
   return {
     ok: code === 'OK' || code === 'CLAIM_RELEASED',
@@ -90,6 +95,7 @@ function response(
       ...(pagination?.eventLimit != null ? { eventLimit: pagination.eventLimit } : {}),
     })),
     plan,
+    combinedPlan,
   }
 }
 
@@ -175,6 +181,32 @@ export const previewSplit = (async (event: PreviewEvent) => {
     : response(ledger, caller, result.code, result.message)
 }) satisfies PreviewHandler
 
+export const previewCombinedPlan = (async (event: PreviewCombinedEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller?.groups.includes('Volunteer')) {
+    return response(emptyLedger, null, 'FORBIDDEN', 'Only a volunteer can preview a combined claim.')
+  }
+  const { bundleId, shelterId, destinationShelterId, orgId, shiftId } = event.arguments
+  const ledger = await readLedger(orgId, shiftId)
+  if (!isCallerAuthorizedForOrg(caller, ledger)) {
+    return response(emptyLedger, null, 'FORBIDDEN', 'Cross-organization access denied.')
+  }
+  const result = proposeCombinedPlan(ledger, caller, bundleId, shelterId, destinationShelterId, new Date().toISOString())
+  return result.ok
+    ? response(ledger, caller, 'OK', '', null, undefined, result.plan)
+    : response(ledger, caller, result.code, result.message)
+}) satisfies PreviewCombinedHandler
+
+export const inspectHandoffCodeHandler = (async (event: InspectCodeEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.' }
+  }
+  const { code, shelterId, orgId, shiftId } = event.arguments
+  const ledger = await readLedger(orgId, shiftId)
+  return inspectHandoffCode(ledger, caller, code, shelterId, new Date().toISOString())
+}) satisfies InspectCodeHandler
+
 export const runCommand = (async (event: CommandEvent) => {
   const caller = identityOf(event.identity)
   const {
@@ -182,7 +214,7 @@ export const runCommand = (async (event: CommandEvent) => {
     returnReason, returnedQuantity, item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity, claimId,
     acceptingUntil, temporarilyClosed, reason, acceptedQuantity, discrepancyStatus, exceptionKey,
     pickupHours, landmark, gateNotes, lotId, memberId, displayName, memberRole, assignedHubIds, assignedShelterIds,
-    nextShiftId, shiftLabel, physicalCount, pilotMode,
+    nextShiftId, shiftLabel, physicalCount, pilotMode, entrancePin, handoffCode, dockSlotId,
   } = event.arguments
   const scope = resolveScope(orgId, shiftId)
   const name = action as CommandName
@@ -209,7 +241,9 @@ export const runCommand = (async (event: CommandEvent) => {
     || (name !== 'receive' && acceptedQuantity != null)
     || (name !== 'resolveDiscrepancy' && name !== 'acknowledgePartialRemaining' && discrepancyStatus != null)
     || (name !== 'acknowledgeException' && name !== 'declineException' && name !== 'escalateException' && exceptionKey != null)
-    || (name !== 'updateShelterStatus' && name !== 'updatePointInstructions' && (pickupHours != null || landmark != null || gateNotes != null))
+    || (name !== 'updateShelterStatus' && name !== 'updatePointInstructions' && (pickupHours != null || landmark != null || gateNotes != null || entrancePin != null))
+    || (name !== 'receive' && handoffCode != null)
+    || (!['acquireDockLease', 'renewDockLease', 'releaseDockLease'].includes(name) && dockSlotId != null)
     || (name !== 'register' && name !== 'registerLot' && lotId != null)
     || (name !== 'inviteMember' && name !== 'revokeMember' && memberId != null)
     || (name !== 'inviteMember' && (displayName != null || memberRole != null || assignedHubIds != null || assignedShelterIds != null))
@@ -220,8 +254,8 @@ export const runCommand = (async (event: CommandEvent) => {
     return response(current, caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
   const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId, current)
-  if (name === 'acceptSplit' ? !destination : destinationShelterId != null) {
-    return response(current, caller, 'INVALID_INPUT', 'Use a valid destination when accepting a split.')
+  if (name === 'acceptSplit' || name === 'acceptCombinedPlan' ? !destination : destinationShelterId != null) {
+    return response(current, caller, 'INVALID_INPUT', 'Use a valid destination when accepting a split or combined plan.')
   }
   if (!canCommand(caller, name, target.shelterId, current)) {
     return response(current, caller, 'FORBIDDEN', 'This action requires the assigned demo role.')
@@ -235,6 +269,8 @@ export const runCommand = (async (event: CommandEvent) => {
   const fingerprint = name === 'reviseRequest'
     ? `${routeFingerprint}:${requestedTotal}${urgency != null ? `:${urgency}` : ''}${item != null ? `:${item}` : ''}`
     : name === 'acceptSplit' ? `${routeFingerprint}:${destination}`
+    : name === 'acceptCombinedPlan' ? `${routeFingerprint}:${destination}`
+    : name === 'acquireDockLease' || name === 'renewDockLease' || name === 'releaseDockLease' ? `${routeFingerprint}:${(dockSlotId ?? '').trim()}`
     : name === 'reportFailedHandoff' ? `${routeFingerprint}:${(returnReason ?? '').trim()}`
     : name === 'verifyReturn' ? `${routeFingerprint}:${returnedQuantity}`
     : name === 'register' || name === 'registerLot' ? `${routeFingerprint}:${item ?? 'BLANKET'}:${quantity ?? 20}:${lotId ?? ''}`
@@ -244,9 +280,9 @@ export const runCommand = (async (event: CommandEvent) => {
     : name === 'repackBundle' ? `${routeFingerprint}:${splitQuantity}`
     : name === 'expireReservation' ? `${routeFingerprint}:${claimId ?? ''}`
     : name === 'overridePriority' ? `${routeFingerprint}:${(reason ?? '').trim()}`
-    : name === 'updateShelterStatus' ? `${routeFingerprint}:${temporarilyClosed ?? ''}:${acceptingUntil ?? ''}:${(reason ?? '').trim()}:${(landmark ?? '').trim()}:${(gateNotes ?? '').trim()}`
-    : name === 'updatePointInstructions' ? `${routeFingerprint}:${(pickupHours ?? '').trim()}:${(landmark ?? '').trim()}:${(gateNotes ?? '').trim()}`
-    : name === 'receive' && acceptedQuantity != null ? `${routeFingerprint}:${acceptedQuantity}`
+    : name === 'updateShelterStatus' ? `${routeFingerprint}:${temporarilyClosed ?? ''}:${acceptingUntil ?? ''}:${(reason ?? '').trim()}:${(landmark ?? '').trim()}:${(gateNotes ?? '').trim()}:${(entrancePin ?? '').trim()}`
+    : name === 'updatePointInstructions' ? `${routeFingerprint}:${(pickupHours ?? '').trim()}:${(landmark ?? '').trim()}:${(gateNotes ?? '').trim()}:${(entrancePin ?? '').trim()}`
+    : name === 'receive' && (acceptedQuantity != null || handoffCode != null) ? `${routeFingerprint}:${acceptedQuantity ?? ''}:${(handoffCode ?? '').trim()}`
     : name === 'resolveDiscrepancy' ? `${routeFingerprint}:${discrepancyStatus ?? ''}:${(reason ?? '').trim()}`
     : name === 'acknowledgePartialRemaining' || name === 'declineDetour' ? `${routeFingerprint}:${(reason ?? '').trim()}`
     : name === 'acknowledgeException' || name === 'declineException' || name === 'escalateException'
@@ -292,6 +328,9 @@ export const runCommand = (async (event: CommandEvent) => {
       shiftLabel,
       physicalCount,
       pilotMode,
+      entrancePin,
+      handoffCode,
+      dockSlotId,
     })
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger
@@ -360,7 +399,16 @@ export const runCommand = (async (event: CommandEvent) => {
   }
 }) satisfies CommandHandler
 
-type DispatchEvent = (QueryEvent | PublicDiscoveryEvent | ExportEvent | RestoreEvent | CommandEvent | PreviewEvent) & {
+type DispatchEvent = (
+  | QueryEvent
+  | PublicDiscoveryEvent
+  | ExportEvent
+  | RestoreEvent
+  | CommandEvent
+  | PreviewEvent
+  | PreviewCombinedEvent
+  | InspectCodeEvent
+) & {
   fieldName?: string
   info?: { fieldName?: string }
 }
@@ -373,6 +421,8 @@ export async function handler(event: DispatchEvent) {
     case 'exportShift': return exportShift(event as ExportEvent)
     case 'restoreShift': return restoreShift(event as RestoreEvent)
     case 'previewSplit': return previewSplit(event as PreviewEvent)
+    case 'previewCombinedPlan': return previewCombinedPlan(event as PreviewCombinedEvent)
+    case 'inspectHandoffCode': return inspectHandoffCodeHandler(event as InspectCodeEvent)
     case 'runCommand': return runCommand(event as CommandEvent)
     default: throw new Error('Unknown dispatch operation')
   }

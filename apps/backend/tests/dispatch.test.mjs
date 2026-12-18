@@ -1405,3 +1405,152 @@ test('M10B enforces blanket-only pilot scope and exports redacted shift report w
   const latest = await read(coordinator)
   assert.equal(latest.pilotMode, 'blanket-only')
 })
+
+test('M11 supports verified entrance pins, non-mutating handoff codes with guards, bounded 2-stop combined claims, and dock leases without locking stock', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { read, event } = client()
+
+  // 1. Verified entrance pin saved & exposed to authorized members, hidden from getPublicDiscovery
+  const pinCmd = event(coordinator, 'updatePointInstructions', 0, 'BR-001', 'A')
+  pinCmd.arguments.pickupHours = '19:00-01:30 IST'
+  pinCmd.arguments.landmark = 'North gate opposite metro pillar 4'
+  pinCmd.arguments.gateNotes = 'Ask watchman for rack B'
+  pinCmd.arguments.entrancePin = '28.6139,77.2090'
+  assert.equal((await runCommand(pinCmd)).code, 'OK')
+
+  const pubRes = await handler({ info: { fieldName: 'getPublicDiscovery' }, arguments: {} })
+  const pubSnap = JSON.parse(pubRes.snapshot)
+  assert.equal(JSON.stringify(pubSnap).includes('28.6139,77.2090'), false)
+
+  // 2. Bounded 2-stop combined claim (8 at A + 7 at B = 15 blankets at BR-001)
+  const reg15 = event(coordinator, 'register', 1, 'BR-001', 'A')
+  reg15.arguments.item = 'BLANKET'
+  reg15.arguments.quantity = 15
+  assert.equal((await runCommand(reg15)).code, 'OK')
+
+  const reqA8 = event(managerA, 'request', 2, 'BR-001', 'A')
+  reqA8.arguments.item = 'BLANKET'
+  reqA8.arguments.quantity = 8
+  assert.equal((await runCommand(reqA8)).code, 'OK')
+
+  const reqB7 = event(managerB, 'request', 3, 'BR-001', 'B')
+  reqB7.arguments.item = 'BLANKET'
+  reqB7.arguments.quantity = 7
+  assert.equal((await runCommand(reqB7)).code, 'OK')
+
+  const previewCombined = await handler({
+    identity: volunteer1,
+    info: { fieldName: 'previewCombinedPlan' },
+    arguments: { bundleId: 'BR-001', shelterId: 'A', destinationShelterId: 'B' },
+  })
+  assert.equal(previewCombined.ok, true)
+  assert.equal(previewCombined.combinedPlan.totalQuantity, 15)
+  assert.deepEqual(
+    previewCombined.combinedPlan.stops.map(s => [s.shelterId, s.quantity]),
+    [['A', 8], ['B', 7]],
+  )
+  // Preview changed zero state (BR-001 still available)
+  assert.equal((await read(volunteer1)).routes.find(r => r.bundleId === 'BR-001' && r.shelterId === 'A').state.bundle.status, 'available')
+
+  // If Shelter B shrinks from 7 -> 4 before commit, stale acceptCombinedPlan rejects atomically
+  const shrinkB = event(managerB, 'reviseRequest', 4, 'BR-001', 'B')
+  shrinkB.arguments.requestedTotal = 4
+  assert.equal((await runCommand(shrinkB)).code, 'OK')
+
+  const staleAccept = event(volunteer1, 'acceptCombinedPlan', 5, 'BR-001', 'A')
+  staleAccept.arguments.destinationShelterId = 'B'
+  assert.equal((await runCommand(staleAccept)).code, 'CONFLICT')
+  assert.equal((await read(volunteer1)).routes.find(r => r.bundleId === 'BR-001' && r.shelterId === 'A').state.bundle.status, 'available')
+
+  // Restore B to 7 and accept combined plan -> two reserved child deliveries with verification codes
+  const restoreB = event(managerB, 'reviseRequest', 5, 'BR-001', 'B')
+  restoreB.arguments.requestedTotal = 7
+  assert.equal((await runCommand(restoreB)).code, 'OK')
+
+  const acceptCombined = event(volunteer1, 'acceptCombinedPlan', 6, 'BR-001', 'A')
+  acceptCombined.arguments.destinationShelterId = 'B'
+  const combinedRes = await runCommand(acceptCombined)
+  assert.equal(combinedRes.ok, true)
+  const combinedSnap = JSON.parse(combinedRes.snapshot)
+  const routeA = combinedSnap.routes.find(r => r.shelterId === 'A' && r.deliveryBundleId === 'BR-001-A')
+  const routeB = combinedSnap.routes.find(r => r.shelterId === 'B' && r.deliveryBundleId === 'BR-001-B')
+  assert.equal(routeA.state.bundle.quantity, 8)
+  assert.equal(routeB.state.bundle.quantity, 7)
+  assert.equal(routeA.pickupInstructions.entrancePin, '28.6139,77.2090')
+  assert.ok(routeA.handoffCode && routeB.handoffCode)
+
+  // 3. Handoff code inspect (non-mutating) rejects parent bundle, wrong shelter, and duplicate after confirm
+  const versionBeforeScan = combinedSnap.version
+  const parentCheck = await handler({
+    identity: managerA,
+    info: { fieldName: 'inspectHandoffCode' },
+    arguments: { code: 'BR-001', shelterId: 'A' },
+  })
+  assert.equal(parentCheck.code, 'INVALID_PARENT_CODE')
+
+  const wrongShelterCheck = await handler({
+    identity: managerB,
+    info: { fieldName: 'inspectHandoffCode' },
+    arguments: { code: routeA.handoffCode, shelterId: 'B' },
+  })
+  assert.equal(wrongShelterCheck.code, 'WRONG_SHELTER')
+
+  const validScanA = await handler({
+    identity: managerA,
+    info: { fieldName: 'inspectHandoffCode' },
+    arguments: { code: routeA.handoffCode, shelterId: 'A' },
+  })
+  assert.equal(validScanA.ok, true)
+  assert.equal(validScanA.quantity, 8)
+  // Scan alone does not change ledger version or state
+  assert.equal((await read(coordinator)).version, versionBeforeScan)
+
+  // Wrong code on receive rejects; right code on receive confirms and subsequent duplicate fails cleanly
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 7, 'BR-001-A', 'A'))).code, 'OK')
+  const badRecv = event(managerA, 'receive', 8, 'BR-001-A', 'A')
+  badRecv.arguments.handoffCode = routeB.handoffCode
+  assert.equal((await runCommand(badRecv)).code, 'WRONG_SHELTER')
+
+  const goodRecv = event(managerA, 'receive', 8, 'BR-001-A', 'A')
+  goodRecv.arguments.handoffCode = routeA.handoffCode
+  assert.equal((await runCommand(goodRecv)).code, 'OK')
+
+  const dupScan = await handler({
+    identity: managerA,
+    info: { fieldName: 'inspectHandoffCode' },
+    arguments: { code: routeA.handoffCode, shelterId: 'A' },
+  })
+  assert.equal(dupScan.code, 'DUPLICATE_HANDOFF')
+
+  // Expired child reservation reports EXPIRED_CODE
+  const rawRun = table.items.get('RUN#BR-001')
+  rawRun.bundles['BR-001-B'].claimExpiresAt = '2020-01-01T00:00:00.000Z'
+  const expScan = await handler({
+    identity: managerB,
+    info: { fieldName: 'inspectHandoffCode' },
+    arguments: { code: routeB.handoffCode, shelterId: 'B' },
+  })
+  assert.equal(expScan.code, 'EXPIRED_CODE')
+
+  // 4. Shared dock slot lease: blocks contending holder, keeps read-only views open, expiry never releases stock
+  const lease1 = event(volunteer1, 'acquireDockLease', 9, 'BR-001', 'A')
+  lease1.arguments.dockSlotId = 'DOCK#BR-001'
+  assert.equal((await runCommand(lease1)).code, 'OK')
+
+  const lease2Conflict = event(volunteer2, 'acquireDockLease', 10, 'BR-001', 'A')
+  lease2Conflict.arguments.dockSlotId = 'DOCK#BR-001'
+  assert.equal((await runCommand(lease2Conflict)).code, 'CONFLICT')
+
+  // Read-only views still succeed while dock slot is leased
+  assert.equal((await getRun({ identity: volunteer2, arguments: {} })).ok, true)
+
+  // Simulate lost phone (expired dock lease): volunteer2 acquires cleanly without altering any bundle custody
+  table.items.get('RUN#BR-001').dockLeases['DOCK#BR-001'].expiresAt = '2020-01-01T00:00:00.000Z'
+  const lease2Takeover = event(volunteer2, 'acquireDockLease', 10, 'BR-001', 'A')
+  lease2Takeover.arguments.dockSlotId = 'DOCK#BR-001'
+  const takeoverRes = await runCommand(lease2Takeover)
+  assert.equal(takeoverRes.ok, true)
+  const postTakeoverSnap = JSON.parse(takeoverRes.snapshot)
+  assert.equal(postTakeoverSnap.routes.find(r => r.deliveryBundleId === 'BR-001-B').state.bundle.status, 'reserved')
+})

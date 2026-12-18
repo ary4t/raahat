@@ -198,6 +198,7 @@ export interface Snapshot {
   exceptions?: ExceptionItem[]
   handoffSummary?: string
   members?: OrgMemberSummary[]
+  dockLeases?: Array<{ slotId: string; holder: string; leasedAt: string; expiresAt: string }>
   eventPagination?: {
     totalEvents: number
     pageSize: number
@@ -239,9 +240,38 @@ export interface DispatchRoute {
   escalatedToHuman?: boolean
   discrepancy?: BundleDiscrepancy | null
   detourOffer?: DetourOffer | null
-  pickupInstructions?: { pickupHours: string; landmark: string; gateNotes: string } | null
-  shelterInstructions?: { landmark: string | null; gateNotes: string | null } | null
+  pickupInstructions?: { pickupHours: string; landmark: string; gateNotes: string; entrancePin?: string | null } | null
+  shelterInstructions?: { landmark: string | null; gateNotes: string | null; entrancePin?: string | null } | null
+  handoffCode?: string | null
   matchRankings?: MatchRanking[]
+}
+
+export interface CombinedStop {
+  shelterId: string
+  shelterName: string
+  quantity: number
+  distanceKm: number
+}
+
+export interface CombinedPlan {
+  version: number
+  bundleId: string
+  totalQuantity: number
+  totalDistanceKm: number
+  stops: CombinedStop[]
+}
+
+export interface HandoffInspection {
+  ok: boolean
+  code: string
+  message: string
+  bundleId?: string | null
+  shelterId?: string | null
+  shelterName?: string | null
+  item?: string | null
+  quantity?: number | null
+  status?: string | null
+  handoffCode?: string | null
 }
 
 export interface SplitPlan {
@@ -266,17 +296,19 @@ export type CloudIntent = {
   | { action: Exclude<Action['type'], 'register' | 'request'> }
   | { action: 'reviseRequest'; requestedTotal: number; urgency?: Urgency; item?: Item }
   | { action: 'acceptSplit'; destinationShelterId: string }
+  | { action: 'acceptCombinedPlan'; destinationShelterId: string }
+  | { action: 'acquireDockLease' | 'renewDockLease' | 'releaseDockLease'; dockSlotId: string }
   | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'routeToBuffer' | 'escalateLateTransit' | 'requestDetourConfirm' | 'confirmDetour' }
   | { action: 'overridePriority'; reason?: string }
   | { action: 'expireReservation'; claimId?: string | null }
-  | { action: 'receive'; acceptedQuantity?: number; reason?: string }
+  | { action: 'receive'; acceptedQuantity?: number; reason?: string; handoffCode?: string }
   | { action: 'reportFailedHandoff'; returnReason: string }
   | { action: 'verifyReturn'; returnedQuantity: number }
   | { action: 'addPoint'; hubName: string }
   | { action: 'addShelter'; hubName: string; distanceKm: number; managerGroup: 'ShelterManager' | 'ShelterManagerB' }
   | { action: 'repackBundle'; splitQuantity: number }
-  | { action: 'updateShelterStatus'; temporarilyClosed: boolean; acceptingUntil?: string | null; reason?: string | null; landmark?: string | null; gateNotes?: string | null }
-  | { action: 'updatePointInstructions'; pickupHours?: string; landmark?: string; gateNotes?: string }
+  | { action: 'updateShelterStatus'; temporarilyClosed: boolean; acceptingUntil?: string | null; reason?: string | null; landmark?: string | null; gateNotes?: string | null; entrancePin?: string | null }
+  | { action: 'updatePointInstructions'; pickupHours?: string; landmark?: string; gateNotes?: string; entrancePin?: string }
   | { action: 'declineDetour'; reason?: string }
   | { action: 'acknowledgePartialRemaining'; discrepancyStatus?: 'in-hand' | 'disputed'; reason?: string }
   | { action: 'resolveDiscrepancy'; discrepancyStatus: 'available' | 'damaged' | 'missing'; reason?: string }
@@ -293,7 +325,9 @@ export type CloudCommand = CloudIntent & { operationId: string }
 type WireResult = { ok: boolean; code: string; message: string; snapshot: string }
 type WirePublicResult = { ok: boolean; version: number; snapshot: string }
 type WirePreview = WireResult & { plan: SplitPlan | null }
+type WireCombinedPreview = WireResult & { combinedPlan: CombinedPlan | null }
 export type SplitPreviewResult = Omit<WirePreview, 'snapshot'> & { snapshot: Snapshot }
+export type CombinedPreviewResult = Omit<WireCombinedPreview, 'snapshot'> & { snapshot: Snapshot }
 const fields = 'ok code message snapshot'
 
 function parseSnapshot(snapshot: string): Snapshot {
@@ -367,6 +401,34 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
       const { snapshot, ...outcome } = result.data.previewSplit
       return { ...outcome, snapshot: parseSnapshot(snapshot) }
     },
+    async previewCombinedPlan(bundleId: string, shelterId: string, destinationShelterId: string, orgId?: string, shiftId?: string): Promise<CombinedPreviewResult> {
+      const result = await client.graphql<{ previewCombinedPlan: WireCombinedPreview }>({
+        query: `query PreviewCombinedPlan($bundleId: String!, $shelterId: String!, $destinationShelterId: String!, $orgId: String, $shiftId: String) {
+          previewCombinedPlan(bundleId: $bundleId, shelterId: $shelterId, destinationShelterId: $destinationShelterId, orgId: $orgId, shiftId: $shiftId) {
+            ${fields}
+            combinedPlan { version bundleId totalQuantity totalDistanceKm stops { shelterId shelterName quantity distanceKm } }
+          }
+        }`,
+        variables: { bundleId, shelterId, destinationShelterId, ...(orgId ? { orgId } : {}), ...(shiftId ? { shiftId } : {}) },
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.previewCombinedPlan) throw new Error('Combined preview unavailable')
+      const { snapshot, ...outcome } = result.data.previewCombinedPlan
+      return { ...outcome, snapshot: parseSnapshot(snapshot) }
+    },
+    async inspectHandoffCode(code: string, shelterId?: string, orgId?: string, shiftId?: string): Promise<HandoffInspection> {
+      const result = await client.graphql<{ inspectHandoffCode: HandoffInspection }>({
+        query: `query InspectHandoffCode($code: String!, $shelterId: String, $orgId: String, $shiftId: String) {
+          inspectHandoffCode(code: $code, shelterId: $shelterId, orgId: $orgId, shiftId: $shiftId) {
+            ok code message bundleId shelterId shelterName item quantity status handoffCode
+          }
+        }`,
+        variables: { code, ...(shelterId ? { shelterId } : {}), ...(orgId ? { orgId } : {}), ...(shiftId ? { shiftId } : {}) },
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.inspectHandoffCode) throw new Error('Code lookup unavailable')
+      return result.data.inspectHandoffCode
+    },
     async send(command: CloudCommand) {
       const result = await client.graphql<{ runCommand: WireResult }>({
         query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $orgId: String, $shiftId: String,
@@ -377,7 +439,8 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
           $acceptedQuantity: Int, $discrepancyStatus: String, $exceptionKey: String,
           $pickupHours: String, $landmark: String, $gateNotes: String,
           $lotId: String, $memberId: String, $displayName: String, $memberRole: String,
-          $assignedHubIds: [String], $assignedShelterIds: [String], $nextShiftId: String, $shiftLabel: String, $physicalCount: Int, $pilotMode: String) {
+          $assignedHubIds: [String], $assignedShelterIds: [String], $nextShiftId: String, $shiftLabel: String, $physicalCount: Int, $pilotMode: String,
+          $entrancePin: String, $handoffCode: String, $dockSlotId: String) {
           runCommand(operationId: $operationId, version: $version, action: $action, orgId: $orgId, shiftId: $shiftId,
             bundleId: $bundleId, shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
             returnReason: $returnReason, returnedQuantity: $returnedQuantity, item: $item, quantity: $quantity,
@@ -387,7 +450,8 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
             discrepancyStatus: $discrepancyStatus, exceptionKey: $exceptionKey, pickupHours: $pickupHours,
             landmark: $landmark, gateNotes: $gateNotes, lotId: $lotId, memberId: $memberId, displayName: $displayName,
             memberRole: $memberRole, assignedHubIds: $assignedHubIds, assignedShelterIds: $assignedShelterIds,
-            nextShiftId: $nextShiftId, shiftLabel: $shiftLabel, physicalCount: $physicalCount, pilotMode: $pilotMode) { ${fields} }
+            nextShiftId: $nextShiftId, shiftLabel: $shiftLabel, physicalCount: $physicalCount, pilotMode: $pilotMode,
+            entrancePin: $entrancePin, handoffCode: $handoffCode, dockSlotId: $dockSlotId) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

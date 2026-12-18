@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { fetchAuthSession, getCurrentUser, signOut as amplifySignOut } from 'aws-amplify/auth'
 import { Hub } from 'aws-amplify/utils'
 import { cloud } from '../cloud.ts'
+import { purgeWorkspaceClientState } from './workspace-storage.ts'
 
 export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated'
 export type DemoRole = 'volunteer' | 'shelter' | 'coordinator'
@@ -161,6 +162,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [cloudMode, refreshAuth])
 
   const signOut = useCallback(async () => {
+    purgeWorkspaceClientState()
     if (cloudMode) {
       await amplifySignOut()
       setUser(null)

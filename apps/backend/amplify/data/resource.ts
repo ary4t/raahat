@@ -1,7 +1,11 @@
 import { a, defineData, defineFunction, type ClientSchema } from '@aws-amplify/backend'
 import { dispatchGroups } from '../../src/dispatch-ledger'
 
-export const dispatch = defineFunction({ entry: './handler.ts', resourceGroupName: 'data' })
+export const dispatch = defineFunction({
+  entry: './handler.ts',
+  resourceGroupName: 'data',
+  environment: { RESERVATION_TTL_MINUTES: '45' },
+})
 
 const schema = a.schema({
   SplitPlan: a.customType({
@@ -55,6 +59,7 @@ const schema = a.schema({
       distanceKm: a.float(),
       managerGroup: a.string(),
       splitQuantity: a.integer(),
+      claimId: a.string(),
     })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])

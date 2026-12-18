@@ -34,7 +34,7 @@ export type CommandName =
   | 'reviseRequest' | 'acceptSplit' | 'requestRelay' | 'confirmRelay' | 'refuseRelay'
   | 'reportFailedHandoff' | 'verifyReturn'
   | 'addPoint' | 'addShelter' | 'overridePriority' | 'routeToBuffer' | 'repackBundle'
-  | 'expireReservation'
+  | 'expireReservation' | 'escalateLateTransit'
 export type Identity = { sub: string; groups: string[] }
 export type Target = { bundleId: BundleId; shelterId: ShelterId }
 type ScopedEvents = DemoState['events']
@@ -83,9 +83,12 @@ function knownBundleIds(ledger: Ledger): BundleId[] {
 type Bundle = NonNullable<DemoState['bundle']> & {
   shelterId: ShelterId | null
   owner: string | null
+  claimId?: string
   claimVersion?: number
   claimedAt?: string
   claimExpiresAt?: string
+  inTransitSince?: string
+  escalatedAt?: string
   parentId?: BundleId
   childIds?: BundleId[]
   heldAtShelterId?: ShelterId
@@ -159,6 +162,18 @@ function manages(caller: Identity, shelterId: ShelterId, ledger: Ledger) {
   return allShelters(ledger).some(shelter => shelter.id === shelterId && caller.groups.includes(shelter.group))
 }
 
+function configuredTtlMinutes(): number {
+  const raw = Number(process.env.RESERVATION_TTL_MINUTES)
+  return Number.isFinite(raw) && raw > 0 ? Math.min(24 * 60, Math.round(raw)) : 45
+}
+
+function isLateInTransit(inTransitSince: string | undefined, nowIso: string, ttlMinutes = configuredTtlMinutes()): boolean {
+  if (!inTransitSince) return false
+  const start = Date.parse(inTransitSince)
+  const now = Date.parse(nowIso)
+  return Number.isFinite(start) && Number.isFinite(now) && now - start >= ttlMinutes * 60_000
+}
+
 export function canCommand(caller: Identity, action: CommandName, shelterId: ShelterId, ledger: Ledger = emptyLedger) {
   switch (action) {
     case 'register':
@@ -179,7 +194,8 @@ export function canCommand(caller: Identity, action: CommandName, shelterId: She
     case 'requestRelay':
     case 'reportFailedHandoff':
     case 'acceptSplit': return caller.groups.includes('Volunteer')
-    case 'expireReservation': return caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer')
+    case 'expireReservation':
+    case 'escalateLateTransit': return caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer')
     default: return false
   }
 }
@@ -372,8 +388,12 @@ function routeFor(
     returnReason: visible ? (record.returnReason ?? null) : null,
     bufferPool: visible ? Boolean(record.bufferPool) : false,
     priorityShelterId: visible ? (record.priorityShelterId ?? null) : null,
+    claimId: visible && record.status === 'reserved' ? (record.claimId ?? null) : null,
     claimExpiresAt: visible && record.status === 'reserved' ? (record.claimExpiresAt ?? null) : null,
     reservationExpired: Boolean(visible && record.status === 'reserved' && isReservationExpired(record.claimExpiresAt, nowIso)),
+    inTransitSince: visible && record.status === 'in transit' ? (record.inTransitSince ?? null) : null,
+    lateInTransit: Boolean(visible && record.status === 'in transit' && isLateInTransit(record.inTransitSince, nowIso)),
+    escalatedToHuman: Boolean(visible && record.status === 'in transit' && record.escalatedAt),
     matchRankings: visible ? computeMatchRankings(ledger, visibleShelters, record) : [],
     assignedToMe: Boolean(visible && record.owner === caller.sub),
     bundleAtAnotherShelter: Boolean(!visible && (record || childElsewhere) && (caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer'))),
@@ -455,6 +475,7 @@ function computeReconciliation(
   caller: Identity | null,
   visibleShelters: ShelterNode[],
   pointsList: HubPoint[],
+  nowIso: string,
 ): ReconciliationSummary {
   if (!caller) return { groups: [], shelterNeeds: [] }
   const sheltersList = allShelters(ledger)
@@ -516,6 +537,10 @@ function computeReconciliation(
         nextAction = dest
           ? (retained === 0 ? `Volunteer: preview full reroute to ${dest.name}` : `Volunteer: preview ${retained} / ${surplus} split or relay`)
           : 'Coordinator: assign supervised yard return (return-pending)'
+      } else if (allLeaves.some(l => l.bundle.status === 'in transit' && Boolean(l.bundle.escalatedAt))) {
+        nextAction = 'Coordinator: contact assigned volunteer (late trip escalated)'
+      } else if (allLeaves.some(l => l.bundle.status === 'in transit' && isLateInTransit(l.bundle.inTransitSince, nowIso))) {
+        nextAction = 'Coordinator: escalate late in-transit trip for human review'
       } else if (allLeaves.some(l => l.bundle.status === 'in transit')) {
         nextAction = 'Shelter manager: confirm physical receipt'
       } else if (allLeaves.some(l => l.bundle.status === 'reserved')) {
@@ -573,6 +598,7 @@ export function dispatchSnapshot(ledger: Ledger, caller: Identity | null, nowIso
   return {
     version: ledger.version,
     damagedTotal: ledger.damagedTotal ?? 0,
+    reservationTtlMinutes: configuredTtlMinutes(),
     state: originalRoute?.state ?? initialState,
     assignedToMe: originalRoute?.assignedToMe ?? false,
     canRegister: caller?.groups.includes('Coordinator') ?? false,
@@ -585,7 +611,7 @@ export function dispatchSnapshot(ledger: Ledger, caller: Identity | null, nowIso
       canManage: caller ? manages(caller, id, ledger) : false,
     })),
     routes,
-    reconciliation: computeReconciliation(ledger, caller, visibleShelters, pointsList),
+    reconciliation: computeReconciliation(ledger, caller, visibleShelters, pointsList, nowIso),
   }
 }
 
@@ -802,6 +828,8 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
     status: 'in transit',
     parentId: plan.bundleId,
     ...(claimVersion !== undefined ? { claimVersion } : {}),
+    ...(parent.inTransitSince ? { inTransitSince: parent.inTransitSince } : {}),
+    ...(parent.escalatedAt ? { escalatedAt: parent.escalatedAt } : {}),
   })
   if (isFullReroute) {
     return {
@@ -1320,7 +1348,7 @@ function repackBundle(ledger: Ledger, target: Target, splitQuantity: number | nu
   }
 }
 
-function expireReservation(ledger: Ledger, target: Target, at: string): Result {
+function expireReservation(ledger: Ledger, target: Target, at: string, claimId?: string | null): Result {
   const bundle = ledger.bundles[target.bundleId]
   if (!bundle || bundle.childIds) {
     return reject('INVALID_TRANSITION', 'Select an active reserved bundle to expire.')
@@ -1331,8 +1359,12 @@ function expireReservation(ledger: Ledger, target: Target, at: string): Result {
   if (bundle.status !== 'reserved') {
     return reject('INVALID_TRANSITION', 'Only an uncollected reservation can expire.')
   }
+  if (claimId != null && bundle.claimId && claimId !== bundle.claimId) {
+    return reject('CONFLICT', 'Reservation changed before expiry ran. Review the latest state.')
+  }
+  const ttlMinutes = configuredTtlMinutes()
   if (!isReservationExpired(bundle.claimExpiresAt, at)) {
-    return reject('INVALID_TRANSITION', 'Reservation is still inside its 45-minute hold window.')
+    return reject('INVALID_TRANSITION', `Reservation is still inside its ${ttlMinutes}-minute hold window.`)
   }
   if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
 
@@ -1350,6 +1382,7 @@ function expireReservation(ledger: Ledger, target: Target, at: string): Result {
           shelterId: null,
           ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
           ...(bundle.heldAtShelterId ? { heldAtShelterId: bundle.heldAtShelterId } : {}),
+          ...(bundle.priorityShelterId ? { priorityShelterId: bundle.priorityShelterId } : {}),
           ...(bundle.bufferPool ? { bufferPool: true } : {}),
         },
       },
@@ -1360,7 +1393,46 @@ function expireReservation(ledger: Ledger, target: Target, at: string): Result {
         ...(bundle.shelterId ? { shelterId: bundle.shelterId } : {}),
         event: {
           actor: 'Coordinator',
-          label: 'Reservation expired after 45m hold without pickup; bundle returned to available stock',
+          label: `Reservation expired after ${ttlMinutes}m hold without pickup; bundle returned to available stock`,
+          at,
+        },
+      }],
+    },
+  }
+}
+
+function escalateLateTransit(ledger: Ledger, target: Target, at: string): Result {
+  const bundle = ledger.bundles[target.bundleId]
+  if (!bundle || bundle.childIds || bundle.status !== 'in transit') {
+    return reject('INVALID_TRANSITION', 'Only collected stock in transit can be escalated to a coordinator.')
+  }
+  const ttlMinutes = configuredTtlMinutes()
+  if (!isLateInTransit(bundle.inTransitSince, at, ttlMinutes)) {
+    return reject('INVALID_TRANSITION', `Trip is still within the ${ttlMinutes}-minute transit window.`)
+  }
+  if (bundle.escalatedAt) {
+    return reject('INVALID_TRANSITION', 'This late trip is already escalated for human follow-up.')
+  }
+  if (ledger.events.length + 1 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  return {
+    ok: true,
+    ledger: {
+      version: ledger.version + 1,
+      bundles: {
+        ...ledger.bundles,
+        [target.bundleId]: {
+          ...bundle,
+          escalatedAt: at,
+        },
+      },
+      requests: ledger.requests,
+      ...ledgerMeta(ledger),
+      events: [...ledger.events, {
+        bundleId: target.bundleId,
+        ...(bundle.shelterId ? { shelterId: bundle.shelterId } : {}),
+        event: {
+          actor: 'Coordinator',
+          label: `Late trip escalated for human follow-up after ${ttlMinutes}m in transit; stock remains in volunteer custody`,
           at,
         },
       }],
@@ -1380,6 +1452,7 @@ export interface CommandArgs {
   distanceKm?: number | null
   managerGroup?: string | null
   splitQuantity?: number | null
+  claimId?: string | null
 }
 
 export function applyCommand(
@@ -1401,7 +1474,8 @@ export function applyCommand(
   if (action === 'overridePriority') return overridePriority(ledger, target, at)
   if (action === 'routeToBuffer') return routeToBuffer(ledger, target, at)
   if (action === 'repackBundle') return repackBundle(ledger, target, extra?.splitQuantity, at)
-  if (action === 'expireReservation') return expireReservation(ledger, target, at)
+  if (action === 'expireReservation') return expireReservation(ledger, target, at, extra?.claimId)
+  if (action === 'escalateLateTransit') return escalateLateTransit(ledger, target, at)
   if (action === 'reviseRequest') return reviseRequest(ledger, shelterId, requestedTotal, at, extra?.urgency)
   if (action === 'acceptSplit') {
     if (!destinationShelterId) return reject('INVALID_INPUT', 'Choose the destination from the split preview.')
@@ -1457,6 +1531,7 @@ export function applyCommand(
               shelterId: null,
               ...(bundle.parentId ? { parentId: bundle.parentId } : {}),
               ...(bundle.heldAtShelterId ? { heldAtShelterId: bundle.heldAtShelterId } : {}),
+              ...(bundle.priorityShelterId ? { priorityShelterId: bundle.priorityShelterId } : {}),
               ...(bundle.bufferPool ? { bufferPool: true } : {}),
             },
           },
@@ -1465,7 +1540,7 @@ export function applyCommand(
           events: [...ledger.events, {
             bundleId,
             shelterId,
-            event: { actor: 'Coordinator', label: 'Reservation expired after 45m hold without pickup; pickup released to available stock', at },
+            event: { actor: 'Coordinator', label: `Reservation expired after ${configuredTtlMinutes()}m hold without pickup; pickup released to available stock`, at },
           }],
         },
       }
@@ -1533,12 +1608,22 @@ export function applyCommand(
   const event = result.state.events[0]
   const entry = requestOnly ? { shelterId, event } : stockOnly ? { bundleId, event } : { bundleId, shelterId, event }
   const savedBundle = result.state.bundle
+  const ttlMinutes = configuredTtlMinutes()
   const claimVersion = action === 'claim' ? ledger.version + 1 : bundle?.claimVersion
+  const claimId = savedBundle?.status === 'reserved'
+    ? (action === 'claim' ? `CLAIM#${ledger.version + 1}` : bundle?.claimId)
+    : undefined
   const claimExpiry = savedBundle?.status === 'reserved'
-    ? (action === 'claim' ? computeClaimExpiry(at) : bundle?.claimExpiresAt)
+    ? (action === 'claim' ? computeClaimExpiry(at, ttlMinutes) : bundle?.claimExpiresAt)
     : undefined
   const claimedAt = savedBundle?.status === 'reserved'
     ? (action === 'claim' ? at : bundle?.claimedAt)
+    : undefined
+  const inTransitSince = savedBundle?.status === 'in transit'
+    ? (action === 'pickup' ? at : bundle?.inTransitSince)
+    : undefined
+  const escalatedAt = savedBundle?.status === 'in transit'
+    ? (action === 'pickup' ? undefined : bundle?.escalatedAt)
     : undefined
   return {
     ok: true,
@@ -1551,8 +1636,11 @@ export function applyCommand(
           quantity: savedBundle.quantity,
           status: savedBundle.status,
           ...(savedBundle.status !== 'available' && claimVersion !== undefined ? { claimVersion } : {}),
+          ...(claimId ? { claimId } : {}),
           ...(claimedAt ? { claimedAt } : {}),
           ...(claimExpiry ? { claimExpiresAt: claimExpiry } : {}),
+          ...(inTransitSince ? { inTransitSince } : {}),
+          ...(escalatedAt ? { escalatedAt } : {}),
           ...(bundle?.parentId ? { parentId: bundle.parentId } : {}),
           ...(bundle?.heldAtShelterId && (savedBundle.status === 'available' || savedBundle.status === 'reserved')
             ? { heldAtShelterId: bundle.heldAtShelterId }

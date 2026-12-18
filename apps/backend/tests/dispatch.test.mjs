@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import { getRun, handler, runCommand } from '../amplify/data/handler.ts'
+import { applyCommand, dispatchSnapshot, emptyLedger, normalizeLedger } from '../src/dispatch-ledger.ts'
 import { applyAction, initialState } from '@raahat/workflow'
 
 const coordinator = { sub: 'coordinator', groups: ['Coordinator'] }
@@ -911,4 +912,130 @@ test('getPublicDiscovery exposes approved shelter needs without private owner or
   assert.equal(rawText.includes('events'), false)
   assert.equal(rawText.includes('claimVersion'), false)
   assert.equal(rawText.includes('returnReason'), false)
+})
+
+test('M9B server-timed expiry respects RESERVATION_TTL_MINUTES, claimId atomic guard, relay preservation, and pickup race', { timeout: 3000 }, async t => {
+  const prevTtl = process.env.RESERVATION_TTL_MINUTES
+  process.env.RESERVATION_TTL_MINUTES = '15'
+  t.after(() => {
+    if (prevTtl === undefined) delete process.env.RESERVATION_TTL_MINUTES
+    else process.env.RESERVATION_TTL_MINUTES = prevTtl
+  })
+
+  // Step 1: applyCommand with configurable 15-minute TTL + relay stock stored at A
+  let ledger = normalizeLedger(emptyLedger)
+  const targetA = { bundleId: 'BR-001', shelterId: 'A' }
+  const targetB = { bundleId: 'BR-001', shelterId: 'B' }
+  ledger = applyCommand(ledger, coordinator, 'register', targetA, '2026-12-18T10:00:00Z', null, undefined, null, null, { item: 'BLANKET', quantity: 20 }).ledger
+  ledger = applyCommand(ledger, managerA, 'request', targetA, '2026-12-18T10:01:00Z', null, undefined, null, null, { item: 'BLANKET', quantity: 20 }).ledger
+  ledger = applyCommand(ledger, volunteer1, 'claim', targetA, '2026-12-18T10:02:00Z').ledger
+  ledger = applyCommand(ledger, volunteer1, 'pickup', targetA, '2026-12-18T10:03:00Z').ledger
+  ledger = applyCommand(ledger, managerA, 'reviseRequest', targetA, '2026-12-18T10:04:00Z', 10).ledger
+  ledger = applyCommand(ledger, volunteer1, 'requestRelay', targetA, '2026-12-18T10:05:00Z').ledger
+  ledger = applyCommand(ledger, managerA, 'confirmRelay', targetA, '2026-12-18T10:06:00Z').ledger
+  ledger = applyCommand(ledger, managerB, 'request', targetB, '2026-12-18T10:07:00Z', null, undefined, null, null, { item: 'BLANKET', quantity: 10 }).ledger
+
+  const relayTarget = { bundleId: 'BR-001-RELAY', shelterId: 'B' }
+  const claimedRelay = applyCommand(ledger, volunteer1, 'claim', relayTarget, '2026-12-18T10:10:00Z')
+  assert.equal(claimedRelay.ok, true)
+  const relayClaimId = claimedRelay.ledger.bundles['BR-001-RELAY'].claimId
+  assert.ok(relayClaimId)
+  assert.equal(claimedRelay.ledger.bundles['BR-001-RELAY'].claimExpiresAt, '2026-12-18T10:25:00.000Z')
+
+  // Before 15m TTL expires -> rejected
+  const tooEarly = applyCommand(claimedRelay.ledger, coordinator, 'expireReservation', relayTarget, '2026-12-18T10:24:00Z', null, undefined, null, null, { claimId: relayClaimId })
+  assert.equal(tooEarly.ok, false)
+  assert.equal(tooEarly.code, 'INVALID_TRANSITION')
+
+  // Mismatched claimId -> rejected with CONFLICT
+  const wrongClaimId = applyCommand(claimedRelay.ledger, coordinator, 'expireReservation', relayTarget, '2026-12-18T10:26:00Z', null, undefined, null, null, { claimId: 'CLAIM#999' })
+  assert.equal(wrongClaimId.ok, false)
+  assert.equal(wrongClaimId.code, 'CONFLICT')
+
+  // Matching claimId after 15m TTL -> expired and relay stock stays heldAtShelterId 'A'
+  const expiredRelay = applyCommand(claimedRelay.ledger, coordinator, 'expireReservation', relayTarget, '2026-12-18T10:26:00Z', null, undefined, null, null, { claimId: relayClaimId })
+  assert.equal(expiredRelay.ok, true)
+  assert.equal(expiredRelay.ledger.bundles['BR-001-RELAY'].status, 'available')
+  assert.equal(expiredRelay.ledger.bundles['BR-001-RELAY'].heldAtShelterId, 'A')
+
+  // Step 2: Concurrent pickup vs expireReservation in DynamoDB -> only 1 outcome commits
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event } = client()
+  for (const cmd of [
+    event(coordinator, 'register', 0),
+    event(managerA, 'request', 1),
+    event(volunteer1, 'claim', 2),
+  ]) assert.equal((await runCommand(cmd)).code, 'OK')
+
+  // Backdate claimExpiresAt slightly in stored table so expiry would be eligible if it wins the race
+  const stored = table.items.get('RUN#BR-001')
+  const storedClaimId = stored.bundles['BR-001'].claimId
+  stored.bundles['BR-001'].claimExpiresAt = new Date(Date.now() - 60_000).toISOString()
+
+  table.waitForTwoClaims(3)
+  const pickupOp = event(volunteer1, 'pickup', 3)
+  const expireCmd = event(coordinator, 'expireReservation', 3)
+  expireCmd.arguments.claimId = storedClaimId
+  const outcomes = await Promise.all([runCommand(pickupOp), runCommand(expireCmd)])
+  const codes = outcomes.map(r => r.code).sort()
+  assert.ok(codes.includes('CONFLICT'), `Expected one CONFLICT loser, got ${codes.join(', ')}`)
+  assert.equal(outcomes.filter(r => r.ok).length, 1)
+  const afterRace = table.items.get('RUN#BR-001')
+  assert.equal(afterRace.events.length, 4)
+  assert.equal(afterRace.bundles['BR-001'].status, 'available')
+})
+
+test('M9B late in-transit stock never auto-expires and escalates cleanly to human follow-up', () => {
+  let ledger = normalizeLedger(emptyLedger)
+  const targetA = { bundleId: 'BR-001', shelterId: 'A' }
+  ledger = applyCommand(ledger, coordinator, 'register', targetA, '2026-12-18T10:00:00Z', null, undefined, null, null, { item: 'BLANKET', quantity: 20 }).ledger
+  ledger = applyCommand(ledger, managerA, 'request', targetA, '2026-12-18T10:01:00Z', null, undefined, null, null, { item: 'BLANKET', quantity: 20 }).ledger
+  ledger = applyCommand(ledger, volunteer1, 'claim', targetA, '2026-12-18T10:02:00Z').ledger
+  ledger = applyCommand(ledger, volunteer1, 'pickup', targetA, '2026-12-18T10:05:00Z').ledger
+
+  // Late snapshot (60m later) marks route lateInTransit without expiring stock
+  const lateSnap = dispatchSnapshot(ledger, coordinator, '2026-12-18T11:05:00Z')
+  assert.equal(lateSnap.reservationTtlMinutes, 45)
+  assert.equal(lateSnap.routes[0].lateInTransit, true)
+  assert.equal(lateSnap.routes[0].escalatedToHuman, false)
+
+  // Expiry attempt on late in-transit stock must reject and never auto-release
+  const expireAttempt = applyCommand(ledger, coordinator, 'expireReservation', targetA, '2026-12-18T11:05:00Z')
+  assert.equal(expireAttempt.ok, false)
+  assert.match(expireAttempt.message, /never auto-expires/i)
+
+  // Escalate late transit alerts human while preserving in-transit volunteer custody
+  const escalated = applyCommand(ledger, coordinator, 'escalateLateTransit', targetA, '2026-12-18T11:05:00Z')
+  assert.equal(escalated.ok, true)
+  assert.equal(escalated.ledger.bundles['BR-001'].status, 'in transit')
+  assert.equal(escalated.ledger.bundles['BR-001'].owner, volunteer1.sub)
+  const afterSnap = dispatchSnapshot(escalated.ledger, coordinator, '2026-12-18T11:06:00Z')
+  assert.equal(afterSnap.routes[0].escalatedToHuman, true)
+  assert.match(afterSnap.reconciliation.groups[0].nextAction, /late trip escalated/i)
+})
+
+test('M9B lost pickup response with exact operationId replay records one pickup event', { timeout: 3000 }, async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event } = client()
+
+  for (const cmd of [
+    event(coordinator, 'register', 0),
+    event(managerA, 'request', 1),
+    event(volunteer1, 'claim', 2),
+  ]) assert.equal((await runCommand(cmd)).code, 'OK')
+
+  table.loseNextResponse()
+  const pickupOp = event(volunteer1, 'pickup', 3)
+  const firstAttempt = await runCommand(pickupOp)
+  assert.equal(firstAttempt.code, 'OK')
+
+  const replayed = await runCommand(pickupOp)
+  assert.equal(replayed.code, 'OK')
+  assert.equal(replayed.ok, true)
+  const parsed = JSON.parse(replayed.snapshot)
+  assert.equal(parsed.version, 4)
+  assert.equal(parsed.state.bundle.status, 'in transit')
+  assert.equal(table.items.get('RUN#BR-001').events.length, 4)
 })

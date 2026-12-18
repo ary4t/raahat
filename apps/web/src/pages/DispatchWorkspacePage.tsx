@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { ArrowLeft } from 'lucide-react'
-import { applyAction, initialState, type Action, type DemoState, type Urgency } from '@raahat/workflow'
+import { applyAction, initialState, type Action, type DemoState, type Item, type Urgency } from '@raahat/workflow'
 import { cloud, type CloudCommand, type CloudIntent, type DispatchRoute, type Snapshot, type SplitPlan } from '../cloud.ts'
 import { useAuth } from '../lib/auth.tsx'
 import {
@@ -65,6 +65,11 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   acknowledgeException: 'Exception acknowledged',
   declineException: 'Exception declined and flagged for coordinator',
   escalateException: 'Exception escalated to coordinator',
+  registerLot: 'New stock lot registered at collection yard',
+  inviteMember: 'Partner member invited with scoped permissions',
+  revokeMember: 'Member access revoked cleanly',
+  closeShift: 'Shift closed with verified physical count',
+  openNextShift: 'Next night shift opened with carried-forward stock and unmet needs',
 }
 
 interface DispatchWorkspaceProps {
@@ -129,6 +134,9 @@ function DispatchWorkspaceInner({
   const [selectedRoute, setSelectedRoute] = useState<Pick<DispatchRoute, 'bundleId' | 'shelterId'> | null>(null)
   const [busy, setBusy] = useState(false)
   const [retrying, setRetrying] = useState(() => Boolean(initialPending.current))
+  const [activeOrgId] = useState('ORG#DEFAULT')
+  const [activeShiftId, setActiveShiftId] = useState('SHIFT#1')
+  const [eventOffset, setEventOffset] = useState(0)
   const pending = useRef<PendingCommandRecord | null>(initialPending.current)
   const [pendingAction, setPendingAction] = useState<CloudCommand['action'] | null>(() => initialPending.current?.command.action ?? null)
   const sending = useRef(false)
@@ -148,7 +156,7 @@ function DispatchWorkspaceInner({
     const now = Date.now()
     const replaceCache = hydratedFromCache.current
     hydratedFromCache.current = false
-    setSnapshot(previous => (!previous || replaceCache || latest.version >= previous.version ? latest : previous))
+    setSnapshot(previous => (!previous || replaceCache || latest.shiftId !== previous.shiftId || latest.version >= previous.version ? latest : previous))
     setLastSyncedAt(now)
     setSyncDegraded(false)
     if (staleSyncError.current && !pending.current) {
@@ -201,7 +209,7 @@ function DispatchWorkspaceInner({
       return
     }
     try {
-      const latest = await service.read()
+      const latest = await service.read(activeOrgId, activeShiftId, eventOffset, 50)
       updateSnapshot(latest)
       setIsOnline(true)
     } catch {
@@ -209,7 +217,7 @@ function DispatchWorkspaceInner({
       staleSyncError.current = true
       dispatch({ error: 'Offline or unstable signal — showing last confirmed dispatch state until connection recovers.' })
     }
-  }, [updateSnapshot])
+  }, [activeOrgId, activeShiftId, eventOffset, updateSnapshot])
 
   const send = useCallback(async (record: PendingCommandRecord) => {
     if (!cloud || sending.current) return
@@ -227,6 +235,10 @@ function DispatchWorkspaceInner({
     try {
       const result = await cloud.send(record.command)
       updateSnapshot(result.snapshot)
+      if (record.command.action === 'openNextShift' && result.ok && result.snapshot.shiftId) {
+        setActiveShiftId(result.snapshot.shiftId)
+        setEventOffset(0)
+      }
       if (result.code !== 'RETRY') {
         setPendingCommand(null)
         staleSyncError.current = false
@@ -301,12 +313,13 @@ function DispatchWorkspaceInner({
       return
     }
     const operationId = crypto.randomUUID()
-    const command: CloudCommand = { ...intent, operationId }
+    const scopedIntent = { ...intent, orgId: intent.orgId ?? activeOrgId, shiftId: intent.shiftId ?? activeShiftId } as CloudIntent
+    const command: CloudCommand = { ...scopedIntent, operationId }
     const record: PendingCommandRecord = {
       userId,
       runId: ACTIVE_RUN_ID,
       operationId,
-      inputDigest: stableInputDigest(intent),
+      inputDigest: stableInputDigest(scopedIntent),
       command,
       createdAt: Date.now(),
     }
@@ -372,7 +385,7 @@ function DispatchWorkspaceInner({
 
   const previewSplit = async (bundle: string, shelter: string) => {
     if (!cloud) throw new Error('Split previews require the AWS sandbox.')
-    const result = await cloud.previewSplit(bundle, shelter)
+    const result = await cloud.previewSplit(bundle, shelter, activeOrgId, activeShiftId)
     updateSnapshot(result.snapshot)
     return result
   }
@@ -593,6 +606,75 @@ function DispatchWorkspaceInner({
     })
   }
 
+  const registerLot = (locationId: string, item: Item, quantity: number, lotId?: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'registerLot',
+      version: snapshot.version,
+      bundleId: locationId,
+      shelterId: route.shelterId,
+      item,
+      quantity,
+      ...(lotId?.trim() ? { lotId: lotId.trim() } : {}),
+    })
+  }
+
+  const inviteMember = (payload: {
+    memberId: string
+    displayName: string
+    memberRole: 'Coordinator' | 'Volunteer' | 'ShelterManager'
+    assignedShelterIds: string[]
+  }) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'inviteMember',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      ...payload,
+    })
+  }
+
+  const revokeMember = (memberId: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'revokeMember',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      memberId,
+    })
+  }
+
+  const closeShiftAction = (physicalCount: number, reason?: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'closeShift',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      physicalCount,
+      ...(reason?.trim() ? { reason: reason.trim() } : {}),
+    })
+  }
+
+  const openNextShiftAction = (nextShiftId?: string, shiftLabel?: string) => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'openNextShift',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      ...(nextShiftId?.trim() ? { nextShiftId: nextShiftId.trim() } : {}),
+      ...(shiftLabel?.trim() ? { shiftLabel: shiftLabel.trim() } : {}),
+    })
+  }
+
+  const exportShiftAction = async () => {
+    if (!cloud) return null
+    return cloud.exportShift(activeOrgId, activeShiftId)
+  }
+
   const syncNow = () => {
     if (pending.current) void send(pending.current)
     else void refreshNow()
@@ -689,6 +771,17 @@ function DispatchWorkspaceInner({
           onAcknowledgePartialRemaining={acknowledgePartialRemaining}
           onResolveDiscrepancy={resolveDiscrepancy}
           onActException={actOnException}
+          onRegisterLot={registerLot}
+          onInviteMember={inviteMember}
+          onRevokeMember={revokeMember}
+          onCloseShift={closeShiftAction}
+          onOpenNextShift={openNextShiftAction}
+          onExportShift={exportShiftAction}
+          onSwitchShift={shiftId => {
+            setActiveShiftId(shiftId)
+            setEventOffset(0)
+          }}
+          onPageEvents={nextOffset => setEventOffset(Math.max(0, nextOffset))}
           onSyncNow={syncNow}
           onRetry={retry}
           onReset={reset}

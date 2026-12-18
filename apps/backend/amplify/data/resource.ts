@@ -60,6 +60,15 @@ const schema = a.schema({
       managerGroup: a.string(),
       splitQuantity: a.integer(),
       claimId: a.string(),
+      acceptingUntil: a.string(),
+      temporarilyClosed: a.boolean(),
+      reason: a.string(),
+      acceptedQuantity: a.integer(),
+      discrepancyStatus: a.string(),
+      exceptionKey: a.string(),
+      pickupHours: a.string(),
+      landmark: a.string(),
+      gateNotes: a.string(),
     })
     .returns(a.ref('DispatchResult'))
     .authorization(allow => [allow.groups(dispatchGroups)])

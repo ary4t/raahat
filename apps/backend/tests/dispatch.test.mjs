@@ -658,16 +658,17 @@ test('pre-pickup yard repack and orphan surplus buffer recovery conserve 100% of
   const orphanView = route(await read(coordinator), 'BR-003', 'C')
   assert.equal(orphanView.orphanSurplus, 15)
 
-  // Coordinator routes 15 orphan surplus back to yard buffer pool
+  // Coordinator routes 15 orphan surplus as supervised return-pending back to yard (claims blocked until counted!)
   assert.equal((await runCommand(event(volunteer1, 'routeToBuffer', 18, 'BR-003', 'C'))).code, 'FORBIDDEN')
   assert.equal((await runCommand(event(coordinator, 'routeToBuffer', 18, 'BR-003', 'C'))).code, 'OK')
 
   const buffered = await read(coordinator)
   assert.deepEqual(route(buffered, 'BR-003', 'C').state.bundle, { item: 'HOT_MEALS', status: 'in transit', quantity: 5 })
-  assert.deepEqual(route(buffered, 'BR-003-BUFFER', 'C').state.bundle, { item: 'HOT_MEALS', status: 'available', quantity: 15 })
+  assert.deepEqual(route(buffered, 'BR-003-BUFFER', 'C').state.bundle, { item: 'HOT_MEALS', status: 'return-pending', quantity: 15 })
   assert.equal(route(buffered, 'BR-003-BUFFER', 'C').bufferPool, true)
+  assert.equal(route(await read(volunteer1), 'BR-003-BUFFER', 'C').assignedToMe, true)
 
-  // C receives 5, D requests 15 HOT_MEALS and claims/delivers BR-003-BUFFER -> 5 + 15 = 20 conserved!
+  // C receives 5, D requests 15 HOT_MEALS, and Volunteer 2 cannot claim BR-003-BUFFER before Coordinator verifies physical return!
   assert.equal((await runCommand(event(managerA, 'receive', 19, 'BR-003-C', 'C'))).code, 'OK')
   const addShelD = event(coordinator, 'addShelter', 20)
   addShelD.arguments.hubName = 'South Ring Shelter'
@@ -678,9 +679,15 @@ test('pre-pickup yard repack and orphan surplus buffer recovery conserve 100% of
   reqD.arguments.item = 'HOT_MEALS'
   reqD.arguments.quantity = 15
   assert.equal((await runCommand(reqD)).code, 'OK')
-  assert.equal((await runCommand(event(volunteer2, 'claim', 22, 'BR-003-BUFFER', 'D'))).code, 'OK')
-  assert.equal((await runCommand(event(volunteer2, 'pickup', 23, 'BR-003-BUFFER', 'D'))).code, 'OK')
-  assert.equal((await runCommand(event(managerB, 'receive', 24, 'BR-003-BUFFER', 'D'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'claim', 22, 'BR-003-BUFFER', 'D'))).code, 'INVALID_TRANSITION')
+
+  // Coordinator counts return at yard (15 usable) -> unlocks BR-003-BUFFER to available -> D receives 15 -> 5 + 15 = 20 conserved!
+  const verifyBuf = event(coordinator, 'verifyReturn', 22, 'BR-003-BUFFER', 'C')
+  verifyBuf.arguments.returnedQuantity = 15
+  assert.equal((await runCommand(verifyBuf)).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'claim', 23, 'BR-003-BUFFER', 'D'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'pickup', 24, 'BR-003-BUFFER', 'D'))).code, 'OK')
+  assert.equal((await runCommand(event(managerB, 'receive', 25, 'BR-003-BUFFER', 'D'))).code, 'OK')
 
   const settled = await read(coordinator)
   assert.equal(route(settled, 'BR-003', 'C').demand.received, 5)
@@ -746,4 +753,128 @@ test('45-minute reservation expiry releases uncollected claims race-safely while
   assert.equal(expireTransit.ok, false)
   assert.equal(expireTransit.code, 'INVALID_TRANSITION')
   assert.match(expireTransit.message, /never auto-expires/i)
+})
+
+test('pickup when destination demand shrinks returns structured CLAIM_RELEASED outcome on execute and replay', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read } = client()
+  await prepareSplit(event)
+
+  // Relay via A -> volunteer2 claims 15 held at A for B (B needs 18)
+  assert.equal((await runCommand(event(volunteer1, 'requestRelay', 7))).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'confirmRelay', 8))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'claim', 9, 'BR-001-RELAY', 'B'))).code, 'OK')
+
+  // B shrinks from 18 to 10 (wait: in-transit releases reserved on reviseRequest if > remaining; instead test 18 -> 12 for reserved)
+  assert.equal((await runCommand(event(managerB, 'reviseRequest', 10, 'BR-001', 'B', 12))).code, 'OK')
+
+  // Now simulate B shrinking at the exact moment volunteer2 sends pickup with version 9 vs re-claim scenario:
+  // Stale version prompts CONFLICT
+  assert.equal((await runCommand(event(volunteer2, 'pickup', 9, 'BR-001-RELAY', 'B'))).code, 'CONFLICT')
+
+  // Test pickup auto-release when destination shrinks on a direct claim racing pickup OR legacy mismatched reserved state:
+  const { applyCommand, emptyLedger, findTarget } = await import('../src/dispatch-ledger.ts')
+  const shrunkLedger = applyCommand(
+    table.items.get('RUN#BR-001'),
+    volunteer2,
+    'claim',
+    findTarget('BR-001-RELAY', 'B'),
+    at,
+  )
+  // Force B request down on the ledger directly (simulating another shelter demand drop leaving reserved bundle oversized)
+  assert.equal(shrunkLedger.ok, false) // claim correctly blocked at 12
+
+  // Increase B back to 15, claim at v11, then test direct pickup release when destination holds different item or shrinks
+  assert.equal((await runCommand(event(managerB, 'reviseRequest', 11, 'BR-001', 'B', 15))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer2, 'claim', 12, 'BR-001-RELAY', 'B'))).code, 'OK')
+  // Swap B request item on DB item directly to create an un-released mismatch before pickup
+  const raw = table.items.get('RUN#BR-001')
+  raw.requests.B = { item: 'HOT_MEALS', requested: 15 }
+  table.items.set('RUN#BR-001', raw)
+
+  const pickupCmd = event(volunteer2, 'pickup', 13, 'BR-001-RELAY', 'B')
+  pickupCmd.fieldName = 'runCommand'
+  table.loseNextResponse()
+  const firstOutcome = await handler(pickupCmd)
+  assert.equal(firstOutcome.ok, true)
+  assert.equal(firstOutcome.code, 'CLAIM_RELEASED')
+  assert.equal(firstOutcome.message, 'Claim released. Leave the bundle at the pickup point.')
+
+  // Lost-response replay with exact same operationId preserves CLAIM_RELEASED and message!
+  const replayOutcome = await handler(pickupCmd)
+  assert.equal(replayOutcome.ok, true)
+  assert.equal(replayOutcome.code, 'CLAIM_RELEASED')
+  assert.equal(replayOutcome.message, 'Claim released. Leave the bundle at the pickup point.')
+
+  const after = await read(volunteer2)
+  const relayB = route(after, 'BR-001', 'B')
+  assert.equal(relayB.state.bundle.status, 'available')
+  assert.equal(relayB.heldAtShelterId, 'A')
+  assert.equal(relayB.demand.incoming, 0)
+  // Leaf-bundle reconciliation counts 15 relay stock ONCE at Shelter A and 5 delivered at Shelter A
+  assert.deepEqual(after.reconciliation.groups[0].states, {
+    available: 15, reserved: 0, inTransit: 0, returnPending: 0, delivered: 5,
+  })
+})
+
+test('full cancellation after pickup reroutes cleanly or uses supervised return with zero-unit child prevention', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { event, read, preview } = client()
+
+  // Case 1: Full-to-zero cancellation with compatible Shelter B -> full reroute with NO zero-unit BR-001-A child
+  for (const cmd of [
+    event(coordinator, 'register', 0),
+    event(managerA, 'request', 1),
+    event(managerB, 'request', 2, 'BR-001', 'B'),
+    event(volunteer1, 'claim', 3),
+    event(volunteer1, 'pickup', 4),
+    event(managerA, 'reviseRequest', 5, 'BR-001', 'A', 0),
+  ]) assert.equal((await runCommand(cmd)).code, 'OK')
+
+  const reroutePlan = await preview()
+  assert.equal(reroutePlan.code, 'OK')
+  assert.deepEqual(reroutePlan.plan, {
+    version: 6, bundleId: 'BR-001', sourceShelterId: 'A', sourceQuantity: 0,
+    destinationShelterId: 'B', destinationQuantity: 20,
+  })
+  assert.equal((await handler(acceptEvent(event, reroutePlan.plan))).code, 'OK')
+  const storedAfterReroute = table.items.get('RUN#BR-001')
+  assert.deepEqual(storedAfterReroute.bundles['BR-001'].childIds, ['BR-001-B'])
+  assert.equal(storedAfterReroute.bundles['BR-001-A'], undefined)
+  const rerouteSnap = await read(volunteer1)
+  assert.equal(route(rerouteSnap, 'BR-001', 'A').bundleAtAnotherShelter, true)
+  assert.equal(route(rerouteSnap, 'BR-001', 'B').state.bundle.quantity, 20)
+  assert.deepEqual(rerouteSnap.reconciliation.groups[0].states, {
+    available: 0, reserved: 0, inTransit: 20, returnPending: 0, delivered: 0,
+  })
+
+  // Case 2: Full-to-zero cancellation on BR-002 when no shelter fits -> supervised return BR-002-BUFFER without zero-unit child
+  const reg2 = event(coordinator, 'register', 7, 'BR-002', 'A')
+  reg2.arguments.item = 'HOT_MEALS'
+  reg2.arguments.quantity = 20
+  assert.equal((await runCommand(reg2)).code, 'OK')
+  const addC = event(coordinator, 'addShelter', 8)
+  addC.arguments.hubName = 'Gate 3 Tent'
+  addC.arguments.distanceKm = 1.2
+  assert.equal((await runCommand(addC)).code, 'OK')
+  const reqC = event(managerA, 'request', 9, 'BR-002', 'C')
+  reqC.arguments.item = 'HOT_MEALS'
+  reqC.arguments.quantity = 20
+  assert.equal((await runCommand(reqC)).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'claim', 10, 'BR-002', 'C'))).code, 'OK')
+  assert.equal((await runCommand(event(volunteer1, 'pickup', 11, 'BR-002', 'C'))).code, 'OK')
+  assert.equal((await runCommand(event(managerA, 'reviseRequest', 12, 'BR-002', 'C', 0))).code, 'OK')
+
+  assert.equal((await runCommand(event(coordinator, 'routeToBuffer', 13, 'BR-002', 'C'))).code, 'OK')
+  const stored2 = table.items.get('RUN#BR-001')
+  assert.deepEqual(stored2.bundles['BR-002'].childIds, ['BR-002-BUFFER'])
+  assert.equal(stored2.bundles['BR-002-C'], undefined)
+  const snap2 = await read(volunteer1)
+  assert.equal(route(snap2, 'BR-002-BUFFER', 'C').state.bundle.status, 'return-pending')
+  assert.equal(route(snap2, 'BR-002-BUFFER', 'C').assignedToMe, true)
+  const br2Group = snap2.reconciliation.groups.find(g => g.rootId === 'BR-002')
+  assert.deepEqual(br2Group.states, { available: 0, reserved: 0, inTransit: 0, returnPending: 20, delivered: 0 })
+  assert.match(br2Group.nextAction, /count pending return/i)
 })

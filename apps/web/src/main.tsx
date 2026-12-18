@@ -76,7 +76,7 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   addPoint: 'New collection hub added to network',
   addShelter: 'Night shelter authorized and added to network',
   overridePriority: 'Coordinator pinned manual priority destination',
-  routeToBuffer: 'Orphan surplus routed back to yard buffer pool',
+  routeToBuffer: 'Supervised return assigned · Count physical stock at collection point',
   repackBundle: 'Yard bundle split for smaller shelter requests',
   expireReservation: 'Expired 45m reservation released back to available stock',
 }
@@ -256,10 +256,18 @@ function App({ signOut }: { signOut?: () => void }) {
       updateSnapshot(result.snapshot)
       if (result.code !== 'RETRY') setPendingCommand(null)
       setRetrying(result.code === 'RETRY')
-      dispatch({ error: command.action === 'acceptSplit' && result.code === 'CONFLICT'
-        ? 'The plan changed. Refresh the split plan before accepting.'
-        : result.message })
-      if (result.ok) notify(ACTION_TOAST[command.action], 'success')
+      if (result.code === 'CLAIM_RELEASED') {
+        const msg = result.message || 'Claim released. Leave the bundle at the pickup point.'
+        dispatch({ error: msg })
+        notify(msg, 'info')
+      } else {
+        dispatch({ error: command.action === 'acceptSplit' && result.code === 'CONFLICT'
+          ? 'The plan changed. Refresh and review the latest state before accepting.'
+          : result.code === 'CONFLICT'
+            ? (result.message || 'The run changed. Refresh and review the latest state.')
+            : result.message })
+        if (result.ok && result.code === 'OK') notify(ACTION_TOAST[command.action], 'success')
+      }
     } catch {
       setSyncDegraded(true)
       setRetrying(true)

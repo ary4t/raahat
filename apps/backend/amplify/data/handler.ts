@@ -6,7 +6,7 @@ import {
   proposeSplit, type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
 } from '../../src/dispatch-ledger.ts'
 
-type Receipt = { fingerprint: string; run: StoredLedger }
+type Receipt = { fingerprint: string; run: StoredLedger; code?: string; message?: string }
 type QueryHandler = Schema['getRun']['functionHandler']
 type CommandHandler = Schema['runCommand']['functionHandler']
 type PreviewHandler = Schema['previewSplit']['functionHandler']
@@ -35,7 +35,7 @@ async function readLedger() {
 
 function response(ledger: Ledger, caller: Identity | null, code = 'OK', message = '', plan: SplitPlan | null = null) {
   return {
-    ok: code === 'OK',
+    ok: code === 'OK' || code === 'CLAIM_RELEASED',
     code,
     message,
     snapshot: JSON.stringify(dispatchSnapshot(ledger, caller)),
@@ -117,7 +117,7 @@ export const runCommand = (async (event: CommandEvent) => {
     const matchesLegacy = target.bundleId === 'BR-001' && target.shelterId === 'A'
       && receipt.fingerprint === baseFingerprint
     return receipt.fingerprint === fingerprint || matchesLegacy
-      ? response(normalizeLedger(receipt.run), caller)
+      ? response(normalizeLedger(receipt.run), caller, receipt.code ?? 'OK', receipt.message ?? '')
       : response(await readLedger(), caller, 'INVALID_INPUT', 'Use a new command ID for a different action.')
   }
   const prior = await replay()
@@ -133,6 +133,8 @@ export const runCommand = (async (event: CommandEvent) => {
     })
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger
+  const outcomeCode = result.code ?? 'OK'
+  const outcomeMessage = result.message ?? ''
 
   try {
     await db.send(new TransactWriteCommand({
@@ -151,13 +153,19 @@ export const runCommand = (async (event: CommandEvent) => {
         {
           Put: {
             TableName: table,
-            Item: { pk: receiptKey, fingerprint, run: next },
+            Item: {
+              pk: receiptKey,
+              fingerprint,
+              run: next,
+              ...(outcomeCode !== 'OK' ? { code: outcomeCode } : {}),
+              ...(outcomeMessage ? { message: outcomeMessage } : {}),
+            },
             ConditionExpression: 'attribute_not_exists(pk)',
           },
         },
       ],
     }))
-    return response(next, caller)
+    return response(next, caller, outcomeCode, outcomeMessage)
   } catch (error) {
     const latest = await readLedger()
     const committed = await replay()

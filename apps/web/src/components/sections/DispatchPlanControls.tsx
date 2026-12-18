@@ -1,6 +1,6 @@
 import { useId, useRef, useState, type FormEvent } from 'react'
-import type { Urgency } from '@raahat/workflow'
-import type { MatchRanking, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
+import { itemShortLabel, type Urgency } from '@raahat/workflow'
+import type { MatchRanking, ReconciliationSummary, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
 import { MagneticButton } from '../ui/MagneticButton.tsx'
 
 const URGENCY_OPTIONS: Array<{ value: Urgency; label: string }> = [
@@ -105,6 +105,7 @@ export function SplitControls({
   blocked,
   itemLabel = 'supplies',
   surplus = 0,
+  fullCancellation = false,
   shelterLabel = 'current shelter',
   relayStatus = null,
   shelterName,
@@ -116,6 +117,7 @@ export function SplitControls({
   blocked: boolean
   itemLabel?: string
   surplus?: number
+  fullCancellation?: boolean
   shelterLabel?: string
   relayStatus?: 'requested' | 'refused' | 'stored' | null
   shelterName: (id: string) => string
@@ -135,9 +137,9 @@ export function SplitControls({
     try {
       const result = await onPreview()
       if (result.ok && result.plan) setPlan(result.plan)
-      else setMessage(result.message || 'Could not prepare a split plan.')
+      else setMessage(result.message || 'Could not prepare a split or reroute plan.')
     } catch {
-      setMessage('Could not preview the split. Check the connection and try again.')
+      setMessage('Could not preview the plan. Check the connection and try again.')
     } finally {
       setLoading(false)
     }
@@ -147,18 +149,24 @@ export function SplitControls({
     <div className="space-y-3 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-3.5">
       {plan && (
         <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {([
-            [plan.sourceShelterId, plan.sourceQuantity],
-            [plan.destinationShelterId, plan.destinationQuantity],
-          ] as const).map(([shelterId, quantity]) => (
+          {(plan.sourceQuantity === 0
+            ? [[plan.destinationShelterId, plan.destinationQuantity]] as const
+            : [
+                [plan.sourceShelterId, plan.sourceQuantity],
+                [plan.destinationShelterId, plan.destinationQuantity],
+              ] as const
+          ).map(([shelterId, quantity]) => (
             <div key={shelterId} className="rounded-[8px] bg-[var(--surface-container-lowest)] p-3">
               <dt className="text-sm text-[var(--ink-secondary)]">{shelterName(shelterId)}</dt>
-              <dd className="font-semibold tabular-nums">{quantity} {itemLabel}</dd>
+              <dd className="font-semibold tabular-nums">
+                {quantity} {itemLabel}
+                {plan.sourceQuantity === 0 && ' (full reroute)'}
+              </dd>
             </div>
           ))}
         </dl>
       )}
-      {stale && <p role="status" className="text-sm">The ledger changed. Refresh the split plan before accepting.</p>}
+      {stale && <p role="status" className="text-sm">The ledger changed. Refresh the plan before accepting.</p>}
       {message && <p role="alert" className="text-sm text-[var(--error-ink)]">{message}</p>}
       {relayStatus === 'requested' && (
         <p role="status" className="rounded-[8px] bg-[var(--tint-sky)] px-3 py-2 text-sm text-[var(--ink-primary)]">
@@ -173,14 +181,18 @@ export function SplitControls({
       <div className="flex flex-wrap gap-2">
         {plan && !stale ? (
           <MagneticButton disabled={blocked} onClick={() => onAccept(plan)} variant="primary" className="!min-h-[44px]">
-            Accept split
+            {plan.sourceQuantity === 0 ? `Accept full reroute to ${shelterName(plan.destinationShelterId)}` : 'Accept split'}
           </MagneticButton>
         ) : (
           <MagneticButton disabled={blocked || loading} onClick={() => void preview()} variant="primary" className="!min-h-[44px]">
-            {loading ? 'Loading split…' : stale || message ? 'Refresh split plan' : 'Preview split'}
+            {loading
+              ? 'Loading plan…'
+              : stale || message
+                ? (fullCancellation ? 'Refresh reroute plan' : 'Refresh split plan')
+                : (fullCancellation ? 'Preview full reroute' : 'Preview split')}
           </MagneticButton>
         )}
-        {onRequestRelay && surplus > 0 && relayStatus !== 'requested' && (
+        {onRequestRelay && surplus > 0 && !fullCancellation && relayStatus !== 'requested' && (
           <MagneticButton disabled={blocked} onClick={onRequestRelay} variant="secondary" className="!min-h-[44px]">
             Request relay via {shelterLabel}
           </MagneticButton>
@@ -498,9 +510,11 @@ export function NetworkExpansionControls({
               max="100"
               value={distance}
               onChange={e => { setDistance(e.target.value); setError('') }}
-              aria-label="Distance in km"
-              className="w-24 min-h-[40px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1.5 text-sm tabular-nums"
+              aria-label="Estimated distance in km"
+              title="Manual road distance estimate (km)"
+              className="w-28 min-h-[40px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-2.5 py-1.5 text-sm tabular-nums"
             />
+            <span className="self-center font-mono text-[11px] text-[var(--ink-tertiary)]">est. km</span>
             <select
               id="network-shelter-group"
               name="managerGroup"
@@ -579,7 +593,7 @@ export function MatchRankingsPanel({
                   </span>
                 )}
                 <span className="font-mono text-[11px] text-[var(--ink-tertiary)] tabular-nums">
-                  {item.distanceKm} km
+                  ~{item.distanceKm} km est.
                 </span>
               </div>
               <p className="text-[12px] text-[var(--ink-secondary)]">{item.reason}</p>
@@ -670,12 +684,14 @@ export function YardRepackForm({
 export function OrphanSurplusControls({
   surplus,
   itemLabel = 'supplies',
+  fullCancellation = false,
   canRouteToBuffer,
   blocked,
   onRouteToBuffer,
 }: {
   surplus: number
   itemLabel?: string
+  fullCancellation?: boolean
   canRouteToBuffer: boolean
   blocked: boolean
   onRouteToBuffer?: () => void
@@ -683,17 +699,157 @@ export function OrphanSurplusControls({
   return (
     <div className="space-y-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] p-3.5">
       <p className="text-sm font-medium text-[var(--ink-primary)]">
-        Orphan surplus: no other shelter needs all <strong>{surplus} {itemLabel}</strong> right now.
+        {fullCancellation
+          ? `Order cancelled: no compatible shelter can take all ${surplus} ${itemLabel}.`
+          : `Unmatched surplus: no other shelter needs all ${surplus} ${itemLabel} right now.`}
       </p>
       {canRouteToBuffer && onRouteToBuffer ? (
-        <MagneticButton disabled={blocked} onClick={onRouteToBuffer} variant="primary" className="!min-h-[44px]">
-          Route {surplus} surplus to yard buffer
-        </MagneticButton>
+        <>
+          <p className="text-[12.5px] text-[var(--ink-secondary)]">
+            Supervised return keeps custody with the driver as <span className="font-mono font-semibold">return-pending</span> and blocks new claims until yard count is verified.
+          </p>
+          <MagneticButton disabled={blocked} onClick={onRouteToBuffer} variant="primary" className="!min-h-[44px]">
+            Assign {surplus} as return-pending to yard
+          </MagneticButton>
+        </>
       ) : (
         <p className="text-[13px] text-[var(--ink-secondary)]">
-          Coordinator can route these {surplus} {itemLabel} back into the emergency yard buffer pool while the shelter receives its remaining units.
+          Use <strong>Report failed handoff</strong> below to record a supervised return, or ask the coordinator to assign return-pending to yard. Stock stays in your custody until counted.
         </p>
       )}
     </div>
+  )
+}
+
+export function ReconciliationPanel({
+  summary,
+  damagedTotal,
+  cloudMode,
+}: {
+  summary: ReconciliationSummary
+  damagedTotal: number
+  cloudMode: boolean
+}) {
+  const { groups, shelterNeeds } = summary
+  return (
+    <section
+      aria-label="Live unit reconciliation"
+      className="space-y-4 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 text-left"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
+        <div>
+          <h3 className="text-[14px] font-bold text-[var(--ink-primary)]">Live unit reconciliation</h3>
+          <p className="text-[12px] text-[var(--ink-secondary)]">
+            Counts strictly leaf bundles · Pending returns stay excluded from incoming and available stock
+          </p>
+        </div>
+        <span className={`rounded-full border border-[var(--border-subtle)] px-2.5 py-0.5 font-mono text-[11px] font-semibold ${
+          cloudMode
+            ? 'bg-[var(--tint-mint)] text-[var(--accent-mint)]'
+            : 'bg-[var(--tint-peach)] text-[var(--accent-coral)]'
+        }`}>
+          {cloudMode ? 'AWS live ledger' : 'Local simulation (browser only)'}
+        </span>
+      </div>
+
+      {groups.length === 0 ? (
+        <p className="text-[13px] text-[var(--ink-secondary)]">
+          Register checked yard stock to see leaf-level bundle custody, latest committed event, and unit totals here.
+        </p>
+      ) : (
+        <div className="space-y-3">
+          {groups.map(group => {
+            const label = itemShortLabel(group.item)
+            return (
+              <div
+                key={group.rootId}
+                className="space-y-2.5 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                    <span className="font-mono text-[var(--primary)]">{group.rootId}</span> · {group.pointName} · {label}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 font-mono text-[11px] font-semibold tabular-nums">
+                    <span className="rounded-[5px] bg-[var(--tint-sky)] px-2 py-0.5 text-[var(--primary)]">Avail {group.states.available}</span>
+                    <span className="rounded-[5px] bg-[var(--tint-amber)] px-2 py-0.5 text-[var(--tertiary)]">Res {group.states.reserved}</span>
+                    <span className="rounded-[5px] bg-[var(--tint-lavender)] px-2 py-0.5 text-[var(--accent-violet)]">Transit {group.states.inTransit}</span>
+                    {group.states.returnPending > 0 && (
+                      <span className="rounded-[5px] bg-[var(--tint-amber)] px-2 py-0.5 text-[var(--accent-coral)]">Return {group.states.returnPending}</span>
+                    )}
+                    <span className="rounded-[5px] bg-[var(--tint-mint)] px-2 py-0.5 text-[var(--accent-mint)]">Recv {group.states.delivered}</span>
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  {group.leaves.map(leaf => (
+                    <div
+                      key={leaf.bundleId}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-2.5 py-1.5 text-[12px]"
+                    >
+                      <span className="font-mono font-semibold text-[var(--ink-primary)] tabular-nums">
+                        {leaf.bundleId} · {leaf.quantity} {label} · <span className="text-[var(--primary)]">{leaf.status}</span>
+                      </span>
+                      <span className="text-[var(--ink-secondary)]">
+                        Holder: <strong className="text-[var(--ink-primary)]">{leaf.holder}</strong> · {leaf.location}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2 text-[12px]">
+                  <span className="text-[var(--ink-secondary)]">
+                    Last confirmed: <strong className="text-[var(--ink-primary)]">{group.lastEvent?.label ?? 'Registered'}</strong>
+                  </span>
+                  <span className="rounded-full bg-[var(--tint-sky)] px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[var(--primary)]">
+                    Next: {group.nextAction}
+                  </span>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {shelterNeeds.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="text-[12px] font-semibold text-[var(--ink-secondary)]">
+            Shelter remaining need (distances are manual estimates)
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {shelterNeeds.map(s => (
+              <div
+                key={s.shelterId}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3 py-2 text-[12.5px]"
+              >
+                <div>
+                  <div className="font-semibold text-[var(--ink-primary)]">
+                    {s.shelterName}{' '}
+                    <span className="font-mono text-[11px] font-normal text-[var(--ink-tertiary)]">
+                      (~{s.distanceKm} km est.)
+                    </span>
+                  </div>
+                  <div className="text-[11.5px] text-[var(--ink-secondary)] tabular-nums">
+                    {itemShortLabel(s.item)} · Req {s.requested} · In {s.incoming} · Recv {s.received}
+                  </div>
+                </div>
+                <span className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                  s.needed > 0
+                    ? 'bg-[var(--tint-peach)] text-[var(--accent-coral)]'
+                    : 'bg-[var(--tint-mint)] text-[var(--accent-mint)]'
+                }`}>
+                  {s.needed > 0 ? `Needs ${s.needed}` : 'Met'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {damagedTotal > 0 && (
+        <div className="font-mono text-[11.5px] font-semibold text-[var(--error-ink)] tabular-nums">
+          Total damaged / written off across yard checks: {damagedTotal} units
+        </div>
+      )}
+    </section>
   )
 }

@@ -17,6 +17,46 @@ export interface MatchRanking {
   reason: string
 }
 
+export interface ReconciliationLeaf {
+  bundleId: string
+  quantity: number
+  status: NonNullable<DemoState['bundle']>['status']
+  holder: string
+  location: string
+  assignedToMe: boolean
+}
+
+export interface ReconciliationGroup {
+  rootId: string
+  pointName: string
+  item: Item
+  states: {
+    available: number
+    reserved: number
+    inTransit: number
+    returnPending: number
+    delivered: number
+  }
+  leaves: ReconciliationLeaf[]
+  lastEvent: DemoState['events'][number] | null
+  nextAction: string
+}
+
+export interface ReconciliationSummary {
+  groups: ReconciliationGroup[]
+  shelterNeeds: Array<{
+    shelterId: string
+    shelterName: string
+    distanceKm: number
+    item: Item
+    requested: number
+    incoming: number
+    received: number
+    needed: number
+    urgency: Urgency
+  }>
+}
+
 export interface Snapshot {
   version: number
   damagedTotal?: number
@@ -25,6 +65,7 @@ export interface Snapshot {
   points?: Array<{ id: string; name: string }>
   shelters: Array<{ id: string; name: string; distanceKm?: number; canManage: boolean }>
   routes: DispatchRoute[]
+  reconciliation?: ReconciliationSummary
 }
 
 export interface DispatchRoute {

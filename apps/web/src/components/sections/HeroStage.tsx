@@ -37,6 +37,7 @@ import {
   MatchRankingsPanel,
   NetworkExpansionControls,
   OrphanSurplusControls,
+  ReconciliationPanel,
   RelayStorageControls,
   ReviseRequestForm,
   SplitControls,
@@ -210,7 +211,7 @@ export function HeroStage({
   const totals = counts(state)
   const demand = route?.demand ?? totals
   const bundleId = route?.bundleId ?? 'BR-001'
-  const pointInfo = snapshot?.points?.find(item => item.id === bundleId)
+  const pointInfo = snapshot?.points?.find(item => item.id === bundleId || bundleId.startsWith(`${item.id}-`))
   const shelter = snapshot?.shelters.find(item => item.id === route?.shelterId)
   const shelterName = shelter?.name ?? 'Community night shelter'
   const assignedElsewhere = Boolean(route?.bundleAtAnotherShelter)
@@ -370,7 +371,7 @@ export function HeroStage({
             className="shimmer-pill type-eyebrow inline-flex min-h-[36px] items-center gap-2 rounded-full border border-[var(--border-subtle)] px-4 py-1.5 text-[var(--ink-primary)] no-underline shadow-[var(--rim-light)]"
           >
             <span className="h-2 w-2 rounded-full bg-[var(--accent-coral)]" />
-            <span>Winter Hacks · {cloudMode ? 'AWS Sandbox' : 'Local Dispatch Prototype'}</span>
+            <span>Winter Hacks · {cloudMode ? 'Live AWS Ledger' : 'Local Simulation (In-Browser Only)'}</span>
             <ArrowRight className="h-3.5 w-3.5 text-[var(--primary)]" strokeWidth={1.75} />
           </motion.a>
 
@@ -932,6 +933,7 @@ export function HeroStage({
                                       <OrphanSurplusControls
                                         surplus={orphanSurplus}
                                         itemLabel={itemShortName(bundle.item)}
+                                        fullCancellation={orphanSurplus === bundle.quantity}
                                         canRouteToBuffer={Boolean(snapshot?.canRegister)}
                                         blocked={busy || retrying}
                                         onRouteToBuffer={onRouteToBuffer}
@@ -997,7 +999,7 @@ export function HeroStage({
                                   <h2 className="type-h3 text-[var(--ink-primary)]">{shelterName}</h2>
                                   {shelter?.distanceKm != null && (
                                     <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-2.5 py-0.5 font-mono text-[11.5px] font-semibold tabular-nums text-[var(--ink-secondary)]">
-                                      {shelter.distanceKm} km · {request ? itemShortName(request.item) : 'open hub'}
+                                      ~{shelter.distanceKm} km est. · {request ? itemShortName(request.item) : 'open hub'}
                                       {request?.urgency && request.urgency !== 'NORMAL' ? ` · ${request.urgency}` : ''}
                                     </span>
                                   )}
@@ -1408,6 +1410,7 @@ export function HeroStage({
                                         blocked={busy || retrying}
                                         itemLabel={itemShortName(bundle?.item)}
                                         surplus={surplus}
+                                        fullCancellation={surplus === bundle.quantity}
                                         shelterLabel={shelterName}
                                         relayStatus={route.relayStatus ?? null}
                                         shelterName={id => snapshot.shelters.find(item => item.id === id)?.name ?? id}
@@ -1420,6 +1423,7 @@ export function HeroStage({
                                       <OrphanSurplusControls
                                         surplus={orphanSurplus}
                                         itemLabel={itemShortName(bundle?.item)}
+                                        fullCancellation={orphanSurplus === bundle.quantity}
                                         canRouteToBuffer={false}
                                         blocked={busy || retrying}
                                       />
@@ -1551,6 +1555,52 @@ export function HeroStage({
                         </div>
                       </aside>
                     </div>
+
+                    <ReconciliationPanel
+                      summary={snapshot?.reconciliation ?? {
+                        groups: bundle ? [{
+                          rootId: 'BR-001',
+                          pointName: 'Community collection point',
+                          item: bundle.item,
+                          states: {
+                            available: totals.available,
+                            reserved: totals.reserved,
+                            inTransit: totals.inTransit,
+                            returnPending: totals.returnPending ?? 0,
+                            delivered: totals.received,
+                          },
+                          leaves: [{
+                            bundleId: 'BR-001',
+                            quantity: bundle.quantity,
+                            status: bundle.status,
+                            holder: bundle.status === 'reserved' || bundle.status === 'in transit' || bundle.status === 'return-pending'
+                              ? 'Arya (volunteer)'
+                              : bundle.status === 'delivered'
+                                ? 'Community night shelter'
+                                : 'Community collection point',
+                            location: bundle.status === 'available' || bundle.status === 'return-pending'
+                              ? 'Community collection point'
+                              : 'Community night shelter',
+                            assignedToMe: true,
+                          }],
+                          lastEvent: events.at(-1) ?? null,
+                          nextAction: stageLabel,
+                        }] : [],
+                        shelterNeeds: request ? [{
+                          shelterId: 'A',
+                          shelterName: 'Community night shelter',
+                          distanceKm: 1.4,
+                          item: request.item,
+                          requested: demand.requested,
+                          incoming: demand.incoming,
+                          received: demand.received,
+                          needed: demand.needed,
+                          urgency: request.urgency ?? 'NORMAL',
+                        }] : [],
+                      }}
+                      damagedTotal={damagedTotal}
+                      cloudMode={cloudMode}
+                    />
                   </motion.div>
                 )}
 

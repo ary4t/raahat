@@ -87,7 +87,7 @@ type Bundle = NonNullable<DemoState['bundle']> & {
   claimedAt?: string
   claimExpiresAt?: string
   parentId?: BundleId
-  childIds?: [BundleId, BundleId]
+  childIds?: BundleId[]
   heldAtShelterId?: ShelterId
   relayStatus?: RelayStatus
   returnReason?: string
@@ -343,6 +343,10 @@ function routeFor(
   const orphanSurplus = surplusInTransit > 0 && !parent?.childIds && record?.status === 'in transit' && !canSplit
     ? surplusInTransit
     : 0
+  const childElsewhere = Boolean(!record && parent?.childIds?.some(cid => {
+    const childBundle = ledger.bundles[cid]
+    return childBundle?.shelterId && childBundle.shelterId !== shelterId
+  }))
   const state: DemoState = {
     bundle: visible ? { item: record.item, quantity: record.quantity, status: record.status } : null,
     request: ledger.requests[shelterId] ?? null,
@@ -372,8 +376,186 @@ function routeFor(
     reservationExpired: Boolean(visible && record.status === 'reserved' && isReservationExpired(record.claimExpiresAt, nowIso)),
     matchRankings: visible ? computeMatchRankings(ledger, visibleShelters, record) : [],
     assignedToMe: Boolean(visible && record.owner === caller.sub),
-    bundleAtAnotherShelter: Boolean(!visible && record && (caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer'))),
+    bundleAtAnotherShelter: Boolean(!visible && (record || childElsewhere) && (caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer'))),
   }
+}
+
+export interface ReconciliationLeaf {
+  bundleId: string
+  quantity: number
+  status: NonNullable<DemoState['bundle']>['status']
+  holder: string
+  location: string
+  assignedToMe: boolean
+}
+
+export interface ReconciliationGroup {
+  rootId: string
+  pointName: string
+  item: Item
+  states: {
+    available: number
+    reserved: number
+    inTransit: number
+    returnPending: number
+    delivered: number
+  }
+  leaves: ReconciliationLeaf[]
+  lastEvent: ScopedEvents[number] | null
+  nextAction: string
+}
+
+export interface ReconciliationSummary {
+  groups: ReconciliationGroup[]
+  shelterNeeds: Array<{
+    shelterId: string
+    shelterName: string
+    distanceKm: number
+    item: Item
+    requested: number
+    incoming: number
+    received: number
+    needed: number
+    urgency: Urgency
+  }>
+}
+
+function holderLabelForLeaf(
+  ledger: Ledger,
+  caller: Identity,
+  pointName: string,
+  bundle: Bundle,
+  sheltersList: ShelterNode[],
+) {
+  const shelterName = (id: ShelterId | null | undefined) =>
+    sheltersList.find(item => item.id === id)?.name ?? `Shelter ${id ?? ''}`
+  if (bundle.status === 'return-pending') {
+    const holder = bundle.owner === caller.sub ? 'Volunteer (you)' : 'Driver in transit'
+    return { holder, location: `Returning to ${pointName}` }
+  }
+  if (bundle.status === 'reserved' || bundle.status === 'in transit') {
+    const holder = bundle.owner === caller.sub ? 'Volunteer (you)' : 'Assigned volunteer'
+    return { holder, location: shelterName(bundle.shelterId) }
+  }
+  if (bundle.status === 'delivered') {
+    return { holder: shelterName(bundle.shelterId), location: shelterName(bundle.shelterId) }
+  }
+  if (bundle.status === 'damaged') {
+    return { holder: 'Yard write-off', location: pointName }
+  }
+  if (bundle.heldAtShelterId) {
+    const atShelter = shelterName(bundle.heldAtShelterId)
+    return { holder: `${atShelter} (relay storage)`, location: atShelter }
+  }
+  return { holder: pointName, location: pointName }
+}
+
+function computeReconciliation(
+  ledger: Ledger,
+  caller: Identity | null,
+  visibleShelters: ShelterNode[],
+  pointsList: HubPoint[],
+): ReconciliationSummary {
+  if (!caller) return { groups: [], shelterNeeds: [] }
+  const sheltersList = allShelters(ledger)
+  const isNetworkWide = caller.groups.includes('Coordinator') || caller.groups.includes('Volunteer')
+  const groups: ReconciliationGroup[] = []
+
+  for (const point of pointsList) {
+    const rootBundle = ledger.bundles[point.id]
+    const allLeaves = activeBundles(ledger).filter(({ id, bundle }) =>
+      (id === point.id || bundle.parentId === point.id)
+      && (isNetworkWide || !bundle.shelterId || manages(caller, bundle.shelterId, ledger)
+        || (bundle.heldAtShelterId != null && manages(caller, bundle.heldAtShelterId, ledger))))
+    if (!rootBundle && allLeaves.length === 0) continue
+
+    const item = rootBundle?.item ?? allLeaves[0]?.bundle.item
+    if (!item) continue
+    const states = { available: 0, reserved: 0, inTransit: 0, returnPending: 0, delivered: 0 }
+    const leaves: ReconciliationLeaf[] = []
+
+    for (const { id, bundle } of allLeaves) {
+      if (bundle.status === 'available') states.available += bundle.quantity
+      else if (bundle.status === 'reserved') states.reserved += bundle.quantity
+      else if (bundle.status === 'in transit') states.inTransit += bundle.quantity
+      else if (bundle.status === 'return-pending') states.returnPending += bundle.quantity
+      else if (bundle.status === 'delivered') states.delivered += bundle.quantity
+      const { holder, location } = holderLabelForLeaf(ledger, caller, point.name, bundle, sheltersList)
+      leaves.push({
+        bundleId: id,
+        quantity: bundle.quantity,
+        status: bundle.status,
+        holder,
+        location,
+        assignedToMe: bundle.owner === caller.sub,
+      })
+    }
+
+    const matchingEvents = ledger.events.filter(entry => {
+      const relevantBundle = entry.bundleId === point.id
+        || (entry.bundleId ? allLeaves.some(leaf => leaf.id === entry.bundleId) || entry.bundleId.startsWith(`${point.id}-`) : false)
+      const visibleScope = isNetworkWide || !entry.shelterId || manages(caller, entry.shelterId, ledger)
+      return relevantBundle && visibleScope
+    })
+    const lastEvent = matchingEvents.at(-1)?.event ?? null
+
+    let nextAction = 'Standby'
+    if (allLeaves.some(l => l.bundle.status === 'return-pending')) {
+      nextAction = 'Coordinator: inspect and count pending return at yard'
+    } else {
+      const transitWithSurplus = allLeaves.find(({ id, bundle }) => {
+        if (bundle.status !== 'in transit' || !bundle.shelterId) return false
+        const retained = retainedQuantities(ledger, bundle.shelterId)[id] ?? 0
+        return bundle.quantity - retained > 0
+      })
+      if (transitWithSurplus) {
+        const { id, bundle } = transitWithSurplus
+        const retained = retainedQuantities(ledger, bundle.shelterId!)[id] ?? 0
+        const surplus = bundle.quantity - retained
+        const dest = findBestSplitDestination(ledger, bundle.shelterId!, bundle.item, surplus, bundle.priorityShelterId)
+        nextAction = dest
+          ? (retained === 0 ? `Volunteer: preview full reroute to ${dest.name}` : `Volunteer: preview ${retained} / ${surplus} split or relay`)
+          : 'Coordinator: assign supervised yard return (return-pending)'
+      } else if (allLeaves.some(l => l.bundle.status === 'in transit')) {
+        nextAction = 'Shelter manager: confirm physical receipt'
+      } else if (allLeaves.some(l => l.bundle.status === 'reserved')) {
+        nextAction = 'Volunteer: confirm pickup at collection point'
+      } else if (allLeaves.some(l => l.bundle.status === 'available')) {
+        nextAction = 'Volunteer: claim matching shelter route'
+      } else if (allLeaves.length > 0 && allLeaves.every(l => l.bundle.status === 'delivered' || l.bundle.status === 'damaged')) {
+        nextAction = 'All units reconciled'
+      }
+    }
+
+    groups.push({
+      rootId: point.id,
+      pointName: point.name,
+      item,
+      states,
+      leaves,
+      lastEvent,
+      nextAction,
+    })
+  }
+
+  const shelterNeeds = visibleShelters.flatMap(shelter => {
+    const req = ledger.requests[shelter.id]
+    if (!req) return []
+    const demand = demandFor(ledger, shelter.id)
+    return [{
+      shelterId: shelter.id,
+      shelterName: shelter.name,
+      distanceKm: shelter.distanceKm,
+      item: req.item,
+      requested: demand.requested,
+      incoming: demand.incoming,
+      received: demand.received,
+      needed: demand.needed,
+      urgency: req.urgency ?? 'NORMAL',
+    }]
+  })
+
+  return { groups, shelterNeeds }
 }
 
 export function dispatchSnapshot(ledger: Ledger, caller: Identity | null, nowIso = new Date().toISOString()) {
@@ -403,13 +585,14 @@ export function dispatchSnapshot(ledger: Ledger, caller: Identity | null, nowIso
       canManage: caller ? manages(caller, id, ledger) : false,
     })),
     routes,
+    reconciliation: computeReconciliation(ledger, caller, visibleShelters, pointsList),
   }
 }
 
 export type DispatchSnapshot = ReturnType<typeof dispatchSnapshot>
 
 type Rejection = { ok: false; code: string; message: string }
-type Result = { ok: true; ledger: Ledger } | Rejection
+type Result = { ok: true; ledger: Ledger; code?: string; message?: string } | Rejection
 
 function reject(code: string, message: string): Rejection {
   return { ok: false, code, message }
@@ -505,8 +688,8 @@ export function proposeSplit(ledger: Ledger, caller: Identity, target: Target): 
 
   const sourceQuantity = retainedQuantities(ledger, shelterId)[bundleId] ?? 0
   const destinationQuantity = bundle.quantity - sourceQuantity
-  if (sourceQuantity <= 0 || destinationQuantity <= 0) {
-    return reject('INVALID_TRANSITION', 'A split requires a positive quantity at the current shelter and a surplus.')
+  if (sourceQuantity < 0 || destinationQuantity <= 0) {
+    return reject('INVALID_TRANSITION', 'A split or reroute requires a positive surplus at the current shelter.')
   }
   const destination = findBestSplitDestination(ledger, shelterId, bundle.item, destinationQuantity, bundle.priorityShelterId)
   if (!destination) return reject('NO_MATCH', 'No other shelter can accept the full surplus. Keep the bundle in your custody and contact the coordinator.')
@@ -531,7 +714,9 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
   if (plan.destinationShelterId !== destinationShelterId) {
     return reject('INVALID_INPUT', 'Choose the destination from the split preview.')
   }
-  if (ledger.events.length + 2 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  const isFullReroute = plan.sourceQuantity === 0
+  const neededEvents = isFullReroute ? 1 : 2
+  if (ledger.events.length + neededEvents > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
 
   const parent = ledger.bundles[plan.bundleId]!
   const sourceId = splitBundleId(plan.bundleId, plan.sourceShelterId)
@@ -545,6 +730,26 @@ function acceptSplit(ledger: Ledger, caller: Identity, target: Target, destinati
     parentId: plan.bundleId,
     ...(claimVersion !== undefined ? { claimVersion } : {}),
   })
+  if (isFullReroute) {
+    return {
+      ok: true,
+      ledger: {
+        version: ledger.version + 1,
+        bundles: {
+          ...ledger.bundles,
+          [plan.bundleId]: { ...parent, childIds: [destinationId] },
+          [destinationId]: child(plan.destinationQuantity, plan.destinationShelterId, ledger.version + 1),
+        },
+        requests: ledger.requests,
+        ...ledgerMeta(ledger),
+        events: [...ledger.events, {
+          bundleId: destinationId,
+          shelterId: plan.destinationShelterId,
+          event: { actor: 'Volunteer', label: `Full reroute accepted: ${plan.destinationQuantity} units redirected`, at },
+        }],
+      },
+    }
+  }
   const splitEvents = ([
     [sourceId, plan.sourceShelterId, plan.sourceQuantity],
     [destinationId, plan.destinationShelterId, plan.destinationQuantity],
@@ -897,16 +1102,56 @@ function routeToBuffer(ledger: Ledger, target: Target, at: string): Result {
   }
   const sourceQuantity = retainedQuantities(ledger, target.shelterId)[root.id] ?? 0
   const surplus = bundle.quantity - sourceQuantity
-  if (sourceQuantity <= 0 || surplus <= 0) {
+  if (sourceQuantity < 0 || surplus <= 0) {
     return reject('INVALID_TRANSITION', 'This run does not have unallocated surplus in transit.')
   }
   if (findBestSplitDestination(ledger, target.shelterId, bundle.item, surplus, bundle.priorityShelterId)) {
-    return reject('INVALID_TRANSITION', 'A compatible shelter can absorb this surplus via direct split or relay.')
+    return reject('INVALID_TRANSITION', 'A compatible shelter can absorb this surplus via direct split, reroute, or relay.')
   }
-  if (ledger.events.length + 2 > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
+  const needsEvents = sourceQuantity > 0 ? 2 : 1
+  if (ledger.events.length + needsEvents > 100) return reject('DEMO_LIMIT', 'The demo ledger has reached 100 events.')
 
   const sourceId = splitBundleId(root.id, target.shelterId)
   const bufferId = bufferBundleId(root.id)
+  const returnReason = `Supervised return to ${root.name} (${root.id})`
+  const pendingBufferBundle: Bundle = {
+    item: bundle.item,
+    quantity: surplus,
+    shelterId: null,
+    owner: bundle.owner,
+    status: 'return-pending',
+    parentId: root.id,
+    returnReason,
+    bufferPool: true,
+  }
+
+  if (sourceQuantity === 0) {
+    return {
+      ok: true,
+      ledger: {
+        version: ledger.version + 1,
+        bundles: {
+          ...ledger.bundles,
+          [root.id]: { ...bundle, childIds: [bufferId] },
+          [bufferId]: pendingBufferBundle,
+        },
+        requests: ledger.requests,
+        ...ledgerMeta(ledger),
+        events: [
+          ...ledger.events,
+          {
+            bundleId: bufferId,
+            event: {
+              actor: 'Coordinator',
+              label: `Supervised return assigned: ${surplus} ${itemShortLabel(bundle.item)} kept in driver custody (return-pending) for ${root.name}`,
+              at,
+            },
+          },
+        ],
+      },
+    }
+  }
+
   return {
     ok: true,
     ledger: {
@@ -923,15 +1168,7 @@ function routeToBuffer(ledger: Ledger, target: Target, at: string): Result {
           parentId: root.id,
           ...(bundle.claimVersion !== undefined ? { claimVersion: bundle.claimVersion } : {}),
         },
-        [bufferId]: {
-          item: bundle.item,
-          quantity: surplus,
-          shelterId: null,
-          owner: null,
-          status: 'available',
-          parentId: root.id,
-          bufferPool: true,
-        },
+        [bufferId]: pendingBufferBundle,
       },
       requests: ledger.requests,
       ...ledgerMeta(ledger),
@@ -944,7 +1181,11 @@ function routeToBuffer(ledger: Ledger, target: Target, at: string): Result {
         },
         {
           bundleId: bufferId,
-          event: { actor: 'Coordinator', label: `Emergency yard buffer: ${surplus} ${itemShortLabel(bundle.item)} returned to available pool`, at },
+          event: {
+            actor: 'Coordinator',
+            label: `Supervised return assigned: ${surplus} ${itemShortLabel(bundle.item)} kept in driver custody (return-pending) for ${root.name}`,
+            at,
+          },
         },
       ],
     },
@@ -1129,6 +1370,8 @@ export function applyCommand(
     if (isReservationExpired(bundle.claimExpiresAt, at)) {
       return {
         ok: true,
+        code: 'CLAIM_RELEASED',
+        message: 'Claim released. Leave the bundle at the pickup point.',
         ledger: {
           version: ledger.version + 1,
           bundles: {
@@ -1159,6 +1402,8 @@ export function applyCommand(
     if (!req || req.item !== bundle.item || retained < bundle.quantity) {
       return {
         ok: true,
+        code: 'CLAIM_RELEASED',
+        message: 'Claim released. Leave the bundle at the pickup point.',
         ledger: {
           version: ledger.version + 1,
           bundles: {

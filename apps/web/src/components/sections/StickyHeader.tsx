@@ -90,7 +90,7 @@ export function StickyHeader({ theme, onToggleTheme, onOpenCommand, cloudMode, o
                   cloudMode ? 'bg-[var(--accent-mint)]' : 'bg-[var(--accent-coral)]'
                 }`}
               />
-              {cloudMode ? 'AWS sandbox' : 'Local'}
+              {cloudMode ? 'AWS live' : 'Local simulation'}
             </span>
           )}
 

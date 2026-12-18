@@ -107,11 +107,12 @@ test('smart item matching blocks jacket size mismatches and preserves request ur
   assert.equal(claimed.bundle.status, 'reserved')
 })
 
-test('reservation expiry helpers enforce a strict 45-minute window', () => {
+test('reservation expiry helpers enforce a strict configurable hold window (default 45m)', () => {
   assert.equal(RESERVATION_TTL_MS, 45 * 60 * 1000)
   const claimedAt = '2026-12-17T14:30:00.000Z'
   const expiresAt = computeClaimExpiry(claimedAt)
   assert.equal(expiresAt, '2026-12-17T15:15:00.000Z')
+  assert.equal(computeClaimExpiry(claimedAt, 15), '2026-12-17T14:45:00.000Z')
   assert.equal(isReservationExpired(expiresAt, '2026-12-17T15:14:59.999Z'), false)
   assert.equal(isReservationExpired(expiresAt, '2026-12-17T15:15:00.000Z'), true)
   assert.equal(isReservationExpired(undefined, '2026-12-17T15:15:00.000Z'), false)

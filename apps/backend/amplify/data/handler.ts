@@ -82,7 +82,7 @@ export const runCommand = (async (event: CommandEvent) => {
   const caller = identityOf(event.identity)
   const {
     operationId, action, version, bundleId, shelterId, requestedTotal, destinationShelterId,
-    returnReason, returnedQuantity, item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity,
+    returnReason, returnedQuantity, item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity, claimId,
   } = event.arguments
   const name = action as CommandName
   if (!caller || !caller.groups.some(group => dispatchGroups.includes(group))) {
@@ -98,7 +98,8 @@ export const runCommand = (async (event: CommandEvent) => {
     || (name !== 'request' && name !== 'reviseRequest' && urgency != null)
     || (name !== 'addPoint' && name !== 'addShelter' && hubName != null)
     || (name !== 'addShelter' && (distanceKm != null || managerGroup != null))
-    || (name !== 'repackBundle' && splitQuantity != null)) {
+    || (name !== 'repackBundle' && splitQuantity != null)
+    || (name !== 'expireReservation' && claimId != null)) {
     return response(current, caller, 'INVALID_INPUT', 'The route, command ID or run version is invalid.')
   }
   const destination = destinationShelterId == null ? undefined : findShelter(destinationShelterId, current)
@@ -122,6 +123,7 @@ export const runCommand = (async (event: CommandEvent) => {
     : name === 'addPoint' ? `${routeFingerprint}:${(hubName ?? '').trim()}`
     : name === 'addShelter' ? `${routeFingerprint}:${(hubName ?? '').trim()}:${distanceKm ?? 1.8}:${managerGroup ?? 'ShelterManager'}`
     : name === 'repackBundle' ? `${routeFingerprint}:${splitQuantity}`
+    : name === 'expireReservation' ? `${routeFingerprint}:${claimId ?? ''}`
     : routeFingerprint
   const replay = async () => {
     const receipt = await read<Receipt>(receiptKey)
@@ -141,7 +143,7 @@ export const runCommand = (async (event: CommandEvent) => {
   const result = applyCommand(current, caller, name, target, new Date().toISOString(),
     requestedTotal, destination, returnReason, returnedQuantity, {
       requestedTotal, destinationShelterId: destination, returnReason, returnedQuantity,
-      item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity,
+      item, quantity, urgency, hubName, distanceKm, managerGroup, splitQuantity, claimId,
     })
   if (!result.ok) return response(current, caller, result.code, result.message)
   const next = result.ledger

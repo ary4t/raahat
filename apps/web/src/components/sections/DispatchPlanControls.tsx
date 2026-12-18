@@ -1,7 +1,26 @@
-import { useId, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { itemShortLabel, type Urgency } from '@raahat/workflow'
 import type { MatchRanking, ReconciliationSummary, SplitPlan, SplitPreviewResult } from '../../cloud.ts'
 import { MagneticButton } from '../ui/MagneticButton.tsx'
+
+function readDraftValue(draftKey: string | undefined): string | null {
+  if (!draftKey) return null
+  try {
+    return localStorage.getItem(draftKey)
+  } catch {
+    return null
+  }
+}
+
+function writeDraftValue(draftKey: string | undefined, value: string | null) {
+  if (!draftKey) return
+  try {
+    if (value == null) localStorage.removeItem(draftKey)
+    else localStorage.setItem(draftKey, value)
+  } catch {
+    // Ignore storage quota errors in restricted browsers.
+  }
+}
 
 const URGENCY_OPTIONS: Array<{ value: Urgency; label: string }> = [
   { value: 'NORMAL', label: 'Normal' },
@@ -9,19 +28,42 @@ const URGENCY_OPTIONS: Array<{ value: Urgency; label: string }> = [
   { value: 'CRITICAL', label: 'Critical' },
 ]
 
-export function ReviseRequestForm({ current, currentUrgency = 'NORMAL', received, blocked, itemLabel = 'supplies', onRevise }: {
+export function ReviseRequestForm({ current, currentUrgency = 'NORMAL', received, blocked, itemLabel = 'supplies', draftKey, onRevise }: {
   current: number
   currentUrgency?: Urgency
   received: number
   blocked: boolean
   itemLabel?: string
+  draftKey?: string
   onRevise: (total: number, urgency?: Urgency) => void
 }) {
-  const [draft, setDraft] = useState<string | null>(null)
-  const [urgency, setUrgency] = useState<Urgency>(currentUrgency)
+  const [draft, setDraft] = useState<string | null>(() => {
+    const saved = readDraftValue(draftKey)
+    if (!saved) return null
+    try {
+      const parsed = JSON.parse(saved) as { draft?: string | null }
+      return typeof parsed.draft === 'string' ? parsed.draft : null
+    } catch {
+      return null
+    }
+  })
+  const [urgency, setUrgency] = useState<Urgency>(() => {
+    const saved = readDraftValue(draftKey)
+    if (!saved) return currentUrgency
+    try {
+      const parsed = JSON.parse(saved) as { urgency?: Urgency }
+      return parsed.urgency ?? currentUrgency
+    } catch {
+      return currentUrgency
+    }
+  })
   const [error, setError] = useState('')
   const input = useRef<HTMLInputElement>(null)
   const id = useId()
+  useEffect(() => {
+    if (draft == null && urgency === currentUrgency) writeDraftValue(draftKey, null)
+    else writeDraftValue(draftKey, JSON.stringify({ draft, urgency }))
+  }, [draft, draftKey, urgency, currentUrgency])
   const value = draft ?? String(current)
   const validate = () => {
     const quantity = Number(value)
@@ -40,6 +82,7 @@ export function ReviseRequestForm({ current, currentUrgency = 'NORMAL', received
       input.current?.focus()
       return
     }
+    writeDraftValue(draftKey, null)
     onRevise(Number(value), urgency)
   }
 
@@ -89,7 +132,7 @@ export function ReviseRequestForm({ current, currentUrgency = 'NORMAL', received
           onBlur={() => setError(draft === null || (value === String(current) && urgency === currentUrgency) ? '' : validate())}
           className="w-32 min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-2 tabular-nums text-[var(--ink-primary)]"
         />
-        <button type="submit" aria-disabled={blocked} className="min-h-[44px] rounded-[8px] bg-[var(--primary)] px-4 py-2 text-sm font-semibold text-[var(--on-primary)]">
+        <button type="submit" disabled={blocked} className="min-h-[44px] rounded-[8px] bg-[var(--primary)] px-4 py-2 text-sm font-semibold text-[var(--on-primary)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-50">
           Update request
         </button>
       </div>
@@ -241,14 +284,21 @@ const FAILURE_REASONS = ['Shelter closed', 'Access blocked', 'Refused delivery',
 
 export function FailedHandoffForm({
   blocked,
+  draftKey,
   onReport,
 }: {
   blocked: boolean
+  draftKey?: string
   onReport: (reason: string) => void
 }) {
-  const [reason, setReason] = useState('Shelter closed')
+  const [reason, setReason] = useState(() => readDraftValue(draftKey) ?? 'Shelter closed')
   const [error, setError] = useState('')
   const id = useId()
+
+  useEffect(() => {
+    if (reason === 'Shelter closed') writeDraftValue(draftKey, null)
+    else writeDraftValue(draftKey, reason)
+  }, [draftKey, reason])
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -259,6 +309,7 @@ export function FailedHandoffForm({
       return
     }
     setError('')
+    writeDraftValue(draftKey, null)
     onReport(trimmed)
   }
 
@@ -297,12 +348,12 @@ export function FailedHandoffForm({
             setError('')
           }}
           placeholder="Reason (e.g. Shelter closed)"
-          className="min-h-[42px] w-full min-w-0 flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm text-[var(--ink-primary)] sm:w-auto sm:min-w-[180px]"
+          className="min-h-[44px] w-full min-w-0 flex-1 rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 text-sm text-[var(--ink-primary)] sm:w-auto sm:min-w-[180px]"
         />
         <button
           type="submit"
           disabled={blocked}
-          className="min-h-[42px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3.5 py-2 text-sm font-semibold text-[var(--ink-primary)] cursor-pointer transition-colors hover:border-[var(--accent-coral)] hover:text-[var(--accent-coral)] disabled:opacity-50"
+          className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3.5 py-2 text-sm font-semibold text-[var(--ink-primary)] cursor-pointer transition-colors hover:border-[var(--accent-coral)] hover:text-[var(--accent-coral)] disabled:cursor-not-allowed disabled:opacity-50"
         >
           Report failed handoff
         </button>
@@ -317,17 +368,23 @@ export function VerifyReturnForm({
   itemLabel = 'supplies',
   returnReason,
   blocked,
+  draftKey,
   onVerify,
 }: {
   total: number
   itemLabel?: string
   returnReason?: string | null
   blocked: boolean
+  draftKey?: string
   onVerify: (usableQuantity: number) => void
 }) {
-  const [draft, setDraft] = useState(String(total))
+  const [draft, setDraft] = useState(() => readDraftValue(draftKey) ?? String(total))
   const [error, setError] = useState('')
   const id = useId()
+  useEffect(() => {
+    if (draft === String(total)) writeDraftValue(draftKey, null)
+    else writeDraftValue(draftKey, draft)
+  }, [draft, draftKey, total])
   const usable = Number(draft)
   const valid = draft.trim() !== '' && Number.isSafeInteger(usable) && usable >= 0 && usable <= total
 
@@ -339,6 +396,7 @@ export function VerifyReturnForm({
       return
     }
     setError('')
+    writeDraftValue(draftKey, null)
     onVerify(usable)
   }
 
@@ -630,16 +688,23 @@ export function YardRepackForm({
   total,
   itemLabel = 'supplies',
   blocked,
+  draftKey,
   onRepack,
 }: {
   total: number
   itemLabel?: string
   blocked: boolean
+  draftKey?: string
   onRepack: (splitQuantity: number) => void
 }) {
-  const [draft, setDraft] = useState(String(Math.floor(total / 2)))
+  const defaultDraft = String(Math.floor(total / 2))
+  const [draft, setDraft] = useState(() => readDraftValue(draftKey) ?? defaultDraft)
   const [error, setError] = useState('')
   const id = useId()
+  useEffect(() => {
+    if (draft === defaultDraft) writeDraftValue(draftKey, null)
+    else writeDraftValue(draftKey, draft)
+  }, [defaultDraft, draft, draftKey])
   if (total < 2) return null
   const splitQty = Number(draft)
   const valid = draft.trim() !== '' && Number.isSafeInteger(splitQty) && splitQty >= 1 && splitQty < total
@@ -652,6 +717,7 @@ export function YardRepackForm({
       return
     }
     setError('')
+    writeDraftValue(draftKey, null)
     onRepack(splitQty)
   }
 
@@ -670,9 +736,9 @@ export function YardRepackForm({
           step={1}
           value={draft}
           onChange={e => { setDraft(e.target.value); setError('') }}
-          className="w-24 min-h-[40px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 tabular-nums text-sm"
+          className="w-24 min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 py-1.5 tabular-nums text-sm"
         />
-        <button type="submit" disabled={blocked} className="min-h-[40px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3.5 py-1.5 text-sm font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]">
+        <button type="submit" disabled={blocked} className="min-h-[44px] rounded-[8px] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3.5 py-1.5 text-sm font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)] disabled:cursor-not-allowed disabled:opacity-50">
           Split {valid ? `${splitQty} + ${total - splitQty}` : 'bundle'}
         </button>
       </div>

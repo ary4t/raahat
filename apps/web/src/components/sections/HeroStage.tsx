@@ -121,6 +121,7 @@ function formatSyncAge(savedAt: number | null | undefined, nowMs: number) {
 }
 
 interface HeroStageProps {
+  userId?: string
   state: DemoState
   error: string
   cloudMode: boolean
@@ -148,6 +149,7 @@ interface HeroStageProps {
   onRouteToBuffer?: () => void
   onRepackBundle?: (splitQuantity: number) => void
   onExpireReservation?: () => void
+  onEscalateLateTransit?: () => void
   onSyncNow?: () => void
   onRetry: () => void
   onReset: () => void
@@ -156,6 +158,7 @@ interface HeroStageProps {
 }
 
 export function HeroStage({
+  userId = 'local-anon',
   state,
   error,
   cloudMode,
@@ -183,6 +186,7 @@ export function HeroStage({
   onRouteToBuffer,
   onRepackBundle,
   onExpireReservation,
+  onEscalateLateTransit,
   onSyncNow,
   onRetry,
   onReset,
@@ -252,6 +256,14 @@ export function HeroStage({
     setBurstKey(prev => prev + 1)
     onAct(action)
   }
+
+  const custodyBlocked = Boolean(cloudMode && (!route || busy || retrying || !isOnline || syncDegraded || pendingAction != null))
+  const ttlMinutes = snapshot?.reservationTtlMinutes ?? 45
+  const mobileFocusTitle = role === 'Volunteer'
+    ? (bundle?.status === 'in transit' || bundle?.status === 'return-pending' || bundle?.status === 'delivered' ? 'My delivery' : 'My pickup')
+    : role === 'Shelter'
+      ? 'My delivery'
+      : 'Collection point'
 
   const handleReset = () => {
     onReset()
@@ -511,9 +523,9 @@ export function HeroStage({
                     animate={{ opacity: 1, y: 0 }}
                     exit={reduced ? undefined : { opacity: 0, y: -4 }}
                     transition={SNAP_SPRING}
-                    className="min-w-0 space-y-5"
+                    className="flex min-w-0 flex-col gap-5"
                   >
-                    <div className="mb-1 flex flex-wrap items-center justify-between gap-2 text-[12px] font-mono tabular-nums text-[var(--ink-secondary)]">
+                    <div className="order-1 mb-1 flex flex-wrap items-center justify-between gap-2 text-[12px] font-mono tabular-nums text-[var(--ink-secondary)]">
                       <span className="inline-flex items-center gap-1.5">
                         {!isOnline || syncDegraded ? (
                           <WifiOff className="h-3.5 w-3.5 text-[var(--accent-coral)]" strokeWidth={1.75} />
@@ -527,9 +539,9 @@ export function HeroStage({
                           type="button"
                           onClick={onSyncNow}
                           disabled={busy}
-                          className="inline-flex min-h-[28px] items-center gap-1 rounded-[6px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)]"
+                          className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-3 py-1.5 text-[12px] font-semibold text-[var(--ink-primary)] cursor-pointer hover:border-[var(--primary)] disabled:opacity-50"
                         >
-                          <RefreshCw className={`h-3 w-3 ${busy ? 'animate-spin' : ''}`} strokeWidth={1.75} />
+                          <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} strokeWidth={1.75} />
                           Sync now
                         </button>
                       )}
@@ -539,16 +551,16 @@ export function HeroStage({
                       <div
                         role="status"
                         aria-live="polite"
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--border-strong)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[13.5px] text-[var(--ink-primary)]"
+                        className="order-2 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--border-strong)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[13.5px] text-[var(--ink-primary)]"
                       >
                         <div className="space-y-0.5">
                           <div className="font-semibold">
                             {!isOnline || syncDegraded
-                              ? `Offline — showing last synced plan (${shelterName}, ${bundle ? `${bundle.quantity} ${itemShortName(bundle.item)}` : 'standby'}).`
+                              ? `Offline — showing last confirmed plan (${shelterName}, ${bundle ? `${bundle.quantity} ${itemShortName(bundle.item)}` : 'standby'}).`
                               : `Action (${pendingAction ?? 'command'}) awaiting confirmation.`}
                           </div>
                           <div className="text-[12.5px] text-[var(--ink-secondary)]">
-                            Conflicting controls stay locked until connection and reconciliation confirm.
+                            You can read cached details and edit drafts offline; custody changes unlock once synced.
                           </div>
                         </div>
                         {onSyncNow && (
@@ -556,7 +568,7 @@ export function HeroStage({
                             type="button"
                             onClick={onSyncNow}
                             disabled={busy}
-                            className="min-h-[36px] rounded-[7px] bg-[var(--primary)] px-3 py-1.5 font-mono text-[12px] font-semibold text-[var(--on-primary)] cursor-pointer"
+                            className="min-h-[44px] rounded-[8px] bg-[var(--primary)] px-3.5 py-2 font-mono text-[12px] font-semibold text-[var(--on-primary)] cursor-pointer disabled:opacity-50"
                           >
                             {pendingAction || retrying ? 'Retry & reconcile' : 'Check connection'}
                           </button>
@@ -565,7 +577,7 @@ export function HeroStage({
                     )}
 
                     {route && snapshot && (
-                      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+                      <div className="order-4 lg:order-3 grid min-w-0 gap-3 sm:grid-cols-2">
                         <label className="grid min-w-0 gap-1 text-sm font-semibold">
                           Pickup bundle
                           <select
@@ -594,7 +606,7 @@ export function HeroStage({
                       </div>
                     )}
                     {/* Guided 4-Step Flow Bar */}
-                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    <div className="order-5 lg:order-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
                       {flowSteps.map(step => (
                         <button
                           key={step.id}
@@ -623,7 +635,7 @@ export function HeroStage({
                     </div>
 
                     {/* 4 Conservation KPI Cards */}
-                    <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                    <div className="order-6 lg:order-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
                       {([
                         ['Available', totals.available, 'var(--tint-sky)', 'var(--primary)'],
                         ['Reserved', totals.reserved, 'var(--tint-amber)', 'var(--tertiary)'],
@@ -666,7 +678,7 @@ export function HeroStage({
                       })}
                     </div>
                     {((totals.returnPending ?? 0) > 0 || damagedTotal > 0) && (
-                      <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-mono tabular-nums">
+                      <div className="order-6 lg:order-5 flex flex-wrap items-center gap-2 text-[12.5px] font-mono tabular-nums">
                         {(totals.returnPending ?? 0) > 0 && (
                           <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3 py-1 font-semibold text-[var(--tertiary)]">
                             Return pending: {totals.returnPending} {itemShortName(bundle?.item)}
@@ -681,8 +693,8 @@ export function HeroStage({
                     )}
 
                     {/* 3-Column Dispatch Engine */}
-                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-[220px_minmax(0,1.4fr)_minmax(260px,1fr)]">
-                      <nav aria-label="Workspaces" className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-2.5">
+                    <div className="order-3 lg:order-6 grid grid-cols-1 gap-4 lg:grid-cols-[220px_minmax(0,1.4fr)_minmax(260px,1fr)]">
+                      <nav aria-label="Workspaces" className="order-2 lg:order-none rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-2.5">
                         <div className="type-eyebrow px-2.5 py-1 text-[var(--ink-tertiary)]">1. Choose role</div>
                         <div className="mt-1 grid grid-cols-1 gap-1.5 sm:grid-cols-3 lg:grid-cols-1">
                           {allowedRoles.map(item => {
@@ -729,9 +741,14 @@ export function HeroStage({
                         </div>
                       </nav>
 
-                      <div className="relative min-w-0 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3.5 sm:p-6 text-left">
+                      <div className="order-first lg:order-none relative min-w-0 rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3.5 sm:p-6 text-left">
                         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3">
-                          <span className="type-eyebrow text-[var(--ink-tertiary)]">{role ?? 'Dispatch'}</span>
+                          <div>
+                            <span className="lg:hidden block font-display text-[17px] font-bold tracking-[-0.02em] text-[var(--ink-primary)]">
+                              {mobileFocusTitle}
+                            </span>
+                            <span className="type-eyebrow text-[var(--ink-tertiary)]">{role ?? 'Dispatch'}</span>
+                          </div>
                           <span className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--tint-sky)] px-2.5 py-0.5 font-mono text-[12px] font-semibold text-[var(--primary)]">
                             {cloudMode && !snapshot ? 'Connecting to AWS'
                               : assignedElsewhere ? 'Assigned to another shelter'
@@ -753,10 +770,7 @@ export function HeroStage({
                             )}
                           </div>
                         )}
-                        <fieldset
-                          disabled={Boolean(cloudMode && (!route || busy || retrying || !isOnline || syncDegraded || pendingAction != null))}
-                          className="mt-4 border-0 p-0 min-w-0"
-                        >
+                        <div className="mt-4 min-w-0">
                           <AnimatePresence mode="wait">
                             {role === 'Collection point' && (
                               <motion.div
@@ -773,7 +787,7 @@ export function HeroStage({
 
                                 {cloudMode && snapshot?.canRegister && onAddPoint && onAddShelter && (
                                   <NetworkExpansionControls
-                                    blocked={busy || retrying}
+                                    blocked={custodyBlocked}
                                     pointsCount={snapshot.points?.length ?? 2}
                                     sheltersCount={snapshot.shelters.length}
                                     onAddPoint={onAddPoint}
@@ -867,6 +881,7 @@ export function HeroStage({
                                     <div className="relative flex flex-wrap gap-2">
                                       <MicroBurst triggerKey={burstKey} />
                                       <MagneticButton
+                                        disabled={custodyBlocked}
                                         onClick={() =>
                                           triggerAct({
                                             type: 'register',
@@ -895,7 +910,8 @@ export function HeroStage({
                                         key={`${bundleId}-${bundle.quantity}`}
                                         total={bundle.quantity}
                                         itemLabel={itemShortName(bundle.item)}
-                                        blocked={busy || retrying}
+                                        blocked={custodyBlocked}
+                                        draftKey={`raahat-draft-repack:${userId}:${bundleId}`}
                                         onRepack={onRepackBundle}
                                       />
                                     )}
@@ -905,7 +921,7 @@ export function HeroStage({
                                         activeShelterId={route.shelterId}
                                         rankings={matchRankings}
                                         canOverride={Boolean(snapshot?.canRegister)}
-                                        blocked={busy || retrying}
+                                        blocked={custodyBlocked}
                                         onSelectShelter={nextShelterId => onSelectRoute(bundleId, nextShelterId)}
                                         onOverride={onOverridePriority}
                                       />
@@ -917,14 +933,28 @@ export function HeroStage({
                                           {route?.claimExpiresAt && (
                                             <span className="ml-1.5 font-mono text-[12px] text-[var(--ink-secondary)] tabular-nums">
                                               {route.reservationExpired || Date.parse(route.claimExpiresAt) <= nowMs
-                                                ? '· 45m pickup hold expired'
-                                                : `· ${Math.min(45, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m left`}
+                                                ? `· ${ttlMinutes}m pickup hold expired`
+                                                : `· ${Math.min(ttlMinutes, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m left`}
                                             </span>
                                           )}
                                         </p>
                                         {cloudMode && (route?.reservationExpired || (route?.claimExpiresAt && Date.parse(route.claimExpiresAt) <= nowMs)) && onExpireReservation && (
-                                          <MagneticButton disabled={busy || retrying} onClick={onExpireReservation} variant="secondary" className="!min-h-[40px]">
+                                          <MagneticButton disabled={custodyBlocked} onClick={onExpireReservation} variant="secondary" className="!min-h-[44px]">
                                             Release expired reservation
+                                          </MagneticButton>
+                                        )}
+                                      </div>
+                                    )}
+                                    {bundle.status === 'in transit' && (route?.lateInTransit || route?.escalatedToHuman) && (
+                                      <div role="status" className="space-y-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[14px] text-[var(--ink-primary)]">
+                                        <p className="font-semibold">
+                                          {route.escalatedToHuman
+                                            ? 'Late trip escalated to coordinator for human follow-up'
+                                            : `Trip exceeded ${ttlMinutes}m hold window — stock remains in volunteer custody`}
+                                        </p>
+                                        {!route.escalatedToHuman && onEscalateLateTransit && (
+                                          <MagneticButton disabled={custodyBlocked} onClick={onEscalateLateTransit} variant="secondary" className="!min-h-[44px]">
+                                            Escalate late trip
                                           </MagneticButton>
                                         )}
                                       </div>
@@ -935,7 +965,7 @@ export function HeroStage({
                                         itemLabel={itemShortName(bundle.item)}
                                         fullCancellation={orphanSurplus === bundle.quantity}
                                         canRouteToBuffer={Boolean(snapshot?.canRegister)}
-                                        blocked={busy || retrying}
+                                        blocked={custodyBlocked}
                                         onRouteToBuffer={onRouteToBuffer}
                                       />
                                     )}
@@ -945,7 +975,8 @@ export function HeroStage({
                                         total={bundle.quantity}
                                         itemLabel={itemShortName(bundle.item)}
                                         returnReason={route?.returnReason}
-                                        blocked={busy || retrying}
+                                        blocked={custodyBlocked}
+                                        draftKey={`raahat-draft-verify:${userId}:${route?.deliveryBundleId ?? bundleId}`}
                                         onVerify={onVerifyReturn}
                                       />
                                     )}
@@ -1130,7 +1161,7 @@ export function HeroStage({
                                 {cloudMode && shelter?.canManage && bundle?.status === 'in transit'
                                   && route?.relayStatus === 'requested' && surplus > 0 && onConfirmRelay && onRefuseRelay && (
                                   <RelayStorageControls
-                                    blocked={busy || retrying}
+                                    blocked={custodyBlocked}
                                     retained={bundle.quantity - surplus}
                                     surplus={surplus}
                                     itemLabel={itemShortName(bundle.item)}
@@ -1145,8 +1176,9 @@ export function HeroStage({
                                     current={demand.requested}
                                     currentUrgency={request.urgency ?? 'NORMAL'}
                                     received={demand.received}
-                                    blocked={busy || retrying}
+                                    blocked={custodyBlocked}
                                     itemLabel={itemShortName(bundle?.item ?? request?.item)}
+                                    draftKey={`raahat-draft-revise:${userId}:${shelter.id}`}
                                     onRevise={onReviseRequest}
                                   />
                                 )}
@@ -1154,6 +1186,7 @@ export function HeroStage({
                                   <MicroBurst triggerKey={burstKey} />
                                   {!request && (
                                     <MagneticButton
+                                      disabled={custodyBlocked}
                                       onClick={() =>
                                         triggerAct({
                                           type: 'request',
@@ -1191,7 +1224,7 @@ export function HeroStage({
                                     </div>
                                   )}
                                   {bundle?.status === 'in transit' && surplus === 0 && (!cloudMode || route?.deliveryBundleId) && (
-                                    <MagneticButton onClick={() => triggerAct({ type: 'receive' })} variant="primary" className="!min-h-[44px]">
+                                    <MagneticButton disabled={custodyBlocked} onClick={() => triggerAct({ type: 'receive' })} variant="primary" className="!min-h-[44px]">
                                       Confirm receipt of {bundle.quantity} {itemShortName(bundle.item)}
                                     </MagneticButton>
                                   )}
@@ -1286,7 +1319,7 @@ export function HeroStage({
                                         activeShelterId={route.shelterId}
                                         rankings={matchRankings}
                                         canOverride={Boolean(snapshot?.canRegister)}
-                                        blocked={busy || retrying}
+                                        blocked={custodyBlocked}
                                         onSelectShelter={nextShelterId => onSelectRoute(bundleId, nextShelterId)}
                                         onOverride={onOverridePriority}
                                       />
@@ -1322,7 +1355,7 @@ export function HeroStage({
                                     <div className="relative flex flex-wrap gap-2">
                                       <MicroBurst triggerKey={burstKey} />
                                       {(!cloudMode || canClaimMatch) && (
-                                        <MagneticButton onClick={() => triggerAct({ type: 'claim' })} variant="primary" className="!min-h-[44px]">
+                                        <MagneticButton disabled={custodyBlocked} onClick={() => triggerAct({ type: 'claim' })} variant="primary" className="!min-h-[44px]">
                                           Claim {bundle.quantity} {itemShortName(bundle.item)}
                                         </MagneticButton>
                                       )}
@@ -1351,21 +1384,21 @@ export function HeroStage({
                                       {route?.claimExpiresAt && (
                                         <span className="mt-1 block font-mono text-[12px] text-[var(--ink-tertiary)] tabular-nums">
                                           {route.reservationExpired || Date.parse(route.claimExpiresAt) <= nowMs
-                                            ? '45-minute reservation window expired — release or re-claim once available.'
-                                            : `45-minute pickup hold · ${Math.min(45, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m remaining before auto-release eligibility`}
+                                            ? `${ttlMinutes}-minute reservation window expired — release or re-claim once available.`
+                                            : `${ttlMinutes}-minute pickup hold · ${Math.min(ttlMinutes, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m remaining before auto-release eligibility`}
                                         </span>
                                       )}
                                     </p>
                                     <div className="relative flex flex-wrap gap-2">
                                       <MicroBurst triggerKey={burstKey} />
-                                      <MagneticButton onClick={() => triggerAct({ type: 'pickup' })} variant="primary" className="!min-h-[44px]">
+                                      <MagneticButton disabled={custodyBlocked} onClick={() => triggerAct({ type: 'pickup' })} variant="primary" className="!min-h-[44px]">
                                         Confirm pickup
                                       </MagneticButton>
-                                      <MagneticButton onClick={() => triggerAct({ type: 'release' })} variant="secondary" className="!min-h-[44px]">
+                                      <MagneticButton disabled={custodyBlocked} onClick={() => triggerAct({ type: 'release' })} variant="secondary" className="!min-h-[44px]">
                                         Release claim
                                       </MagneticButton>
                                       {cloudMode && (route?.reservationExpired || (route?.claimExpiresAt && Date.parse(route.claimExpiresAt) <= nowMs)) && onExpireReservation && (
-                                        <MagneticButton onClick={onExpireReservation} variant="secondary" className="!min-h-[44px]">
+                                        <MagneticButton disabled={custodyBlocked} onClick={onExpireReservation} variant="secondary" className="!min-h-[44px]">
                                           Release expired hold
                                         </MagneticButton>
                                       )}
@@ -1380,13 +1413,13 @@ export function HeroStage({
                                       {route?.claimExpiresAt && (
                                         <span className="ml-1.5 font-mono text-[12px] text-[var(--ink-secondary)] tabular-nums">
                                           {route.reservationExpired || Date.parse(route.claimExpiresAt) <= nowMs
-                                            ? '· 45m pickup hold expired'
-                                            : `· ${Math.min(45, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m hold left`}
+                                            ? `· ${ttlMinutes}m pickup hold expired`
+                                            : `· ${Math.min(ttlMinutes, Math.max(1, Math.ceil((Date.parse(route.claimExpiresAt) - nowMs) / 60_000)))}m hold left`}
                                         </span>
                                       )}
                                     </p>
                                     {(route?.reservationExpired || (route?.claimExpiresAt && Date.parse(route.claimExpiresAt) <= nowMs)) && onExpireReservation && (
-                                      <MagneticButton disabled={busy || retrying} onClick={onExpireReservation} variant="secondary" className="!min-h-[40px]">
+                                      <MagneticButton disabled={custodyBlocked} onClick={onExpireReservation} variant="secondary" className="!min-h-[44px]">
                                         Release expired reservation
                                       </MagneticButton>
                                     )}
@@ -1400,14 +1433,28 @@ export function HeroStage({
                                         ? 'Another volunteer is carrying this bundle.'
                                         : `Carrying ${bundle.quantity} ${itemShortName(bundle.item)}.`}
                                       <span className="mt-0.5 block font-mono text-[11.5px] text-[var(--ink-tertiary)]">
-                                        In volunteer custody · Exempt from 45m reservation expiry timer
+                                        In volunteer custody · Exempt from {ttlMinutes}m reservation expiry timer
                                       </span>
                                     </p>
+                                    {(route?.lateInTransit || route?.escalatedToHuman) && (
+                                      <div role="status" className="space-y-2 rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tint-amber)] px-3.5 py-2.5 text-[13.5px] text-[var(--ink-primary)]">
+                                        <p className="font-semibold">
+                                          {route.escalatedToHuman
+                                            ? 'Escalated to coordinator for human follow-up'
+                                            : `Trip exceeded ${ttlMinutes}m window — stock stays in volunteer custody`}
+                                        </p>
+                                        {!route.escalatedToHuman && onEscalateLateTransit && (
+                                          <MagneticButton disabled={custodyBlocked} onClick={onEscalateLateTransit} variant="secondary" className="!min-h-[44px]">
+                                            Escalate late trip
+                                          </MagneticButton>
+                                        )}
+                                      </div>
+                                    )}
                                     {route?.assignedToMe && surplus > 0 && !isSplitDelivery && snapshot && orphanSurplus === 0 && (
                                       <SplitControls
                                         key={`${route.bundleId}-${route.shelterId}`}
                                         version={snapshot.version}
-                                        blocked={busy || retrying}
+                                        blocked={custodyBlocked}
                                         itemLabel={itemShortName(bundle?.item)}
                                         surplus={surplus}
                                         fullCancellation={surplus === bundle.quantity}
@@ -1425,7 +1472,7 @@ export function HeroStage({
                                         itemLabel={itemShortName(bundle?.item)}
                                         fullCancellation={orphanSurplus === bundle.quantity}
                                         canRouteToBuffer={false}
-                                        blocked={busy || retrying}
+                                        blocked={custodyBlocked}
                                       />
                                     )}
                                     {canOpen('Shelter') && surplus === 0 && (
@@ -1435,7 +1482,8 @@ export function HeroStage({
                                     )}
                                     {(!cloudMode || route?.assignedToMe) && onReportFailedHandoff && (
                                       <FailedHandoffForm
-                                        blocked={busy || retrying}
+                                        blocked={custodyBlocked}
+                                        draftKey={`raahat-draft-handoff:${userId}:${route?.deliveryBundleId ?? bundleId}`}
                                         onReport={onReportFailedHandoff}
                                       />
                                     )}
@@ -1489,7 +1537,7 @@ export function HeroStage({
                               </motion.div>
                             )}
                           </AnimatePresence>
-                        </fieldset>
+                        </div>
 
                         {error && (
                           <p role="alert" className="mt-4 rounded-[8px] bg-[var(--error-bg)] px-3.5 py-2.5 text-[14px] font-medium text-[var(--error-ink)]">
@@ -1503,7 +1551,7 @@ export function HeroStage({
                         )}
                       </div>
 
-                      <aside className="rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 text-left">
+                      <aside className="order-3 lg:order-none rounded-[12px] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 text-left">
                         <div className="flex items-center justify-between">
                           <span className="text-[14px] font-semibold text-[var(--ink-primary)]">Run timeline</span>
                           <div className="flex items-center gap-1.5">

@@ -80,6 +80,7 @@ export interface PublicDiscoverySnapshot {
 export interface Snapshot {
   version: number
   damagedTotal?: number
+  reservationTtlMinutes?: number
   canRegister: boolean
   canVolunteer: boolean
   points?: Array<{ id: string; name: string }>
@@ -105,8 +106,12 @@ export interface DispatchRoute {
   returnReason?: string | null
   bufferPool?: boolean
   priorityShelterId?: string | null
+  claimId?: string | null
   claimExpiresAt?: string | null
   reservationExpired?: boolean
+  inTransitSince?: string | null
+  lateInTransit?: boolean
+  escalatedToHuman?: boolean
   matchRankings?: MatchRanking[]
 }
 
@@ -129,7 +134,8 @@ export type CloudIntent = {
   | { action: Exclude<Action['type'], 'register' | 'request'> }
   | { action: 'reviseRequest'; requestedTotal: number; urgency?: Urgency }
   | { action: 'acceptSplit'; destinationShelterId: string }
-  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'overridePriority' | 'routeToBuffer' | 'expireReservation' }
+  | { action: 'requestRelay' | 'confirmRelay' | 'refuseRelay' | 'overridePriority' | 'routeToBuffer' | 'escalateLateTransit' }
+  | { action: 'expireReservation'; claimId?: string | null }
   | { action: 'reportFailedHandoff'; returnReason: string }
   | { action: 'verifyReturn'; returnedQuantity: number }
   | { action: 'addPoint'; hubName: string }
@@ -199,12 +205,12 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
         query: `mutation RunCommand($operationId: String!, $version: Int!, $action: String!, $bundleId: String!,
           $shelterId: String!, $requestedTotal: Int, $destinationShelterId: String, $returnReason: String,
           $returnedQuantity: Int, $item: String, $quantity: Int, $urgency: String, $hubName: String,
-          $distanceKm: Float, $managerGroup: String, $splitQuantity: Int) {
+          $distanceKm: Float, $managerGroup: String, $splitQuantity: Int, $claimId: String) {
           runCommand(operationId: $operationId, version: $version, action: $action, bundleId: $bundleId,
             shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
             returnReason: $returnReason, returnedQuantity: $returnedQuantity, item: $item, quantity: $quantity,
             urgency: $urgency, hubName: $hubName, distanceKm: $distanceKm, managerGroup: $managerGroup,
-            splitQuantity: $splitQuantity) { ${fields} }
+            splitQuantity: $splitQuantity, claimId: $claimId) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

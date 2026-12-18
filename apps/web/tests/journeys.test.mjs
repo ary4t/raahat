@@ -7,6 +7,15 @@ import {
   applyShelterRevision,
   computeRemainingOpen,
 } from '../src/lib/platform-invariants.ts'
+import {
+  ACTIVE_RUN_ID,
+  loadCachedSnapshot,
+  loadPendingCommand,
+  purgeWorkspaceClientState,
+  saveCachedSnapshot,
+  savePendingCommand,
+  stableInputDigest,
+} from '../src/lib/workspace-storage.ts'
 
 test('donation, NGO/transit staging, and partial receipt conserve units and enforce single-use OTP', () => {
   let req = {
@@ -116,4 +125,62 @@ test('updated shelter requirement bumps version, blocks below received, and reje
   const freshCommit = applyDonorPromise(revised.req, 3, 3)
   assert.equal(freshCommit.ok, true)
   assert.equal(computeRemainingOpen(freshCommit.req), 0)
+})
+
+function memoryStorage() {
+  const map = new Map()
+  return {
+    get length() { return map.size },
+    key: index => [...map.keys()][index] ?? null,
+    getItem: key => map.get(key) ?? null,
+    setItem: (key, value) => { map.set(key, String(value)) },
+    removeItem: key => { map.delete(key) },
+  }
+}
+
+test('M9B durable records isolate cached snapshots and pending commands per user and purge cleanly on sign-out', () => {
+  const store = memoryStorage()
+  const sampleSnapshot = {
+    version: 4,
+    reservationTtlMinutes: 45,
+    canRegister: false,
+    canVolunteer: true,
+    shelters: [{ id: 'A', name: 'Shelter A', canManage: false }],
+    routes: [{ bundleId: 'BR-001', shelterId: 'A', deliveryBundleId: 'BR-001', state: { bundle: null, request: null, events: [] }, demand: { requested: 20, incoming: 0, received: 0, needed: 20 }, overcommitted: 0, surplusInTransit: 0, assignedToMe: true, bundleAtAnotherShelter: false }],
+  }
+
+  saveCachedSnapshot('user-a', sampleSnapshot, 123456, store)
+  const intent = { action: 'pickup', version: 3, bundleId: 'BR-001', shelterId: 'A' }
+  const command = { ...intent, operationId: 'op-1234567890abcdef' }
+  savePendingCommand('user-a', {
+    userId: 'user-a',
+    runId: ACTIVE_RUN_ID,
+    operationId: command.operationId,
+    inputDigest: stableInputDigest(intent),
+    command,
+    createdAt: 123456,
+  }, store)
+  store.setItem('raahat-draft-handoff:user-a:BR-001', 'Blocked lane')
+  store.setItem('raahat-theme-preference', 'dark')
+
+  // Second user logging in on the same shared device never sees user-a's trip or pending command
+  assert.equal(loadCachedSnapshot('user-b', store), null)
+  assert.equal(loadPendingCommand('user-b', store), null)
+
+  // First user reload recovers exact snapshot & unchanged operationId
+  assert.equal(loadCachedSnapshot('user-a', store)?.snapshot.version, 4)
+  assert.equal(loadPendingCommand('user-a', store)?.operationId, 'op-1234567890abcdef')
+
+  // Tampered input digest is rejected on reload
+  const rawPending = JSON.parse(store.getItem('raahat-pending-command-v1:user-a'))
+  rawPending.command.action = 'release'
+  store.setItem('raahat-pending-command-v1:user-a', JSON.stringify(rawPending))
+  assert.equal(loadPendingCommand('user-a', store), null)
+
+  // Sign-out purges all snapshots, pending commands, and drafts while keeping non-workspace preferences
+  purgeWorkspaceClientState(store)
+  assert.equal(loadCachedSnapshot('user-a', store), null)
+  assert.equal(store.getItem('raahat-pending-command-v1:user-a'), null)
+  assert.equal(store.getItem('raahat-draft-handoff:user-a:BR-001'), null)
+  assert.equal(store.getItem('raahat-theme-preference'), 'dark')
 })

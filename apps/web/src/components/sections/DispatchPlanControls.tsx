@@ -1393,6 +1393,7 @@ interface ShiftOperationsPanelProps {
   onCloseShift?: (physicalCount: number, reason?: string) => void
   onOpenNextShift?: (nextShiftId?: string, shiftLabel?: string) => void
   onExportShift?: () => Promise<ShiftExportResult | null>
+  onSetPilotMode?: (pilotMode: 'all' | 'blanket-only') => void
   onInviteMember?: (payload: {
     memberId: string
     displayName: string
@@ -1410,11 +1411,13 @@ export function ShiftOperationsPanel({
   onCloseShift,
   onOpenNextShift,
   onExportShift,
+  onSetPilotMode,
   onInviteMember,
   onRevokeMember,
 }: ShiftOperationsPanelProps) {
   const shiftId = snapshot.shiftId ?? 'SHIFT#1'
   const shiftStatus = snapshot.shiftStatus ?? 'open'
+  const pilotMode = snapshot.pilotMode ?? 'all'
   const isClosed = shiftStatus === 'closed'
   const itemTotalsEntries = Object.entries(snapshot.itemTotals ?? {})
   const expectedYard = itemTotalsEntries.reduce((sum, [, row]) => sum + (row?.available ?? 0), 0)
@@ -1428,6 +1431,18 @@ export function ShiftOperationsPanel({
   const [shelterScope, setShelterScope] = useState('A,B')
   const [exportStatus, setExportStatus] = useState<string | null>(null)
   const [copiedJson, setCopiedJson] = useState(false)
+  const [rehearsalRows, setRehearsalRows] = useState(() => [
+    { scenario: 'Normal delivery', order: 'Baseline -> Raahat', baselineSec: '', raahatSec: '', baselineMsgs: '', raahatMsgs: '', failedNote: '' },
+    { scenario: 'Changed demand (20 -> 5)', order: 'Raahat -> Baseline', baselineSec: '', raahatSec: '', baselineMsgs: '', raahatMsgs: '', failedNote: '' },
+    { scenario: 'Closed gate detour/relay', order: 'Baseline -> Raahat', baselineSec: '', raahatSec: '', baselineMsgs: '', raahatMsgs: '', failedNote: '' },
+    { scenario: 'Lost connection recovery', order: 'Raahat -> Baseline', baselineSec: '', raahatSec: '', baselineMsgs: '', raahatMsgs: '', failedNote: '' },
+  ])
+  const [doublePickups, setDoublePickups] = useState(0)
+  const [unexplainedUnits, setUnexplainedUnits] = useState(0)
+  const [unauthorizedViews, setUnauthorizedViews] = useState(0)
+  const [openUnownedIssues, setOpenUnownedIssues] = useState(0)
+  const [unassistedFinished, setUnassistedFinished] = useState(false)
+  const [showRehearsal, setShowRehearsal] = useState(false)
   const physicalInputId = useId()
   const memberInputId = useId()
 
@@ -1493,6 +1508,47 @@ export function ShiftOperationsPanel({
     setCopiedJson(true)
     setExportStatus('Shift JSON copied')
     setTimeout(() => setCopiedJson(false), 1800)
+  }
+
+  const expandGateFailed =
+    doublePickups > 0 || unexplainedUnits > 0 || unauthorizedViews > 0 || openUnownedIssues > 0
+  const expandGatePassed = !expandGateFailed && unassistedFinished
+
+  async function handleDownloadRedactedReport() {
+    if (!onExportShift) return
+    const res = await onExportShift()
+    if (!res?.ok) {
+      setExportStatus(res?.message || 'Export blocked')
+      return
+    }
+    const tableLines = rehearsalRows.map(
+      row =>
+        `| ${row.scenario} | ${row.order} | ${row.baselineSec || '—'} | ${row.raahatSec || '—'} | ${row.baselineMsgs || '—'} | ${row.raahatMsgs || '—'} | ${row.failedNote || '—'} |`,
+    )
+    const fullMarkdown = [
+      res.redactedReport ?? res.summary,
+      '',
+      '## M10B Paired Rehearsal Comparison (Observed Raw Counts)',
+      '| Scenario | Order | Baseline Ack (s) | Raahat Ack (s) | Baseline Calls/Msgs | Raahat Calls/Msgs | Failure / Observation |',
+      '| --- | --- | ---: | ---: | ---: | ---: | --- |',
+      ...tableLines,
+      '',
+      '## Expand Decision Gate',
+      `- Double pickups: \`${doublePickups}\` (target \`0\`)`,
+      `- Unexplained units: \`${unexplainedUnits}\` (target \`0\`)`,
+      `- Unauthorized views / privacy failure: \`${unauthorizedViews}\` (target \`0\`)`,
+      `- Open issues without named owner: \`${openUnownedIssues}\` (target \`0\`)`,
+      `- Group completed without developer coaching: \`${unassistedFinished ? 'YES' : 'NO'}\``,
+      `- Decision: **${expandGateFailed ? 'STOP TRIAL & RECONCILE MANUALLY' : expandGatePassed ? 'ELIGIBLE FOR EXPAND REVIEW' : 'PENDING FULL SHADOW RUN'}**`,
+    ].join('\n')
+    const blob = new Blob([fullMarkdown], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `raahat-m10b-redacted-report-${shiftId.replace(/[^a-zA-Z0-9_-]+/g, '_')}.md`
+    a.click()
+    URL.revokeObjectURL(url)
+    setExportStatus('Redacted M10B report downloaded')
   }
 
   return (
@@ -1716,6 +1772,13 @@ export function ShiftOperationsPanel({
               >
                 {copiedJson ? 'Copied JSON' : 'Copy backup JSON'}
               </button>
+              <button
+                type="button"
+                onClick={() => void handleDownloadRedactedReport()}
+                className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium hover:border-[var(--primary)]"
+              >
+                Redacted M10B report (.md)
+              </button>
               {exportStatus && <span className="text-[11px] text-[var(--ink-secondary)]">{exportStatus}</span>}
             </div>
           )}
@@ -1794,6 +1857,208 @@ export function ShiftOperationsPanel({
           )}
         </div>
       )}
+
+      <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
+              M10B · Shadow rehearsal & pilot boundary
+            </p>
+            <p className="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
+              Blanket-only guard blocks food & medical lots during the volunteer shadow shift.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onSetPilotMode && snapshot.canRegister && (
+              <>
+                <button
+                  type="button"
+                  disabled={blocked || isClosed || pilotMode === 'blanket-only'}
+                  onClick={() => onSetPilotMode('blanket-only')}
+                  className={`type-mono rounded-[6px] border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    pilotMode === 'blanket-only'
+                      ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)]'
+                  }`}
+                >
+                  Blanket-only pilot
+                </button>
+                <button
+                  type="button"
+                  disabled={blocked || isClosed || pilotMode === 'all'}
+                  onClick={() => onSetPilotMode('all')}
+                  className={`type-mono rounded-[6px] border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    pilotMode === 'all'
+                      ? 'border-[var(--primary)] bg-[var(--tint-sky)] text-[var(--primary)]'
+                      : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)]'
+                  }`}
+                >
+                  All supplies
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowRehearsal(v => !v)}
+              className="type-mono rounded-[6px] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-semibold hover:border-[var(--primary)]"
+            >
+              {showRehearsal ? 'Hide rehearsal scorecard' : 'Open rehearsal scorecard'}
+            </button>
+          </div>
+        </div>
+
+        {showRehearsal && (
+          <div className="mt-3 space-y-3 border-t border-[var(--border)] pt-3">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[11px]">
+                <thead className="text-[var(--ink-tertiary)]">
+                  <tr>
+                    <th className="py-1 pr-2">Task (alternating order)</th>
+                    <th className="py-1 pr-2">Order</th>
+                    <th className="py-1 pr-2">Base ack (s)</th>
+                    <th className="py-1 pr-2">Raahat ack (s)</th>
+                    <th className="py-1 pr-2">Base msgs</th>
+                    <th className="py-1 pr-2">Raahat msgs</th>
+                    <th className="py-1">Failure / note</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border)]">
+                  {rehearsalRows.map((row, idx) => (
+                    <tr key={row.scenario}>
+                      <td className="py-1.5 pr-2 font-medium text-[var(--ink-primary)]">{row.scenario}</td>
+                      <td className="type-mono py-1.5 pr-2 text-[var(--ink-secondary)]">{row.order}</td>
+                      <td className="py-1 pr-2">
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder="—"
+                          value={row.baselineSec}
+                          onChange={e =>
+                            setRehearsalRows(prev => prev.map((r, i) => (i === idx ? { ...r, baselineSec: e.target.value } : r)))
+                          }
+                          className="tabular-nums w-14 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                        />
+                      </td>
+                      <td className="py-1 pr-2">
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder="—"
+                          value={row.raahatSec}
+                          onChange={e =>
+                            setRehearsalRows(prev => prev.map((r, i) => (i === idx ? { ...r, raahatSec: e.target.value } : r)))
+                          }
+                          className="tabular-nums w-14 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                        />
+                      </td>
+                      <td className="py-1 pr-2">
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder="—"
+                          value={row.baselineMsgs}
+                          onChange={e =>
+                            setRehearsalRows(prev => prev.map((r, i) => (i === idx ? { ...r, baselineMsgs: e.target.value } : r)))
+                          }
+                          className="tabular-nums w-12 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                        />
+                      </td>
+                      <td className="py-1 pr-2">
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder="—"
+                          value={row.raahatMsgs}
+                          onChange={e =>
+                            setRehearsalRows(prev => prev.map((r, i) => (i === idx ? { ...r, raahatMsgs: e.target.value } : r)))
+                          }
+                          className="tabular-nums w-12 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                        />
+                      </td>
+                      <td className="py-1">
+                        <input
+                          type="text"
+                          placeholder="Observed note"
+                          value={row.failedNote}
+                          onChange={e =>
+                            setRehearsalRows(prev => prev.map((r, i) => (i === idx ? { ...r, failedNote: e.target.value } : r)))
+                          }
+                          className="w-36 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--ink-secondary)]">
+              <label className="flex items-center gap-1">
+                Double pickups
+                <input
+                  type="number"
+                  min={0}
+                  value={doublePickups}
+                  onChange={e => setDoublePickups(Math.max(0, Number(e.target.value) || 0))}
+                  className="tabular-nums w-12 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                />
+              </label>
+              <label className="flex items-center gap-1">
+                Unexplained units
+                <input
+                  type="number"
+                  min={0}
+                  value={unexplainedUnits}
+                  onChange={e => setUnexplainedUnits(Math.max(0, Number(e.target.value) || 0))}
+                  className="tabular-nums w-12 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                />
+              </label>
+              <label className="flex items-center gap-1">
+                Privacy/auth failures
+                <input
+                  type="number"
+                  min={0}
+                  value={unauthorizedViews}
+                  onChange={e => setUnauthorizedViews(Math.max(0, Number(e.target.value) || 0))}
+                  className="tabular-nums w-12 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                />
+              </label>
+              <label className="flex items-center gap-1">
+                Unowned issues
+                <input
+                  type="number"
+                  min={0}
+                  value={openUnownedIssues}
+                  onChange={e => setOpenUnownedIssues(Math.max(0, Number(e.target.value) || 0))}
+                  className="tabular-nums w-12 rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5"
+                />
+              </label>
+              <label className="flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
+                <input
+                  type="checkbox"
+                  checked={unassistedFinished}
+                  onChange={e => setUnassistedFinished(e.target.checked)}
+                />
+                Finished without developer coaching
+              </label>
+              <span
+                className={`type-mono rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase ${
+                  expandGateFailed
+                    ? 'bg-[var(--error-bg)] text-[var(--error-ink)]'
+                    : expandGatePassed
+                      ? 'bg-[var(--tint-mint)] text-[var(--status-mint-ink)]'
+                      : 'bg-[var(--tint-amber)] text-[var(--status-amber-ink)]'
+                }`}
+              >
+                {expandGateFailed
+                  ? 'Stop trial · reconcile manually'
+                  : expandGatePassed
+                    ? 'Expand criteria met'
+                    : 'Awaiting field shadow run'}
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
     </section>
   )
 }

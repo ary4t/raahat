@@ -1355,3 +1355,53 @@ test('M10A supports event 101+, pagination, multi-lot and multi-item requests wi
   assert.deepEqual(restoredSnap.itemTotals, origAlphaSnap.itemTotals)
   assert.deepEqual(restoredSnap.reconciliation, origAlphaSnap.reconciliation)
 })
+
+test('M10B enforces blanket-only pilot scope and exports redacted shift report without leaking member IDs', async t => {
+  const table = memoryTable()
+  t.after(table.restore)
+  const { read, event } = client()
+
+  const enablePilot = event(coordinator, 'setPilotMode', 0, 'BR-001', 'A')
+  enablePilot.arguments.pilotMode = 'blanket-only'
+  const pilotRes = await runCommand(enablePilot)
+  assert.equal(pilotRes.ok, true)
+  assert.equal(JSON.parse(pilotRes.snapshot).pilotMode, 'blanket-only')
+
+  // Food and medical items are blocked while blanket-only shadow pilot is active
+  const foodReg = event(coordinator, 'register', 1, 'BR-001', 'A')
+  foodReg.arguments.item = 'HOT_MEALS'
+  foodReg.arguments.quantity = 20
+  assert.equal((await runCommand(foodReg)).code, 'PILOT_SCOPE_BLOCKED')
+
+  const medReq = event(managerA, 'request', 1, 'BR-001', 'A')
+  medReq.arguments.item = 'MEDICAL_KIT'
+  medReq.arguments.quantity = 10
+  assert.equal((await runCommand(medReq)).code, 'PILOT_SCOPE_BLOCKED')
+
+  // Blankets proceed end-to-end under shadow pilot
+  const blanketReg = event(coordinator, 'register', 1, 'BR-001', 'A')
+  blanketReg.arguments.item = 'BLANKET'
+  blanketReg.arguments.quantity = 20
+  assert.equal((await runCommand(blanketReg)).code, 'OK')
+
+  const blanketReq = event(managerA, 'request', 2, 'BR-001', 'A')
+  blanketReq.arguments.item = 'BLANKET'
+  blanketReq.arguments.quantity = 20
+  assert.equal((await runCommand(blanketReq)).code, 'OK')
+
+  assert.equal((await runCommand(event(volunteer1, 'claim', 3, 'BR-001', 'A'))).code, 'OK')
+
+  const exp = await handler({
+    identity: coordinator,
+    info: { fieldName: 'exportShift' },
+    arguments: { orgId: 'ORG#DEFAULT', shiftId: 'SHIFT#1' },
+  })
+  assert.equal(exp.ok, true)
+  assert.match(exp.redactedReport, /Pilot Mode: \*\*blanket-only\*\*/)
+  assert.match(exp.redactedReport, /Assigned Volunteer \(redacted\)/)
+  assert.equal(exp.redactedReport.includes('v1@'), false)
+
+  // Verify snapshot continues reporting pilotMode
+  const latest = await read(coordinator)
+  assert.equal(latest.pilotMode, 'blanket-only')
+})

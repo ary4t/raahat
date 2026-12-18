@@ -70,6 +70,7 @@ const ACTION_TOAST: Record<CloudCommand['action'], string> = {
   revokeMember: 'Member access revoked cleanly',
   closeShift: 'Shift closed with verified physical count',
   openNextShift: 'Next night shift opened with carried-forward stock and unmet needs',
+  setPilotMode: 'Shift pilot supply boundary updated',
 }
 
 interface DispatchWorkspaceProps {
@@ -675,6 +676,17 @@ function DispatchWorkspaceInner({
     return cloud.exportShift(activeOrgId, activeShiftId)
   }
 
+  const setPilotModeAction = (pilotMode: 'all' | 'blanket-only') => {
+    if (!snapshot || !route) return
+    submitCloud({
+      action: 'setPilotMode',
+      version: snapshot.version,
+      bundleId: route.bundleId,
+      shelterId: route.shelterId,
+      pilotMode,
+    })
+  }
+
   const syncNow = () => {
     if (pending.current) void send(pending.current)
     else void refreshNow()
@@ -777,6 +789,7 @@ function DispatchWorkspaceInner({
           onCloseShift={closeShiftAction}
           onOpenNextShift={openNextShiftAction}
           onExportShift={exportShiftAction}
+          onSetPilotMode={setPilotModeAction}
           onSwitchShift={shiftId => {
             setActiveShiftId(shiftId)
             setEventOffset(0)

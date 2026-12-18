@@ -142,6 +142,7 @@ export interface ShiftExportResult {
   json: string
   csv: string
   summary: string
+  redactedReport?: string
 }
 
 export interface Snapshot {
@@ -150,6 +151,7 @@ export interface Snapshot {
   shiftId?: string
   shiftLabel?: string
   shiftStatus?: 'open' | 'closed'
+  pilotMode?: 'all' | 'blanket-only'
   carryForwardFromShiftId?: string | null
   physicalAudit?: {
     expectedYardUnits: number
@@ -283,6 +285,7 @@ export type CloudIntent = {
   | { action: 'revokeMember'; memberId: string }
   | { action: 'closeShift'; physicalCount: number; reason?: string }
   | { action: 'openNextShift'; nextShiftId?: string; shiftLabel?: string }
+  | { action: 'setPilotMode'; pilotMode: 'all' | 'blanket-only' }
 )
 
 export type CloudCommand = CloudIntent & { operationId: string }
@@ -338,7 +341,7 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
     async exportShift(orgId?: string, shiftId?: string): Promise<ShiftExportResult> {
       const result = await client.graphql<{ exportShift: ShiftExportResult }>({
         query: `query ExportShift($orgId: String, $shiftId: String) {
-          exportShift(orgId: $orgId, shiftId: $shiftId) { ok code message json csv summary }
+          exportShift(orgId: $orgId, shiftId: $shiftId) { ok code message json csv summary redactedReport }
         }`,
         variables: {
           ...(orgId ? { orgId } : {}),
@@ -374,7 +377,7 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
           $acceptedQuantity: Int, $discrepancyStatus: String, $exceptionKey: String,
           $pickupHours: String, $landmark: String, $gateNotes: String,
           $lotId: String, $memberId: String, $displayName: String, $memberRole: String,
-          $assignedHubIds: [String], $assignedShelterIds: [String], $nextShiftId: String, $shiftLabel: String, $physicalCount: Int) {
+          $assignedHubIds: [String], $assignedShelterIds: [String], $nextShiftId: String, $shiftLabel: String, $physicalCount: Int, $pilotMode: String) {
           runCommand(operationId: $operationId, version: $version, action: $action, orgId: $orgId, shiftId: $shiftId,
             bundleId: $bundleId, shelterId: $shelterId, requestedTotal: $requestedTotal, destinationShelterId: $destinationShelterId,
             returnReason: $returnReason, returnedQuantity: $returnedQuantity, item: $item, quantity: $quantity,
@@ -384,7 +387,7 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
             discrepancyStatus: $discrepancyStatus, exceptionKey: $exceptionKey, pickupHours: $pickupHours,
             landmark: $landmark, gateNotes: $gateNotes, lotId: $lotId, memberId: $memberId, displayName: $displayName,
             memberRole: $memberRole, assignedHubIds: $assignedHubIds, assignedShelterIds: $assignedShelterIds,
-            nextShiftId: $nextShiftId, shiftLabel: $shiftLabel, physicalCount: $physicalCount) { ${fields} }
+            nextShiftId: $nextShiftId, shiftLabel: $shiftLabel, physicalCount: $physicalCount, pilotMode: $pilotMode) { ${fields} }
         }`,
         variables: { ...command },
         authMode: 'userPool',

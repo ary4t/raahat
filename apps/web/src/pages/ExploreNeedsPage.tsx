@@ -35,6 +35,7 @@ export function ExploreNeedsPage() {
   const { t } = useI18n()
   const { dataMode, liveRequirementsState, publicRequirements, refreshLiveRequirements } = usePlatform()
   const [query, setQuery] = useState(() => searchParams.get('q') ?? '')
+  const [locationQuery, setLocationQuery] = useState(() => searchParams.get('loc') ?? '')
   const [category, setCategory] = useState<CategoryFilter>('All')
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [distance, setDistance] = useState<DistanceFilter>('all')
@@ -57,6 +58,11 @@ export function ExploreNeedsPage() {
         const hay = `${item.shelterName} ${item.area} ${item.category} ${item.itemTitle}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
+      const loc = locationQuery.trim().toLowerCase()
+      if (loc) {
+        const locHay = `${item.area} ${item.shelterName}`.toLowerCase()
+        if (!locHay.includes(loc)) return false
+      }
       if (distance !== 'all') {
         const maxKm = Number(distance)
         if (item.distanceKm === null || item.distanceKm > maxKm) return false
@@ -65,9 +71,9 @@ export function ExploreNeedsPage() {
       if (urgency === 'urgent_or_critical' && item.urgency === 'normal') return false
       if (deadline !== 'all' && item.deadlineHours > Number(deadline)) return false
       if (verifiedOnly && !item.verified) return false
-      return true
+    return true
     })
-  }, [publicRequirements, query, distance, urgency, deadline, verifiedOnly])
+  }, [publicRequirements, query, locationQuery, distance, urgency, deadline, verifiedOnly])
 
   const categoryOptions: Array<FilterOption<CategoryFilter>> = useMemo(() => {
     return [
@@ -98,6 +104,7 @@ export function ExploreNeedsPage() {
 
   const resetAll = () => {
     setQuery('')
+    setLocationQuery('')
     setCategory('All')
     setDistance('all')
     setUrgency('all')
@@ -127,6 +134,22 @@ export function ExploreNeedsPage() {
           placeholder="Search location, shelter name, or item (e.g. blankets, Kashmere Gate)…"
           aria-label="Search shelter needs by location, shelter name, or category"
         />
+
+        {locationQuery && (
+          <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--ink-secondary)]">
+            <span className="inline-flex items-center gap-2 rounded-[var(--radius-pill)] border border-[var(--primary)]/30 bg-[var(--primary-soft)] px-3 py-1 font-medium text-[var(--primary)]">
+              Location filter: {locationQuery}
+              <button
+                type="button"
+                onClick={() => setLocationQuery('')}
+                aria-label="Clear location filter"
+                className="ml-1 rounded-full px-1 text-[12px] font-bold hover:bg-[var(--primary)] hover:text-white cursor-pointer"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+        )}
 
         <FilterChips
           options={categoryOptions}
@@ -293,7 +316,7 @@ export function ExploreNeedsPage() {
         ) : dataMode === 'live' && liveRequirementsState.status === 'unavailable' ? (
           <Card variant="outlined" padding="lg" className="text-center">
             <CardBody className="mx-auto max-w-xl">
-              <h2 className="type-h3 text-[var(--ink-primary)]">Live AWS requirements could not be loaded</h2>
+              <h2 className="type-h3 text-[var(--ink-primary)]">Live shelter needs could not be loaded</h2>
               <p className="mt-2 text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
                 {liveRequirementsState.error} Practice records are intentionally kept separate so failed live queries never show sample supplies as active needs.
               </p>

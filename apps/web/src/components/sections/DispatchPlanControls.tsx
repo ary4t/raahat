@@ -1781,7 +1781,7 @@ export function ShiftOperationsPanel({
           <form onSubmit={handleCloseShift} className="mt-2 flex flex-wrap items-end gap-2">
             <div>
               <label htmlFor={physicalInputId} className="block text-[11px] text-[var(--ink-secondary)]">
-                Physical yard units
+                Actual counted units
               </label>
               <input
                 id={physicalInputId}
@@ -2148,7 +2148,7 @@ export function ShiftOperationsPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-primary)]">
-                M16 · Carry-forward shift handover ({snapshot.handover.fromShiftId} → {shiftId})
+                Take over unfinished deliveries ({snapshot.handover.fromShiftId} → {shiftId})
               </p>
               <p className="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
                 Status: <strong>{snapshot.handover.status}</strong> · Owner: <strong>{snapshot.handover.responsibleOwner}</strong> ·
@@ -2326,13 +2326,13 @@ export function FieldToolsPanel({
 
   return (
     <section
-      aria-label="M11 field verification and dispatch tools"
+      aria-label="Field verification and handoff tools"
       className="card-tactile rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-3">
         <div>
           <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--ink-tertiary)]">
-            M11 · FIELD TOOLS & HANDOFF SAFETY
+            FIELD VERIFICATION & HANDOFF SAFETY
           </p>
           <h3 className="text-[15px] font-semibold text-[var(--ink-primary)]">{copy.title}</h3>
         </div>
@@ -2566,7 +2566,7 @@ export function FieldToolsPanel({
         <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface-soft)] p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="type-mono text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-secondary)]">
-              M15 · Server-linked donor promise → physical yard intake
+              Donor pledge → Receive donations
             </p>
             {snapshot.openAllocationByShelter && (
               <span className="type-mono text-[10.5px] text-[var(--ink-tertiary)]">

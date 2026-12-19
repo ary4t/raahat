@@ -17,7 +17,7 @@ const TRANSLATIONS = {
     'hero.titleLead': 'Someone nearby needs',
     'hero.titleAccent': 'what you have.',
     'hero.subtitle':
-      'Discover verified shelter needs near you, donate warm essentials or dry rations, and help your community with clear, honest tracking from drop-off to receipt.',
+      'Donate supplies directly to a verified shelter or drop them off at a nearby NGO collection centre, with transparent tracking from pledge to physical receipt.',
     'hero.ctaFind': 'Find needs',
     'hero.searchPlaceholder': 'Enter a location, item, or organisation…',
     'explore.eyebrow': 'Explore Needs',
@@ -40,7 +40,7 @@ const TRANSLATIONS = {
     'hero.titleLead': 'पास के किसी व्यक्ति को',
     'hero.titleAccent': 'आपकी मदद की ज़रूरत है।',
     'hero.subtitle':
-      'अपने आस-पास के सत्यापित आश्रयों की ज़रूरतें देखें, कंबल, कपड़े या राशन दान करें, और ड्रॉप-ऑफ से रसीद तक पारदर्शी ट्रैकिंग पाएं।',
+      'सत्यापित आश्रयों को सीधे सामान पहुंचाएं या पास के NGO संग्रह केंद्र पर जमा करें — वादे से रसीद तक पारदर्शी ट्रैकिंग के साथ।',
     'hero.ctaFind': 'ज़रूरतें खोजें',
     'hero.searchPlaceholder': 'स्थान, सामान या संस्था का नाम लिखें…',
     'explore.eyebrow': 'ज़रूरतें देखें',

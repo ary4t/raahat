@@ -1,3 +1,5 @@
+import { computeDemandAccounting } from '@raahat/workflow'
+
 export interface RequirementCounters {
   id: string
   version: number
@@ -5,6 +7,7 @@ export interface RequirementCounters {
   promised: number
   reserved: number
   inTransit: number
+  disputed?: number
   received: number
   status: 'active' | 'paused' | 'closed'
 }
@@ -20,9 +23,9 @@ export interface CommitmentCounters {
 }
 
 export function computeRemainingOpen(
-  req: Pick<RequirementCounters, 'requested' | 'received' | 'promised' | 'reserved' | 'inTransit'>,
+  req: Pick<RequirementCounters, 'requested' | 'received' | 'promised' | 'reserved' | 'inTransit' | 'disputed'>,
 ): number {
-  return Math.max(0, req.requested - req.received - req.promised - req.reserved - req.inTransit)
+  return computeDemandAccounting(req).openContributionCapacity
 }
 
 export function applyDonorPromise(

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
-import { ArrowRight, Building2, Clock, HandHeart, HeartHandshake, Minus, Plus, ShieldAlert, ShieldCheck, XCircle } from 'lucide-react'
+import { ArrowRight, Building2, HandHeart, HeartHandshake, Minus, Plus, ShieldCheck, XCircle } from 'lucide-react'
 import { useAuth } from '../lib/auth.tsx'
 import { remainingOpenForRequirement, usePlatform } from '../lib/platform-store.tsx'
 import { buildAuthRedirect, ROUTES, useRouter } from '../lib/router.tsx'
+import { PendingVerificationCard } from '../components/auth/OrganizationOnboarding.tsx'
 import { CoordinatorDashboard } from '../components/dashboard/CoordinatorDashboard.tsx'
 import { ShelterDashboard } from '../components/dashboard/ShelterDashboard.tsx'
 import { VolunteerDashboard } from '../components/dashboard/VolunteerDashboard.tsx'
@@ -12,7 +13,7 @@ import { SkeletonCard } from '../components/ui/Skeleton.tsx'
 import { StatusBadge } from '../components/ui/StatusBadge.tsx'
 
 export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' | 'coordinator' }) {
-  const { cloudMode, status, user, onboardingProfile } = useAuth()
+  const { cloudMode, status, user, onboardingProfile, membership } = useAuth()
   const { pathname, navigate } = useRouter()
   const { state, cloudDiscovery, modifyCommitmentQuantity, cancelUserCommitment, expireCommitment } = usePlatform()
   const [actionError, setActionError] = useState('')
@@ -40,12 +41,19 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
   if (section === 'coordinator') return <CoordinatorDashboard />
 
   const hasServerOrgRole =
-    user?.groups.includes('Coordinator') ||
-    user?.groups.includes('ShelterManager') ||
-    user?.groups.includes('ShelterManagerB')
+    membership?.status === 'approved' ||
+    Boolean(
+      user?.groups.includes('Coordinator') ||
+        user?.groups.includes('ShelterManager') ||
+        user?.groups.includes('ShelterManagerB'),
+    )
 
-  const isPendingOrgVerification =
-    onboardingProfile?.verificationStatus === 'pending_verification' && !hasServerOrgRole
+  const orgVerificationPendingOrRestricted =
+    membership && membership.status !== 'none' && membership.status !== 'approved'
+      ? true
+      : onboardingProfile?.verificationStatus &&
+          onboardingProfile.verificationStatus !== 'active' &&
+          !hasServerOrgRole
 
   const myCommitments = state.commitments.filter(c => c.userId === user?.userId)
 
@@ -60,7 +68,7 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
             Welcome{onboardingProfile?.fullName ? `, ${onboardingProfile.fullName}` : user?.email ? `, ${user.email}` : ''}
           </h1>
           <p className="type-body mt-1 text-[var(--ink-secondary)]">
-            Sample pledge &amp; dashboard practice runs are saved on this device; open Live Dispatch Workspace for shared AWS stock.
+            Sample donations &amp; dashboard trials stay on this device; open the Dispatch Workspace for live shared deliveries.
           </p>
         </div>
 
@@ -82,12 +90,12 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
         </StatusBadge>
         {cloudMode && (
           <StatusBadge tone="active">
-            AWS dispatch available at /dispatch
+            Live dispatch available at /dispatch
           </StatusBadge>
         )}
         {cloudDiscovery && (
           <StatusBadge tone="verified">
-            AWS public directory ({cloudDiscovery.shelterNeeds.length} shelter requests)
+            Live public directory ({cloudDiscovery.shelterNeeds.length} shelter requests)
           </StatusBadge>
         )}
         {user?.groups.length ? (
@@ -101,31 +109,14 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
         )}
       </div>
 
-      {isPendingOrgVerification && onboardingProfile && (
-        <Card variant="tinted" tint="amber" className="mt-6">
-          <CardHeader>
-            <div className="flex items-center gap-2.5">
-              <Clock className="h-5 w-5 text-[var(--tertiary)]" />
-              <h2 className="type-h3 text-[var(--ink-primary)]">
-                {onboardingProfile.organisationName ?? 'Organisation'} · Pending Verification
-              </h2>
-            </div>
-            <StatusBadge tone="pending">Awaiting approval</StatusBadge>
-          </CardHeader>
-          <CardBody className="space-y-2 text-[14px] text-[var(--ink-secondary)]">
-            <p>
-              Your application for <strong className="text-[var(--ink-primary)]">{onboardingProfile.serviceArea}</strong>{' '}
-              (reference: <span className="font-mono">{onboardingProfile.verificationDocumentName}</span>) is under review.
-            </p>
-            <p className="inline-flex items-center gap-2 text-[13px]">
-              <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--tertiary)]" />
-              <span>
-                Server-side permissions remain enforced—selecting a shelter or coordinator role during registration does
-                not grant backend management rights until verified.
-              </span>
-            </p>
-          </CardBody>
-        </Card>
+      {orgVerificationPendingOrRestricted && (
+        <PendingVerificationCard
+          profile={onboardingProfile}
+          membership={membership}
+          redirectTo={ROUTES.dashboard}
+          onRevise={() => navigate(`${ROUTES.register}?role=${membership?.role === 'coordinator' ? 'coordinator' : 'shelter'}`)}
+          onContinue={() => navigate(ROUTES.explore)}
+        />
       )}
 
       <div className="mt-8 grid gap-5 md:grid-cols-3">
@@ -192,7 +183,7 @@ export function DashboardPage({ section }: { section?: 'volunteer' | 'shelter' |
               Practice donations · saved on this device
             </h2>
             <p className="text-[13.5px] text-[var(--ink-secondary)]">
-              Sample pledges stay on this browser only and create zero AWS dispatchable stock until M15 hub intake links.
+              Sample pledges stay on this browser only and do not reserve live shelter supplies until hub intake links.
             </p>
           </div>
           <Button to={ROUTES.explore} variant="outline" size="sm">

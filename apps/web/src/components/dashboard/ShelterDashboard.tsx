@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import {
   AlertTriangle,
+  Bell,
   Building2,
   CheckCircle2,
   ClipboardList,
@@ -21,6 +22,7 @@ import {
   type PlatformRequirement,
 } from '../../lib/platform-store.tsx'
 import { NEED_CATEGORIES, SHELTER_SUMMARIES, type NeedCategory, type NeedUrgency } from '../../lib/public-data.ts'
+import type { LiveContributionDTO, LiveExternalDonationDTO } from '../../services/aws-platform.ts'
 import { Button } from '../ui/Button.tsx'
 import { Card, CardBody, CardFooter, CardHeader } from '../ui/Card.tsx'
 import { DataEnvironmentBanner } from '../layout/DataEnvironmentBanner.tsx'
@@ -29,28 +31,57 @@ import { ProgressBar } from '../ui/ProgressBar.tsx'
 import { StatusBadge } from '../ui/StatusBadge.tsx'
 import { VerificationBadge } from '../ui/VerificationBadge.tsx'
 import { DashboardShell, type DashboardNavItem } from './DashboardShell.tsx'
+import { VerifiedHandoverScanner } from './VerifiedHandoverScanner.tsx'
 
-type ShelterTab = 'overview' | 'requirements' | 'incoming' | 'history' | 'profile'
+type ShelterTab = 'overview' | 'requirements' | 'incoming' | 'history' | 'notifications' | 'settings'
+const UNIT_OPTIONS = ['units', 'blankets', 'kits', 'packs', 'sets', 'boxes'] as const
 
 export function ShelterDashboard() {
-  const { onboardingProfile, user } = useAuth()
+  const { onboardingProfile, user, membership } = useAuth()
   const {
     state,
     dataMode,
     liveRequirementsState,
+    listLiveShelterRequirements,
+    listIncomingLiveContributions,
+    recordLiveContributionIntake,
+    recordLiveExternalDonation,
+    listLiveExternalDonations,
     publishRequirement,
     publishLiveRequirement,
     reviseRequirement,
+    reviseLiveRequirementDemand,
     recordOffPlatformDonation,
     confirmDirectCommitmentReceipt,
     confirmShelterDeliveryReceipt,
     reportDeliveryFailure,
+    markNotificationRead,
+    markAllNotificationsRead,
   } = usePlatform()
 
-  const shelterId = user?.groups.includes('ShelterManagerB') ? 'shelter-umeed' : 'shelter-basera'
+  const shelterId =
+    membership?.status === 'approved' && membership.approvedShelterIds[0] && membership.approvedShelterIds[0] !== '*'
+      ? membership.approvedShelterIds[0]
+      : user?.groups.includes('ShelterManagerB')
+        ? 'shelter-umeed'
+        : 'shelter-basera'
   const shelterProfile = SHELTER_SUMMARIES[shelterId] ?? SHELTER_SUMMARIES['shelter-basera']
-  const shelterName = onboardingProfile?.organisationName || shelterProfile.name
-  const greetingName = onboardingProfile?.fullName || user?.email || 'Shelter team'
+  const shelterName = membership?.organisationName || onboardingProfile?.organisationName || shelterProfile.name
+  const greetingName = membership?.representativeName || onboardingProfile?.fullName || user?.email || 'Shelter team'
+  const hasLiveOrgApproval =
+    membership?.status === 'approved' ||
+    (!membership &&
+      Boolean(
+        user?.groups.includes('Coordinator') ||
+          user?.groups.includes('ShelterManager') ||
+          user?.groups.includes('ShelterManagerB'),
+      ))
+  const blockedLiveNotice =
+    dataMode === 'live' && !hasLiveOrgApproval
+      ? membership && membership.status !== 'none'
+        ? `Organisation status is "${membership.status}". Publishing live shelter needs stays paused until approved.`
+        : 'Only approved shelter or coordinator accounts can publish live shelter needs.'
+      : null
 
   const [activeTab, setActiveTab] = useState<ShelterTab>('overview')
   const [actionError, setActionError] = useState('')
@@ -63,9 +94,12 @@ export function ShelterDashboard() {
   const [formCategory, setFormCategory] = useState<NeedCategory>('Blankets')
   const [formItemTitle, setFormItemTitle] = useState('')
   const [formQty, setFormQty] = useState(20)
+  const [formUnit, setFormUnit] = useState<string>('units')
   const [formCondition, setFormCondition] = useState('New or freshly washed clean')
   const [formUrgency, setFormUrgency] = useState<NeedUrgency>('urgent')
   const [formDeadline, setFormDeadline] = useState('Needed in 3 days')
+  const [formDirectDelivery, setFormDirectDelivery] = useState(true)
+  const [formInstructions, setFormInstructions] = useState('')
   const [formDescription, setFormDescription] = useState('')
 
   // Incoming confirmation / issue state
@@ -87,6 +121,49 @@ export function ShelterDashboard() {
   const [externalNeedId, setExternalNeedId] = useState(() => requirements[0]?.id ?? '')
   const [externalSource, setExternalSource] = useState('Walk-in neighbourhood donor')
   const [externalQty, setExternalQty] = useState(5)
+  const [externalNote, setExternalNote] = useState('')
+  const [externalOpId, setExternalOpId] = useState<string | null>(null)
+  const [liveIncomingDirect, setLiveIncomingDirect] = useState<LiveContributionDTO[]>([])
+  const [liveExternalHistory, setLiveExternalHistory] = useState<LiveExternalDonationDTO[]>([])
+  const [liveDirectIntakeId, setLiveDirectIntakeId] = useState<string | null>(null)
+  const [liveDirectAcceptedQty, setLiveDirectAcceptedQty] = useState(0)
+  const [liveDirectShortfallReason, setLiveDirectShortfallReason] = useState('')
+  const [reportingLiveId, setReportingLiveId] = useState<string | null>(null)
+
+  const refreshLiveShelterWorkspace = useCallback(async () => {
+    if (dataMode !== 'live') return
+    const [reqRes, incomingRes, extRes] = await Promise.all([
+      listLiveShelterRequirements(shelterId),
+      listIncomingLiveContributions(shelterId),
+      listLiveExternalDonations(shelterId),
+    ])
+    void reqRes
+    if (incomingRes.ok) setLiveIncomingDirect(incomingRes.data)
+    if (extRes.ok) setLiveExternalHistory(extRes.data)
+  }, [dataMode, listIncomingLiveContributions, listLiveExternalDonations, listLiveShelterRequirements, shelterId])
+
+  useEffect(() => {
+    if (dataMode === 'live') {
+      void refreshLiveShelterWorkspace()
+    }
+  }, [dataMode, activeTab, refreshLiveShelterWorkspace])
+
+  const submitLiveDirectReceipt = async (event: FormEvent, item: LiveContributionDTO) => {
+    event.preventDefault()
+    setActionError('')
+    const res = await recordLiveContributionIntake({
+      contributionId: item.id,
+      expectedVersion: item.version,
+      acceptedQuantity: liveDirectAcceptedQty,
+      shortfallReason: liveDirectAcceptedQty < item.promisedQuantity ? liveDirectShortfallReason : undefined,
+    })
+    if (!res.ok) {
+      setActionError(res.message)
+      return
+    }
+    setLiveDirectIntakeId(null)
+    await refreshLiveShelterWorkspace()
+  }
 
   const incomingCommitments = state.commitments.filter(
     c => c.shelterId === shelterId && c.method === 'direct' && c.status === 'promised',
@@ -97,17 +174,36 @@ export function ShelterDashboard() {
       (d.status === 'pending_assignment' || d.status === 'accepted' || d.status === 'picked_up'),
   )
   const shelterHistory = state.history.filter(h => h.shelterId === shelterId)
+  const livePendingIncoming = liveIncomingDirect.filter(c => c.status === 'promised')
+  const liveConfirmedReceipts = liveIncomingDirect.filter(c => c.status === 'received' || c.status === 'closed')
 
   const activeRequirementsCount = requirements.filter(r => r.status === 'active').length
-  const expectedDeliveriesCount = incomingCommitments.length + incomingDeliveries.length
-  const totalConfirmedUnits = requirements.reduce((sum, r) => sum + r.received, 0)
+  const expectedDeliveriesCount =
+    dataMode === 'live'
+      ? livePendingIncoming.length
+      : incomingCommitments.length + incomingDeliveries.length
+  const awaitingConfirmationCount =
+    dataMode === 'live'
+      ? livePendingIncoming.length
+      : incomingDeliveries.filter(d => d.status === 'picked_up').length + incomingCommitments.length
+
+  const shelterNotifications = state.notifications.filter(
+    n => (n.linkTo ?? '').includes(shelterId) || (n.linkTo ?? '').includes('/dashboard/shelter'),
+  )
+  const unreadShelterNoticeCount = shelterNotifications.filter(n => !n.read).length
+
+  const urgentLiveArrival = livePendingIncoming[0]
+  const urgentPracticeDelivery = incomingDeliveries.find(d => d.status === 'picked_up')
+  const urgentPracticePromise = incomingCommitments[0]
+  const surplusReq = requirements.find(r => (r.surplus ?? 0) > 0)
 
   const navItems: ReadonlyArray<DashboardNavItem<ShelterTab>> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'requirements', label: 'My Requirements', icon: ClipboardList, badge: activeRequirementsCount },
     { id: 'incoming', label: 'Incoming Donations', icon: Truck, badge: expectedDeliveriesCount },
     { id: 'history', label: 'Donation History', icon: History },
-    { id: 'profile', label: 'Organisation Profile', icon: Building2 },
+    { id: 'notifications', label: 'Notifications', icon: Bell, badge: unreadShelterNoticeCount },
+    { id: 'settings', label: 'Organisation Settings', icon: Building2 },
   ]
 
   const openNewRequestForm = () => {
@@ -121,9 +217,12 @@ export function ShelterDashboard() {
     setFormCategory('Blankets')
     setFormItemTitle('')
     setFormQty(20)
+    setFormUnit('units')
     setFormCondition('New or freshly washed clean')
     setFormUrgency('urgent')
     setFormDeadline('Needed in 3 days')
+    setFormDirectDelivery(true)
+    setFormInstructions('')
     setFormDescription('')
     setRequestFormOpen(true)
     setActiveTab('requirements')
@@ -135,12 +234,32 @@ export function ShelterDashboard() {
     setFormCategory(req.category)
     setFormItemTitle(req.itemTitle)
     setFormQty(req.requested)
+    setFormUnit(req.unit ?? 'units')
     setFormCondition(req.conditionAccepted)
     setFormUrgency(req.urgency)
     setFormDeadline(req.deadlineLabel)
+    setFormDirectDelivery(req.directDeliveryAllowed ?? true)
+    setFormInstructions(req.instructions ?? '')
     setFormDescription(req.description ?? '')
     setRequestFormOpen(true)
     setActiveTab('requirements')
+  }
+
+  const handleRequirementStatusChange = async (
+    req: PlatformRequirement,
+    nextStatus: 'active' | 'paused' | 'closed',
+  ) => {
+    setActionError('')
+    if (dataMode === 'live') {
+      const res = await reviseLiveRequirementDemand({
+        requirementId: req.id,
+        expectedVersion: req.version,
+        status: nextStatus,
+      })
+      if (!res.ok) setActionError(res.message)
+      return
+    }
+    reviseRequirement(req.id, { status: nextStatus })
   }
 
   const submitRequirementForm = async (event: FormEvent) => {
@@ -148,16 +267,44 @@ export function ShelterDashboard() {
     setActionError('')
     if (editingReqId) {
       if (dataMode === 'live') {
-        setActionError('Live requirement edits arrive in M27. Publish a new live request or switch to Practice mode.')
+        const current = requirements.find(r => r.id === editingReqId)
+        if (!current) {
+          setActionError('Live requirement no longer exists. Refresh and retry.')
+          return
+        }
+        setPublishingLive(true)
+        const res = await reviseLiveRequirementDemand({
+          requirementId: current.id,
+          expectedVersion: current.version,
+          requested: formQty,
+          category: formCategory,
+          itemTitle: formItemTitle.trim(),
+          unit: formUnit.trim() || 'units',
+          conditionAccepted: formCondition.trim(),
+          urgency: formUrgency,
+          deadlineLabel: formDeadline.trim(),
+          directDeliveryAllowed: formDirectDelivery,
+          instructions: formInstructions.trim(),
+        })
+        setPublishingLive(false)
+        if (!res.ok) {
+          setActionError(res.message)
+          return
+        }
+        setRequestFormOpen(false)
+        setEditingReqId(null)
         return
       }
       const res = reviseRequirement(editingReqId, {
         category: formCategory,
         itemTitle: formItemTitle.trim(),
         requested: formQty,
+        unit: formUnit.trim() || 'units',
         conditionAccepted: formCondition.trim(),
         urgency: formUrgency,
         deadlineLabel: formDeadline.trim(),
+        directDeliveryAllowed: formDirectDelivery,
+        instructions: formInstructions.trim() || undefined,
         description: formDescription.trim() || undefined,
       })
       if (!res.ok) {
@@ -172,9 +319,12 @@ export function ShelterDashboard() {
         category: formCategory,
         itemTitle: formItemTitle,
         quantity: formQty,
+        unit: formUnit.trim() || 'units',
         conditionAccepted: formCondition,
         urgency: formUrgency,
         deadlineLabel: formDeadline,
+        directDeliveryAllowed: formDirectDelivery,
+        instructions: formInstructions.trim() || undefined,
         description: formDescription || undefined,
         area: shelterProfile.area,
       })
@@ -190,9 +340,12 @@ export function ShelterDashboard() {
         category: formCategory,
         itemTitle: formItemTitle,
         quantity: formQty,
+        unit: formUnit.trim() || 'units',
         conditionAccepted: formCondition,
         urgency: formUrgency,
         deadlineLabel: formDeadline,
+        directDeliveryAllowed: formDirectDelivery,
+        instructions: formInstructions.trim() || undefined,
         description: formDescription,
       })
       if (!res.ok) {
@@ -229,10 +382,38 @@ export function ShelterDashboard() {
     setIssueText('')
   }
 
-  const submitExternalDonation = (event: FormEvent) => {
+  const submitExternalDonation = async (event: FormEvent) => {
     event.preventDefault()
+    setActionError('')
     const targetId = externalNeedId || requirements[0]?.id
-    if (!targetId) return
+    const targetReq = requirements.find(r => r.id === targetId)
+    if (!targetId || !targetReq) return
+    if (dataMode === 'live') {
+      const opId =
+        externalOpId ??
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `ext-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`)
+      setExternalOpId(opId)
+      const res = await recordLiveExternalDonation({
+        operationId: opId,
+        requirementId: targetReq.id,
+        expectedVersion: targetReq.version,
+        sourceLabel: externalSource,
+        quantity: externalQty,
+        note: externalNote.trim() || undefined,
+      })
+      if (!res.ok) {
+        setActionError(res.message)
+        return
+      }
+      setExternalOpId(null)
+      setExternalFormOpen(false)
+      setExternalQty(5)
+      setExternalNote('')
+      await refreshLiveShelterWorkspace()
+      return
+    }
     const res = recordOffPlatformDonation(shelterId, targetId, externalSource, externalQty)
     if (!res.ok) {
       setActionError(res.message)
@@ -240,6 +421,7 @@ export function ShelterDashboard() {
     }
     setExternalFormOpen(false)
     setExternalQty(5)
+    setExternalNote('')
   }
 
   return (
@@ -252,8 +434,8 @@ export function ShelterDashboard() {
       greetingTitle={`Hello, ${greetingName}`}
       greetingSubtitle={
         dataMode === 'live'
-          ? 'Connected to live AWS AppSync & DynamoDB for verified requirement publishing.'
-          : 'Practice shelter board on this device. Open Live Dispatch Workspace for shared multi-device AWS custody updates.'
+          ? 'Connected to live requirement publishing and incoming donation tracking.'
+          : 'Practice shelter board on this device. Open Live Dispatch Workspace for shared multi-device custody updates.'
       }
       headerActions={
         <Button
@@ -268,6 +450,11 @@ export function ShelterDashboard() {
       }
     >
       <DataEnvironmentBanner />
+      {blockedLiveNotice && (
+        <div role="status" className="mb-4 rounded-[var(--radius-md)] border border-[var(--tertiary)]/30 bg-[var(--tint-amber)] px-4 py-3 text-[13.5px] text-[var(--ink-primary)]">
+          {blockedLiveNotice}
+        </div>
+      )}
       {actionError && (
         <p role="alert" className="mb-4 rounded-[var(--radius-sm)] bg-[var(--error-bg)] px-3.5 py-2.5 text-[13.5px] font-medium text-[var(--error-ink)]">
           {actionError}
@@ -277,27 +464,53 @@ export function ShelterDashboard() {
       {/* OVERVIEW */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
+          {(urgentLiveArrival || urgentPracticeDelivery || urgentPracticePromise || surplusReq) && (
+            <Card variant="elevated" className="border-l-4 border-l-[var(--primary)] bg-[var(--tint-sky)]">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <p className="type-eyebrow text-[var(--primary)]">Next urgent action</p>
+                  <p className="mt-1 text-[16px] font-semibold text-[var(--ink-primary)]">
+                    {urgentLiveArrival
+                      ? `${urgentLiveArrival.promisedQuantity} × ${urgentLiveArrival.itemTitle} scheduled (${urgentLiveArrival.slotDate}, ${urgentLiveArrival.slotTime}) — Confirm receipt`
+                      : urgentPracticeDelivery
+                        ? `${urgentPracticeDelivery.quantity} × ${urgentPracticeDelivery.itemTitle} have arrived — Confirm receipt`
+                        : urgentPracticePromise
+                          ? `${urgentPracticePromise.quantity} × ${urgentPracticePromise.itemTitle} promised (${urgentPracticePromise.slotTime}) — Confirm receipt`
+                          : `${surplusReq!.surplus} surplus units on ${surplusReq!.itemTitle} exceed revised demand — Review incoming`}
+                  </p>
+                </div>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => setActiveTab(urgentLiveArrival || urgentPracticeDelivery || urgentPracticePromise ? 'incoming' : 'requirements')}
+                >
+                  {urgentLiveArrival || urgentPracticeDelivery || urgentPracticePromise ? 'Confirm receipt' : 'Review requirement'}
+                </Button>
+              </div>
+            </Card>
+          )}
+
           <div className="grid gap-4 sm:grid-cols-3">
             <Card variant="tinted" tint="sky">
-              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Active requirements</p>
+              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Active needs</p>
               <p className="mt-1 font-display text-[30px] font-bold tabular-nums text-[var(--ink-primary)]">
                 {activeRequirementsCount}
               </p>
               <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Live on Explore Needs</p>
             </Card>
             <Card variant="tinted" tint="amber">
-              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Expected deliveries</p>
+              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Expected today</p>
               <p className="mt-1 font-display text-[30px] font-bold tabular-nums text-[var(--ink-primary)]">
                 {expectedDeliveriesCount}
               </p>
-              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Direct promises &amp; hub deliveries</p>
+              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Scheduled donor &amp; hub arrivals</p>
             </Card>
             <Card variant="tinted" tint="mint">
-              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Confirmed receipts</p>
-              <p className="mt-1 font-display text-[30px] font-bold tabular-nums text-[var(--accent-mint)]">
-                {totalConfirmedUnits}
+              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Awaiting confirmation</p>
+              <p className="mt-1 font-display text-[30px] font-bold tabular-nums text-[var(--primary)]">
+                {awaitingConfirmationCount}
               </p>
-              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Physically verified units</p>
+              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Ready for physical check-in</p>
             </Card>
           </div>
 
@@ -316,6 +529,33 @@ export function ShelterDashboard() {
             <CardBody className="divide-y divide-[var(--border-subtle)]">
               {expectedDeliveriesCount === 0 ? (
                 <p className="py-2 text-[14px] text-[var(--ink-secondary)]">No pending incoming donations right now.</p>
+              ) : dataMode === 'live' ? (
+                <>
+                  {livePendingIncoming.map(item => (
+                    <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                      <div>
+                        <p className="font-semibold text-[var(--ink-primary)]">
+                          {item.promisedQuantity} × {item.itemTitle}
+                        </p>
+                        <p className="text-[13px] text-[var(--ink-secondary)]">
+                          {item.donorName} ({item.referenceNumber}) · {item.slotDate}, {item.slotTime}
+                        </p>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          setLiveDirectIntakeId(item.id)
+                          setLiveDirectAcceptedQty(item.promisedQuantity)
+                          setLiveDirectShortfallReason('')
+                          setActiveTab('incoming')
+                        }}
+                      >
+                        Confirm receipt
+                      </Button>
+                    </div>
+                  ))}
+                </>
               ) : (
                 <>
                   {incomingDeliveries.map(del => (
@@ -367,7 +607,7 @@ export function ShelterDashboard() {
                 </Button>
               </CardHeader>
               <form onSubmit={submitRequirementForm} className="mt-4 space-y-4">
-                <div className="grid gap-4 sm:grid-cols-2">
+                <div className="grid gap-4 sm:grid-cols-3">
                   <label className="block text-[13.5px] font-medium text-[var(--ink-primary)]">
                     Item category
                     <select
@@ -391,6 +631,20 @@ export function ShelterDashboard() {
                       onChange={e => setFormQty(Math.max(1, Number(e.target.value) || 1))}
                       className="mt-1.5 w-full min-h-[42px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-container-low)] px-3 text-[14px]"
                     />
+                  </label>
+                  <label className="block text-[13.5px] font-medium text-[var(--ink-primary)]">
+                    Unit
+                    <select
+                      value={formUnit}
+                      onChange={e => setFormUnit(e.target.value)}
+                      className="mt-1.5 w-full min-h-[42px] rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-3 text-[14px]"
+                    >
+                      {UNIT_OPTIONS.map(u => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </select>
                   </label>
                 </div>
 
@@ -439,6 +693,27 @@ export function ShelterDashboard() {
                   </label>
                 </div>
 
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <label className="flex items-center gap-2.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-3.5 py-2.5 text-[13.5px] font-medium text-[var(--ink-primary)]">
+                    <input
+                      type="checkbox"
+                      checked={formDirectDelivery}
+                      onChange={e => setFormDirectDelivery(e.target.checked)}
+                    />
+                    Allow direct shelter drop-off
+                  </label>
+                  <label className="block text-[13.5px] font-medium text-[var(--ink-primary)]">
+                    Drop-off / handover instructions
+                    <input
+                      type="text"
+                      value={formInstructions}
+                      onChange={e => setFormInstructions(e.target.value)}
+                      placeholder="e.g. Ring desk bell before 8 PM"
+                      className="mt-1 w-full min-h-[42px] rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-3 text-[14px]"
+                    />
+                  </label>
+                </div>
+
                 <label className="block text-[13.5px] font-medium text-[var(--ink-primary)]">
                   Optional description
                   <textarea
@@ -476,6 +751,12 @@ export function ShelterDashboard() {
                         {req.urgency}
                       </StatusBadge>
                       <span className="font-mono text-[11.5px] text-[var(--ink-tertiary)]">v{req.version}</span>
+                      {(req.disputed ?? 0) > 0 && (
+                        <StatusBadge tone="urgent">{req.disputed} disputed</StatusBadge>
+                      )}
+                      {(req.surplus ?? 0) > 0 && (
+                        <StatusBadge tone="verified">{req.surplus} surplus coverage</StatusBadge>
+                      )}
                     </div>
                     <h3 className="mt-2 text-[18px] font-semibold text-[var(--ink-primary)]">{req.itemTitle}</h3>
                     <p className="text-[13px] text-[var(--ink-secondary)]">
@@ -486,6 +767,33 @@ export function ShelterDashboard() {
                 </CardHeader>
 
                 <CardBody>
+                  <div className="mb-3 grid grid-cols-3 gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-2.5 text-center">
+                    <div>
+                      <p className="text-[11px] uppercase tracking-wide text-[var(--ink-tertiary)]">Received</p>
+                      <p className="font-mono text-[16px] font-bold text-[var(--accent-mint)]">
+                        {req.received} {req.unit ?? 'units'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] uppercase tracking-wide text-[var(--ink-tertiary)]">Incoming</p>
+                      <p className="font-mono text-[16px] font-bold text-[var(--primary)]">
+                        {req.promised + req.reserved + req.inTransit} {req.unit ?? 'units'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] uppercase tracking-wide text-[var(--ink-tertiary)]">Open</p>
+                      <p className="font-mono text-[16px] font-bold text-[var(--ink-primary)]">
+                        {open} {req.unit ?? 'units'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {(req.surplus ?? 0) > 0 && (
+                    <div role="status" className="mb-3 rounded-[var(--radius-sm)] border border-[var(--tertiary)]/30 bg-[var(--tint-amber)] px-3 py-2 text-[12.5px] text-[var(--ink-primary)]">
+                      Unresolved excess: {req.surplus} {req.unit ?? 'units'} incoming exceed revised demand ({req.requested}). Coordinate rerouting with your NGO hub.
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-2 gap-2 rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] p-3 text-center sm:grid-cols-6">
                     <div>
                       <p className="text-[11px] text-[var(--ink-tertiary)]">Requested</p>
@@ -528,17 +836,17 @@ export function ShelterDashboard() {
                       Edit
                     </Button>
                     {req.status === 'active' && (
-                      <Button variant="ghost" size="sm" onClick={() => reviseRequirement(req.id, { status: 'paused' })} leftIcon={<PauseCircle className="h-3.5 w-3.5" />}>
+                      <Button variant="ghost" size="sm" onClick={() => void handleRequirementStatusChange(req, 'paused')} leftIcon={<PauseCircle className="h-3.5 w-3.5" />}>
                         Pause
                       </Button>
                     )}
                     {req.status === 'paused' && (
-                      <Button variant="ghost" size="sm" onClick={() => reviseRequirement(req.id, { status: 'active' })} leftIcon={<PlayCircle className="h-3.5 w-3.5" />}>
+                      <Button variant="ghost" size="sm" onClick={() => void handleRequirementStatusChange(req, 'active')} leftIcon={<PlayCircle className="h-3.5 w-3.5" />}>
                         Resume
                       </Button>
                     )}
                     {req.status !== 'closed' && (
-                      <Button variant="ghost" size="sm" onClick={() => reviseRequirement(req.id, { status: 'closed' })} leftIcon={<XCircle className="h-3.5 w-3.5" />}>
+                      <Button variant="ghost" size="sm" onClick={() => void handleRequirementStatusChange(req, 'closed')} leftIcon={<XCircle className="h-3.5 w-3.5" />}>
                         Close
                       </Button>
                     )}
@@ -553,6 +861,13 @@ export function ShelterDashboard() {
       {/* INCOMING DONATIONS */}
       {activeTab === 'incoming' && (
         <div className="space-y-5">
+          {dataMode === 'live' && (
+            <VerifiedHandoverScanner
+              destinationId={shelterId}
+              destinationName={shelterName}
+              onCommitted={refreshLiveShelterWorkspace}
+            />
+          )}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-[14px] text-[var(--ink-secondary)]">
               Confirm physical receipts to convert in-transit or promised units into received stock.
@@ -616,6 +931,99 @@ export function ShelterDashboard() {
                 </div>
               </form>
             </Card>
+          )}
+
+          {dataMode === 'live' && liveIncomingDirect.length > 0 && (
+            <div className="space-y-3">
+                  {liveIncomingDirect.filter(i => i.status === 'promised').length > 0 && (
+                    <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--ink-tertiary)]">
+                      Incoming direct deliveries
+                    </p>
+                  )}
+                  {livePendingIncoming.map(item => (
+                    <Card key={item.id}>
+                      <CardHeader>
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[12.5px] font-semibold text-[var(--primary)]">{item.referenceNumber}</span>
+                            <StatusBadge tone="pending">Expected</StatusBadge>
+                          </div>
+                          <h3 className="mt-1.5 text-[17px] font-semibold text-[var(--ink-primary)]">
+                            {item.promisedQuantity} × {item.itemTitle}
+                          </h3>
+                          <p className="text-[13.5px] text-[var(--ink-secondary)]">
+                            Sender: {item.donorName} · {item.slotDate} ({item.slotTime})
+                          </p>
+                        </div>
+                      </CardHeader>
+                      {reportingLiveId === item.id && (
+                        <div className="mt-3">
+                          <IssueReportForm
+                            targetName={item.donorName}
+                            referenceId={item.referenceNumber}
+                            defaultCategory="missing_items"
+                            onClose={() => setReportingLiveId(null)}
+                          />
+                        </div>
+                      )}
+                      {liveDirectIntakeId === item.id && (
+                        <form onSubmit={e => void submitLiveDirectReceipt(e, item)} className="mt-3 space-y-3 rounded-[var(--radius-md)] border border-[var(--primary)]/25 bg-[var(--tint-sky)] p-4">
+                          <div className="grid gap-3 sm:grid-cols-2">
+                            <label className="text-[12.5px] font-medium">
+                              Actual usable units received (prefilled {item.promisedQuantity})
+                              <input
+                                type="number"
+                                min={0}
+                                max={item.promisedQuantity}
+                                value={liveDirectAcceptedQty}
+                                onChange={e => setLiveDirectAcceptedQty(Math.max(0, Math.min(item.promisedQuantity, Number(e.target.value) || 0)))}
+                                className="mt-1 w-full min-h-[40px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3"
+                              />
+                            </label>
+                            <label className="text-[12.5px] font-medium">
+                              Damaged / shortfall reason {liveDirectAcceptedQty < item.promisedQuantity ? '*' : '(optional)'}
+                              <input
+                                type="text"
+                                required={liveDirectAcceptedQty < item.promisedQuantity}
+                                value={liveDirectShortfallReason}
+                                onChange={e => setLiveDirectShortfallReason(e.target.value)}
+                                placeholder="Record missing or damaged units"
+                                className="mt-1 w-full min-h-[40px] rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3"
+                              />
+                            </label>
+                          </div>
+                          <div className="flex justify-end gap-2">
+                            <Button type="button" variant="ghost" size="sm" onClick={() => setLiveDirectIntakeId(null)}>Cancel</Button>
+                            <Button type="submit" variant="primary" size="sm">Confirm physical receipt</Button>
+                          </div>
+                        </form>
+                      )}
+                      {liveDirectIntakeId !== item.id && (
+                        <CardFooter>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setReportingLiveId(prev => (prev === item.id ? null : item.id))}
+                            leftIcon={<AlertTriangle className="h-3.5 w-3.5" />}
+                          >
+                            Report discrepancy
+                          </Button>
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => {
+                              setLiveDirectIntakeId(item.id)
+                              setLiveDirectAcceptedQty(item.promisedQuantity)
+                              setLiveDirectShortfallReason('')
+                            }}
+                          >
+                            Confirm direct receipt
+                          </Button>
+                        </CardFooter>
+                      )}
+                    </Card>
+                  ))}
+            </div>
           )}
 
           {/* NGO / Volunteer Deliveries */}
@@ -866,34 +1274,118 @@ export function ShelterDashboard() {
       {activeTab === 'history' && (
         <Card>
           <CardHeader>
-            <h2 className="type-h3 text-[var(--ink-primary)]">Confirmed receipt log ({shelterHistory.length})</h2>
+            <h2 className="type-h3 text-[var(--ink-primary)]">
+              Confirmed receipt log ({dataMode === 'live' ? liveConfirmedReceipts.length + liveExternalHistory.length : shelterHistory.length})
+            </h2>
           </CardHeader>
           <CardBody className="divide-y divide-[var(--border-subtle)]">
-            {shelterHistory.map(item => (
-              <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
-                <div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <p className="font-semibold text-[var(--ink-primary)]">
-                      {item.usableQuantity} × {item.itemTitle}
+            {dataMode === 'live' ? (
+              liveConfirmedReceipts.length + liveExternalHistory.length === 0 ? (
+                <p className="py-2 text-[14px] text-[var(--ink-secondary)]">No confirmed live receipts or offline logs recorded yet.</p>
+              ) : (
+                <>
+                  {liveConfirmedReceipts.map(item => (
+                    <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-semibold text-[var(--ink-primary)]">
+                            {item.acceptedQuantity} × {item.itemTitle}
+                          </p>
+                          <StatusBadge tone="verified">Verified live receipt</StatusBadge>
+                        </div>
+                        <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
+                          {item.donorName} · Ref {item.referenceNumber} · {new Date(item.updatedAt).toLocaleString()}
+                        </p>
+                      </div>
+                      {item.shortfallReleased > 0 && <StatusBadge tone="urgent">{item.shortfallReleased} shortfall released</StatusBadge>}
+                    </div>
+                  ))}
+                  {liveExternalHistory.map(ext => (
+                    <div key={ext.id} className="flex flex-wrap items-center justify-between gap-3 py-3 last:pb-0">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-semibold text-[var(--ink-primary)]">
+                            {ext.quantity} {ext.unit} × {ext.itemTitle}
+                          </p>
+                          <StatusBadge tone="neutral">Outside Raahat</StatusBadge>
+                        </div>
+                        <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
+                          Source: {ext.sourceLabel} · {new Date(ext.recordedAt).toLocaleString()}
+                          {ext.note ? ` · ${ext.note}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </>
+              )
+            ) : (
+              shelterHistory.map(item => (
+                <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="font-semibold text-[var(--ink-primary)]">
+                        {item.usableQuantity} × {item.itemTitle}
+                      </p>
+                      <StatusBadge tone={item.sourceType === 'outside_raahat' ? 'neutral' : 'verified'}>
+                        {item.sourceType === 'outside_raahat' ? 'Outside Raahat' : 'Verified receipt'}
+                      </StatusBadge>
+                    </div>
+                    <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
+                      {item.sourceLabel} · {item.recordedAt}
+                      {item.note ? ` · ${item.note}` : ''}
                     </p>
-                    <StatusBadge tone={item.sourceType === 'outside_raahat' ? 'neutral' : 'verified'}>
-                      {item.sourceType === 'outside_raahat' ? 'Outside Raahat' : 'Verified receipt'}
-                    </StatusBadge>
                   </div>
-                  <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
-                    {item.sourceLabel} · {item.recordedAt}
-                    {item.note ? ` · ${item.note}` : ''}
-                  </p>
+                  {item.damagedQuantity > 0 && <StatusBadge tone="urgent">{item.damagedQuantity} damaged</StatusBadge>}
                 </div>
-                {item.damagedQuantity > 0 && <StatusBadge tone="urgent">{item.damagedQuantity} damaged</StatusBadge>}
-              </div>
-            ))}
+              ))
+            )}
           </CardBody>
         </Card>
       )}
 
-      {/* ORGANISATION PROFILE */}
-      {activeTab === 'profile' && (
+      {/* NOTIFICATIONS */}
+      {activeTab === 'notifications' && (
+        <Card>
+          <CardHeader>
+            <div>
+              <h2 className="type-h3 text-[var(--ink-primary)]">Shelter notifications ({shelterNotifications.length})</h2>
+              <p className="text-[13px] text-[var(--ink-secondary)]">
+                Incoming pledge confirmations, demand revisions, and discrepancy updates.
+              </p>
+            </div>
+            {unreadShelterNoticeCount > 0 && (
+              <Button variant="ghost" size="sm" onClick={markAllNotificationsRead}>
+                Mark all read
+              </Button>
+            )}
+          </CardHeader>
+          <CardBody className="divide-y divide-[var(--border-subtle)]">
+            {shelterNotifications.length === 0 ? (
+              <p className="py-2 text-[14px] text-[var(--ink-secondary)]">No alerts yet for this shelter.</p>
+            ) : (
+              shelterNotifications.map(n => (
+                <div key={n.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <p className="font-semibold text-[var(--ink-primary)]">{n.title}</p>
+                      {!n.read && <StatusBadge tone="active">New</StatusBadge>}
+                    </div>
+                    <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">{n.body}</p>
+                  </div>
+                  {!n.read && (
+                    <Button variant="ghost" size="sm" onClick={() => markNotificationRead(n.id)}>
+                      Mark read
+                    </Button>
+                  )}
+                </div>
+              ))
+            )}
+          </CardBody>
+        </Card>
+      )}
+
+      {/* ORGANISATION SETTINGS */}
+      {activeTab === 'settings' && (
         <Card>
           <CardHeader>
             <div>
@@ -901,7 +1393,11 @@ export function ShelterDashboard() {
               <p className="text-[13.5px] text-[var(--ink-secondary)]">{shelterProfile.area}</p>
             </div>
             <VerificationBadge
-              status={shelterProfile.verificationStatus ?? (shelterProfile.verified ? 'verified' : 'pending_verification')}
+              status={
+                membership?.status === 'approved'
+                  ? 'verified'
+                  : shelterProfile.verificationStatus ?? (shelterProfile.verified ? 'verified' : 'pending_verification')
+              }
             />
           </CardHeader>
           <CardBody className="space-y-2.5 text-[14px] text-[var(--ink-secondary)]">
@@ -914,6 +1410,12 @@ export function ShelterDashboard() {
             <p>
               <strong className="text-[var(--ink-primary)]">Authorised partner NGOs:</strong>{' '}
               {shelterProfile.partnerNgos.map(p => p.name).join(', ')}
+            </p>
+            <p>
+              <strong className="text-[var(--ink-primary)]">Address privacy:</strong>{' '}
+              {membership?.addressPrivacy === 'protected'
+                ? 'Protected — exact street location shared only after confirmed donor/volunteer match'
+                : 'General area public with supervised gate directions'}
             </p>
           </CardBody>
         </Card>

@@ -106,7 +106,7 @@ export function Navbar({ theme, onToggleTheme }: NavbarProps) {
             <span>{lang === 'en' ? 'हि' : 'EN'}</span>
           </button>
 
-          <NotificationCentre />
+          {status === 'authenticated' && <NotificationCentre />}
           <button
             type="button"
             onClick={onToggleTheme}

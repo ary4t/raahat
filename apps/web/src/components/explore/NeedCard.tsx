@@ -1,5 +1,6 @@
 import type { MouseEvent } from 'react'
 import { ArrowRight, CalendarClock, MapPin } from 'lucide-react'
+import { formatDistanceLabel } from '@raahat/workflow'
 import { remainingOpenForRequirement, type PlatformRequirement } from '../../lib/platform-store.tsx'
 import type { NeedUrgency } from '../../lib/public-data.ts'
 import { Link, ROUTES, useRouter } from '../../lib/router.tsx'
@@ -17,9 +18,11 @@ const URGENCY_BADGE: Record<NeedUrgency, { label: string; tone: StatusTone }> = 
 
 interface NeedCardProps {
   need: PlatformRequirement
+  selected?: boolean
+  onSelectCard?: () => void
 }
 
-export function NeedCard({ need }: NeedCardProps) {
+export function NeedCard({ need, selected = false, onSelectCard }: NeedCardProps) {
   const { navigate } = useRouter()
   const remaining = remainingOpenForRequirement(need)
   const pipeline = need.promised + need.reserved + need.inTransit
@@ -30,15 +33,28 @@ export function NeedCard({ need }: NeedCardProps) {
   const handleCardClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null
     if (target?.closest('a, button')) return
+    if (onSelectCard) {
+      onSelectCard()
+      return
+    }
     navigate(shelterProfileUrl)
   }
+
+  const distanceText =
+    need.addressPrivacy === 'protected'
+      ? 'Area only · address protected'
+      : typeof need.distanceKm === 'number'
+        ? formatDistanceLabel(need.distanceKm, need.distanceKind ?? 'straight_line_estimate')
+        : null
 
   return (
     <Card
       padding="none"
       interactive
       onClick={handleCardClick}
-      className="flex h-full cursor-pointer flex-col justify-between overflow-hidden"
+      className={`flex h-full cursor-pointer flex-col justify-between overflow-hidden ${
+        selected ? 'border-[var(--primary)] ring-2 ring-[var(--primary)]/30' : ''
+      }`}
     >
       <div>
         <Link to={shelterProfileUrl} className="block relative aspect-[16/10] w-full overflow-hidden bg-[var(--surface-container-low)]">
@@ -65,9 +81,9 @@ export function NeedCard({ need }: NeedCardProps) {
               <MapPin className="h-3.5 w-3.5 shrink-0 text-[var(--primary)]" />
               <span>{need.area}</span>
             </span>
-            {typeof need.distanceKm === 'number' && (
-              <span className="font-mono text-[12px] text-[var(--ink-tertiary)]">
-                ~{need.distanceKm.toFixed(1)} km
+            {distanceText && (
+              <span className="font-mono text-[11.5px] text-[var(--ink-tertiary)]">
+                {distanceText}
               </span>
             )}
           </div>

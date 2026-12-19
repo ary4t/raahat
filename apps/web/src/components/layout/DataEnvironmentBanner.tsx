@@ -24,7 +24,7 @@ export function DataEnvironmentBanner({ compact = false }: { compact?: boolean }
         <div className="flex items-center gap-2">
           <FlaskConical className="h-4 w-4 shrink-0 text-[var(--tertiary)]" />
           <span>
-            <strong>Practice environment</strong> · Sample records stored on this device only (not shared live AWS data).
+            <strong>Practice mode</strong> · Sample records saved on this device only (not live shared shelter data).
           </span>
         </div>
         {cloudConfigured && (
@@ -33,7 +33,7 @@ export function DataEnvironmentBanner({ compact = false }: { compact?: boolean }
             size="sm"
             onClick={() => setDataMode('live')}
           >
-            Return to live AWS
+            Switch to live needs
           </Button>
         )}
       </div>
@@ -51,9 +51,9 @@ export function DataEnvironmentBanner({ compact = false }: { compact?: boolean }
         <div className="flex items-start gap-2.5">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <div>
-            <div className="font-semibold">Live AWS requirements unavailable</div>
+            <div className="font-semibold">Live shelter needs unavailable</div>
             <p className="mt-0.5 text-[12.5px]">
-              {liveRequirementsState.error || 'Could not reach AWS AppSync.'} Sample records are hidden so outage states stay honest.
+              {liveRequirementsState.error || 'Could not reach the live shelter directory.'} Sample records stay hidden so outage states remain clear.
             </p>
           </div>
         </div>
@@ -96,9 +96,9 @@ export function DataEnvironmentBanner({ compact = false }: { compact?: boolean }
       <div className="flex items-center gap-2">
         <Cloud className="h-3.5 w-3.5 shrink-0 text-[var(--accent-mint)]" />
         <span>
-          <strong className="text-[var(--ink-primary)]">Live AWS directory</strong> ·{' '}
+          <strong className="text-[var(--ink-primary)]">Live shelter needs</strong> ·{' '}
           {liveRequirementsState.status === 'loading'
-            ? 'Loading approved needs from AppSync…'
+            ? 'Loading approved needs…'
             : `${liveRequirementsState.items.length} approved live need${liveRequirementsState.items.length === 1 ? '' : 's'} synced`}
         </span>
       </div>

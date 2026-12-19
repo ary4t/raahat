@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { fetchAuthSession, getCurrentUser, signOut as amplifySignOut } from 'aws-amplify/auth'
 import { Hub } from 'aws-amplify/utils'
 import { cloud } from '../cloud.ts'
+import { createAwsPlatformService, type AwsServiceResult, type OrganisationMembershipDTO } from '../services/aws-platform.ts'
 import { purgeWorkspaceClientState } from './workspace-storage.ts'
 
 export type AuthStatus = 'loading' | 'authenticated' | 'unauthenticated'
@@ -24,11 +25,13 @@ export interface OnboardingProfile {
   organisationName?: string
   registrationNumber?: string
   serviceArea?: string
+  acceptedCategories?: string[]
   addressPrivacy?: 'public' | 'protected'
   representativeTitle?: string
   contactPhone?: string
   verificationDocumentName?: string
-  verificationStatus: 'active' | 'pending_verification'
+  verificationDocKey?: string
+  verificationStatus: 'active' | 'pending_verification' | 'correction_requested' | 'suspended' | 'rejected'
   updatedAt: string
 }
 
@@ -37,7 +40,13 @@ interface AuthContextValue {
   status: AuthStatus
   user: AuthUser | null
   onboardingProfile: OnboardingProfile | null
+  membership: OrganisationMembershipDTO | null
   refreshAuth: () => Promise<void>
+  refreshMembership: () => Promise<void>
+  submitOrgApplication: (
+    profile: OnboardingProfile,
+    file?: File | null,
+  ) => Promise<AwsServiceResult<OrganisationMembershipDTO>>
   signOut: () => Promise<void>
   signInLocalDemo: (role: DemoRole, email?: string, options?: { approvedDemo?: boolean }) => void
   saveOnboardingProfile: (profile: OnboardingProfile) => void
@@ -110,16 +119,88 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [onboardingProfile, setOnboardingProfile] = useState<OnboardingProfile | null>(() =>
     loadOnboardingProfile(user?.userId ?? 'draft'),
   )
+  const [membership, setMembership] = useState<OrganisationMembershipDTO | null>(null)
+  const awsService = useMemo(() => createAwsPlatformService(() => cloud), [])
 
   const syncProfileForUser = useCallback((nextUser: AuthUser | null) => {
     setOnboardingProfile(loadOnboardingProfile(nextUser?.userId ?? 'draft'))
   }, [])
+
+  const refreshMembership = useCallback(async () => {
+    if (!cloudMode) {
+      setMembership(null)
+      return
+    }
+    const res = await awsService.getMyMembershipStatus()
+    if (res.ok) {
+      setMembership(res.data)
+    }
+  }, [cloudMode, awsService])
+
+  const submitOrgApplication = useCallback(
+    async (profile: OnboardingProfile, file?: File | null): Promise<AwsServiceResult<OrganisationMembershipDTO>> => {
+      if (!cloudMode || !cloud) {
+        return {
+          ok: false,
+          kind: 'unconfigured',
+          code: 'UNCONFIGURED',
+          message: 'AWS backend not connected; verification application saved in local preview only.',
+        }
+      }
+      if (profile.role !== 'shelter' && profile.role !== 'coordinator') {
+        return {
+          ok: false,
+          kind: 'invalid_input',
+          code: 'INVALID_INPUT',
+          message: 'Select Shelter or NGO Coordinator to submit an organisation application.',
+        }
+      }
+
+      let docKey = profile.verificationDocKey
+      if (file) {
+        try {
+          const uploadRes = await cloud.uploadVerificationDocument(file)
+          if (uploadRes.uploaded && uploadRes.key) {
+            docKey = uploadRes.key
+          }
+        } catch {
+          return {
+            ok: false,
+            kind: 'unavailable',
+            code: 'STORAGE_UPLOAD_FAILED',
+            message: 'Could not upload verification proof to private S3 storage. Please retry.',
+          }
+        }
+      }
+
+      const res = await awsService.submitOrganisationApplication({
+        role: profile.role,
+        organisationName: profile.organisationName ?? 'Organisation',
+        registrationNumber: profile.registrationNumber,
+        serviceArea: profile.serviceArea ?? profile.neighbourhood,
+        acceptedCategories: profile.acceptedCategories?.length ? profile.acceptedCategories : ['Blankets'],
+        addressPrivacy: profile.addressPrivacy,
+        representativeName: profile.fullName,
+        representativeTitle: profile.representativeTitle ?? 'Representative',
+        contactPhone: profile.contactPhone,
+        verificationDocumentName: profile.verificationDocumentName ?? file?.name ?? 'document-reference',
+        verificationDocKey: docKey,
+      })
+
+      if (res.ok) {
+        setMembership(res.data)
+      }
+      return res
+    },
+    [cloudMode, awsService],
+  )
 
   const refreshAuth = useCallback(async () => {
     if (!cloudMode) {
       const local = loadLocalSession()
       setUser(local)
       setStatus(local ? 'authenticated' : 'unauthenticated')
+      setMembership(null)
       syncProfileForUser(local)
       return
     }
@@ -141,12 +222,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(nextUser)
       setStatus('authenticated')
       syncProfileForUser(nextUser)
+      await refreshMembership()
     } catch {
       setUser(null)
       setStatus('unauthenticated')
+      setMembership(null)
       syncProfileForUser(null)
     }
-  }, [cloudMode, syncProfileForUser])
+  }, [cloudMode, syncProfileForUser, refreshMembership])
 
   useEffect(() => {
     void refreshAuth()
@@ -163,10 +246,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(async () => {
     purgeWorkspaceClientState()
+    clearAuthReturnIntent()
     if (cloudMode) {
       await amplifySignOut()
       setUser(null)
       setStatus('unauthenticated')
+      setMembership(null)
       setOnboardingProfile(null)
       return
     }
@@ -177,6 +262,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
     setUser(null)
     setStatus('unauthenticated')
+    setMembership(null)
     setOnboardingProfile(null)
   }, [cloudMode])
 
@@ -231,12 +317,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       status,
       user,
       onboardingProfile,
+      membership,
       refreshAuth,
+      refreshMembership,
+      submitOrgApplication,
       signOut,
       signInLocalDemo,
       saveOnboardingProfile,
     }),
-    [cloudMode, status, user, onboardingProfile, refreshAuth, signOut, signInLocalDemo, saveOnboardingProfile],
+    [
+      cloudMode,
+      status,
+      user,
+      onboardingProfile,
+      membership,
+      refreshAuth,
+      refreshMembership,
+      submitOrgApplication,
+      signOut,
+      signInLocalDemo,
+      saveOnboardingProfile,
+    ],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

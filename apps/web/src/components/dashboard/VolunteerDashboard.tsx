@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
@@ -12,6 +12,7 @@ import {
   Navigation,
   Package,
   Plus,
+  QrCode,
   Truck,
   XCircle,
 } from 'lucide-react'
@@ -22,6 +23,7 @@ import {
   type PlatformCommitment,
   type PlatformDelivery,
 } from '../../lib/platform-store.tsx'
+import type { IssuedHandoverCredentialDTO, LiveContributionDTO } from '../../services/aws-platform.ts'
 import { ROUTES } from '../../lib/router.tsx'
 import { Button } from '../ui/Button.tsx'
 import { Card, CardBody, CardFooter, CardHeader } from '../ui/Card.tsx'
@@ -85,6 +87,11 @@ export function VolunteerDashboard() {
   const { onboardingProfile, user } = useAuth()
   const {
     state,
+    dataMode,
+    myLiveContributions,
+    refreshMyLiveContributions,
+    updateLiveContribution,
+    issueLiveHandoverCredential,
     modifyCommitmentQuantity,
     cancelUserCommitment,
     acceptDeliveryOpportunity,
@@ -95,6 +102,12 @@ export function VolunteerDashboard() {
     cancelVolunteerTrip,
   } = usePlatform()
 
+  useEffect(() => {
+    if (dataMode === 'live') {
+      void refreshMyLiveContributions()
+    }
+  }, [dataMode, refreshMyLiveContributions])
+
   const [activeTab, setActiveTab] = useState<VolunteerTab>('overview')
   const [actionError, setActionError] = useState('')
   const [noVehicleOnly, setNoVehicleOnly] = useState(false)
@@ -103,6 +116,17 @@ export function VolunteerDashboard() {
   const [delayText, setDelayText] = useState('')
   const [issueOppId, setIssueOppId] = useState<string | null>(null)
   const [issueText, setIssueText] = useState('')
+  const [issuedPasses, setIssuedPasses] = useState<Record<string, IssuedHandoverCredentialDTO>>({})
+
+  const handleIssueHandoverPass = async (contributionId: string) => {
+    setActionError('')
+    const res = await issueLiveHandoverCredential({ targetKind: 'contribution', targetId: contributionId })
+    if (!res.ok) {
+      setActionError(res.message)
+      return
+    }
+    setIssuedPasses(prev => ({ ...prev, [contributionId]: res.data }))
+  }
 
   const userId = user?.userId ?? 'local-volunteer'
   const greetingName = onboardingProfile?.fullName || user?.email || 'Volunteer'
@@ -176,7 +200,7 @@ export function VolunteerDashboard() {
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       greetingTitle={`Welcome back, ${greetingName}`}
-      greetingSubtitle="Practice donor pledges and sample delivery trips on this device. Use Live Dispatch Workspace for shared AWS runs."
+      greetingSubtitle="Practice donor pledges and sample delivery trips on this device. Use Live Dispatch Workspace for shared live runs."
       headerActions={
         <>
           <Button to={ROUTES.explore} variant="primary" size="md" leftIcon={<Package className="h-4 w-4" />}>
@@ -288,7 +312,123 @@ export function VolunteerDashboard() {
       {/* MY DONATIONS */}
       {activeTab === 'donations' && (
         <div className="space-y-4">
-          {myCommitments.length === 0 ? (
+          {dataMode === 'live' && myLiveContributions.length > 0 && (
+            <div className="space-y-3">
+              <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--ink-tertiary)]">
+                My live contributions
+              </p>
+              {myLiveContributions.map((item: LiveContributionDTO) => (
+                <Card key={item.id}>
+                  <CardHeader>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-[12.5px] font-semibold text-[var(--primary)]">
+                          {item.referenceNumber}
+                        </span>
+                        <StatusBadge
+                          tone={
+                            item.status === 'received' || item.status === 'received_by_ngo'
+                              ? 'verified'
+                              : item.status === 'closed' || item.status === 'cancelled'
+                                ? 'neutral'
+                                : 'active'
+                          }
+                        >
+                          {item.status.replace(/_/g, ' ')}
+                        </StatusBadge>
+                        {item.batchId && (
+                          <StatusBadge tone="neutral">Batch: {item.batchId}</StatusBadge>
+                        )}
+                      </div>
+                      <h2 className="mt-1.5 text-[17px] font-semibold text-[var(--ink-primary)]">
+                        {item.promisedQuantity} × {item.itemTitle} → {item.shelterName}
+                      </h2>
+                      <p className="text-[13px] text-[var(--ink-secondary)]">
+                        {item.method === 'direct' ? 'Direct shelter delivery' : `Via ${item.intendedDestinationName}`} ·{' '}
+                        {item.slotDate} ({item.slotTime})
+                        {item.acceptedQuantity > 0 ? ` · Accepted: ${item.acceptedQuantity}` : ''}
+                        {item.shortfallReleased > 0 ? ` · Shortfall released: ${item.shortfallReleased}` : ''}
+                      </p>
+                    </div>
+                  </CardHeader>
+                  <CardBody className="space-y-3">
+                    {item.method === 'ngo' && (
+                      <p className="rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-2 text-[12.5px] text-[var(--ink-secondary)]">
+                        Pooled tracking: NGO physical intake creates usable stock earmarked toward {item.shelterName} by quantity without separate item serialization.
+                      </p>
+                    )}
+
+                    {issuedPasses[item.id] && (
+                      <div className="rounded-[var(--radius-sm)] border border-[var(--primary)]/25 bg-[var(--tint-sky)] p-3">
+                        <p className="text-[12px] font-semibold uppercase tracking-wide text-[var(--primary)]">
+                          Single-use handover credential (Private — show at drop-off)
+                        </p>
+                        <p className="mt-1 font-mono text-[18px] font-bold text-[var(--ink-primary)]">
+                          {issuedPasses[item.id].handoverCode}
+                        </p>
+                        <p className="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
+                          Scoped to {issuedPasses[item.id].recipientName} · Expires {new Date(issuedPasses[item.id].expiresAtIso).toLocaleString()}
+                        </p>
+                      </div>
+                    )}
+
+                    {item.finalAcknowledgement && (
+                      <div className="rounded-[var(--radius-sm)] border border-[var(--accent-mint)]/35 bg-[var(--tint-mint)] p-3">
+                        <p className="text-[12px] font-semibold uppercase tracking-wide text-[var(--accent-mint)]">
+                          Verified Final Receipt Acknowledgement
+                        </p>
+                        <p className="mt-1 text-[14px] font-semibold text-[var(--ink-primary)]">
+                          {item.finalAcknowledgement.acceptedQuantity} units confirmed received by {item.finalAcknowledgement.organisationName}
+                        </p>
+                        <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">
+                          Ref {item.finalAcknowledgement.referenceNumber} · Completed {new Date(item.finalAcknowledgement.completedAt).toLocaleString()} · {item.finalAcknowledgement.routeSummary}
+                        </p>
+                      </div>
+                    )}
+
+                    <ol className="space-y-1.5 list-none p-0 m-0 text-[12.5px] text-[var(--ink-secondary)]">
+                      {item.timeline.map((step, idx) => (
+                        <li key={`${item.id}-tl-${idx}`}>
+                          <strong className="text-[var(--ink-primary)]">{step.label}</strong> · {step.actor}
+                          {step.at ? ` · ${new Date(step.at).toLocaleString()}` : ''}
+                          {step.note ? ` — ${step.note}` : ''}
+                        </li>
+                      ))}
+                    </ol>
+                  </CardBody>
+                  {item.status === 'promised' && (
+                    <CardFooter>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => void handleIssueHandoverPass(item.id)}
+                        leftIcon={<QrCode className="h-3.5 w-3.5" />}
+                      >
+                        {issuedPasses[item.id] ? 'Refresh handover code' : 'Show handover pass'}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() =>
+                          void updateLiveContribution({
+                            contributionId: item.id,
+                            expectedVersion: item.version,
+                            action: 'cancel',
+                          }).then(res => {
+                            if (!res.ok) setActionError(res.message)
+                          })
+                        }
+                        leftIcon={<XCircle className="h-3.5 w-3.5" />}
+                      >
+                        Cancel promise
+                      </Button>
+                    </CardFooter>
+                  )}
+                </Card>
+              ))}
+            </div>
+          )}
+          {myCommitments.length === 0 && (dataMode !== 'live' || myLiveContributions.length === 0) ? (
             <Card>
               <CardBody>
                 <p className="text-[14.5px] text-[var(--ink-secondary)]">You have not committed any supply donations yet.</p>

@@ -1,13 +1,47 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { cloud, type PublicDiscoverySnapshot } from '../cloud.ts'
 import {
+  PRESET_ORIGINS,
+  computeOriginDistance,
+  resolveManualOrigin,
+  type CoordinatorAllocationPlan,
+  type DestinationAvailabilityResult,
+  type DistanceKind,
+  type GeoCoordinates,
+  type MidRouteReplanPreview,
+  type OriginSelection,
+} from '@raahat/workflow'
+import {
   createAwsPlatformService,
+  type AllocationLegInput,
+  type AssignHubStockPayload,
   type AwsServiceResult,
+  type CommitVerifiedHandoverPayload,
+  type DeliverBatchPayload,
+  type ExplainSupplyMatchingPayload,
+  type HandoverInspectionDTO,
+  type IssuedHandoverCredentialDTO,
+  type LiveContributionDTO,
+  type LiveExternalDonationDTO,
+  type LiveInventoryBatchDTO,
   type LiveRequirementDTO,
+  type OpsReliabilitySummaryDTO,
   type PublishRequirementPayload,
+  type RecordExternalDonationPayload,
+  type RecordIntakePayload,
+  type RerouteBatchPayload,
+  type ResolveDisputePayload,
+  type ReviseDemandPayload,
+  type SubmitLiveContributionPayload,
+  type UpdateLiveContributionPayload,
 } from '../services/aws-platform.ts'
 import type { ContributionMethod, ItemCondition } from './contributions.ts'
 import { computeRemainingOpen } from './platform-invariants.ts'
+import {
+  loadDatedPublicNeedsCache,
+  saveDatedPublicNeedsCache,
+  type DatedPublicNeedsCache,
+} from './workspace-storage.ts'
 import {
   NEARBY_COLLECTION_CENTRES,
   SHELTER_REQUIREMENTS,
@@ -34,6 +68,9 @@ export interface PlatformRequirement {
   shelterName: string
   area: string
   distanceKm: number | null
+  distanceKind?: DistanceKind
+  addressPrivacy?: 'public' | 'protected'
+  publicCoordinates?: GeoCoordinates | null
   verified: boolean
   verificationStatus: VerificationState
   category: NeedCategory
@@ -44,6 +81,8 @@ export interface PlatformRequirement {
   reserved: number
   inTransit: number
   received: number
+  disputed?: number
+  surplus?: number
   deadlineLabel: string
   deadlineHours: number
   urgency: NeedUrgency
@@ -52,6 +91,9 @@ export interface PlatformRequirement {
   imageAlt: string
   mapPosition: { x: number; y: number }
   description?: string
+  unit?: string
+  directDeliveryAllowed?: boolean
+  instructions?: string
   status: RequirementStatus
 }
 
@@ -522,13 +564,22 @@ export interface LiveRequirementsState {
 
 function mapLiveDtoToPlatformRequirement(dto: LiveRequirementDTO): PlatformRequirement {
   const knownShelter = SHELTER_SUMMARIES[dto.shelterId]
+  const addressPrivacy = dto.addressPrivacy ?? knownShelter?.addressPrivacy ?? 'public'
+  const publicCoordinates =
+    addressPrivacy === 'protected'
+      ? null
+      : (dto.publicCoordinates ?? knownShelter?.publicCoordinates ?? null)
+
   return {
     id: dto.id,
     version: dto.version,
     shelterId: dto.shelterId,
     shelterName: dto.shelterName,
     area: dto.area,
-    distanceKm: knownShelter?.distanceKm ?? null,
+    distanceKm: dto.distanceKm ?? null,
+    distanceKind: dto.distanceKind ?? (addressPrivacy === 'protected' ? 'protected_area' : 'unknown'),
+    addressPrivacy,
+    publicCoordinates,
     verified: dto.verified,
     verificationStatus: dto.verificationStatus,
     category: dto.category,
@@ -539,6 +590,8 @@ function mapLiveDtoToPlatformRequirement(dto: LiveRequirementDTO): PlatformRequi
     reserved: dto.reserved,
     inTransit: dto.inTransit,
     received: dto.received,
+    disputed: dto.disputed ?? 0,
+    surplus: dto.surplus ?? 0,
     deadlineLabel: dto.deadlineLabel,
     deadlineHours: dto.urgency === 'critical' ? 24 : dto.urgency === 'urgent' ? 72 : 120,
     urgency: dto.urgency,
@@ -547,6 +600,9 @@ function mapLiveDtoToPlatformRequirement(dto: LiveRequirementDTO): PlatformRequi
     imageAlt: `${dto.itemTitle} requested by ${dto.shelterName}`,
     mapPosition: { x: 48, y: 34 },
     description: dto.description,
+    unit: dto.unit ?? 'units',
+    directDeliveryAllowed: dto.directDeliveryAllowed ?? true,
+    instructions: dto.instructions,
     status: dto.status,
   }
 }
@@ -561,8 +617,85 @@ interface PlatformContextValue {
   liveRequirementsState: LiveRequirementsState
   refreshLiveRequirements: () => Promise<void>
   publishLiveRequirement: (payload: PublishRequirementPayload) => Promise<AwsServiceResult<PlatformRequirement>>
+  myLiveContributions: LiveContributionDTO[]
+  refreshMyLiveContributions: () => Promise<void>
+  submitLiveContribution: (
+    payload: SubmitLiveContributionPayload,
+  ) => Promise<AwsServiceResult<{ contribution: LiveContributionDTO; requirement: PlatformRequirement }>>
+  listIncomingLiveContributions: (destinationId: string) => Promise<AwsServiceResult<LiveContributionDTO[]>>
+  recordLiveContributionIntake: (
+    payload: RecordIntakePayload,
+  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO | null; requirement: PlatformRequirement; contribution: LiveContributionDTO }>>
+  listLiveOrgBatches: (orgId: string) => Promise<AwsServiceResult<LiveInventoryBatchDTO[]>>
+  deliverLiveBatch: (
+    payload: DeliverBatchPayload,
+  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO; requirement: PlatformRequirement; contribution: LiveContributionDTO | null }>>
+  getLiveSlotAvailability: (destinationId: string, dayCount?: number) => Promise<AwsServiceResult<DestinationAvailabilityResult>>
+  updateLiveContribution: (
+    payload: UpdateLiveContributionPayload,
+  ) => Promise<AwsServiceResult<{ contribution: LiveContributionDTO; requirement: PlatformRequirement | null }>>
+  assignLiveHubStock: (
+    payload: AssignHubStockPayload,
+  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO; requirement: PlatformRequirement }>>
+  resolveLiveBatchDispute: (
+    payload: ResolveDisputePayload,
+  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO; requirement: PlatformRequirement; contribution: LiveContributionDTO | null }>>
+  reviseLiveRequirementDemand: (payload: ReviseDemandPayload) => Promise<AwsServiceResult<PlatformRequirement>>
+  rerouteLiveBatch: (
+    payload: RerouteBatchPayload,
+  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO; requirement: PlatformRequirement }>>
+  listLiveShelterRequirements: (shelterId: string) => Promise<AwsServiceResult<PlatformRequirement[]>>
+  recordLiveExternalDonation: (
+    payload: RecordExternalDonationPayload,
+  ) => Promise<AwsServiceResult<{ donation: LiveExternalDonationDTO; requirement: PlatformRequirement }>>
+  listLiveExternalDonations: (shelterId: string) => Promise<AwsServiceResult<LiveExternalDonationDTO[]>>
+  issueLiveHandoverCredential: (payload: {
+    operationId?: string
+    targetKind: 'contribution' | 'batch'
+    targetId: string
+    ttlSeconds?: number
+  }) => Promise<AwsServiceResult<IssuedHandoverCredentialDTO>>
+  inspectLiveHandoverCredential: (
+    code: string,
+    expectedRecipientId?: string,
+  ) => Promise<AwsServiceResult<HandoverInspectionDTO>>
+  commitLiveVerifiedHandover: (
+    payload: CommitVerifiedHandoverPayload,
+  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO | null; requirement: PlatformRequirement; contribution: LiveContributionDTO | null; audit: Record<string, unknown> | null }>>
+  getLiveContributionTracking: (
+    contributionId: string,
+  ) => Promise<AwsServiceResult<{ contribution: LiveContributionDTO; requirement: PlatformRequirement | null }>>
+  explainLiveSupplyMatching: (payload: ExplainSupplyMatchingPayload) => Promise<AwsServiceResult<CoordinatorAllocationPlan>>
+  commitLiveExplainableAllocation: (payload: {
+    operationId?: string
+    orgId: string
+    allocations: AllocationLegInput[]
+  }) => Promise<AwsServiceResult<{ batches: LiveInventoryBatchDTO[]; requirements: PlatformRequirement[] }>>
+  previewLiveMidRouteReplan: (input: {
+    batchId: string
+    condition?: 'new_sealed' | 'gently_used_clean'
+    itemSize?: string
+    transportMode?: 'vehicle' | 'foot_only'
+  }) => Promise<AwsServiceResult<MidRouteReplanPreview>>
+  commitLiveMidRouteReplan: (payload: {
+    operationId?: string
+    batchId: string
+    expectedBatchVersion: number
+    sourceRequirementId: string
+    expectedSourceVersion: number
+    allocations: AllocationLegInput[]
+  }) => Promise<AwsServiceResult<{ batches: LiveInventoryBatchDTO[]; requirements: PlatformRequirement[]; contribution: LiveContributionDTO | null }>>
+  datedCachedPublicNeeds: DatedPublicNeedsCache<PlatformRequirement> | null
+  getLiveOpsReliabilitySummary: (orgId?: string) => Promise<AwsServiceResult<OpsReliabilitySummaryDTO>>
   cloudDiscovery: PublicDiscoverySnapshot | null
   publicRequirements: PlatformRequirement[]
+  origin: OriginSelection | null
+  originLookupError: string
+  originLoadingGps: boolean
+  applyManualOrigin: (query: string) => boolean
+  selectPresetOrigin: (id: string) => void
+  requestGpsOrigin: () => Promise<void>
+  clearOrigin: () => void
   unreadNotificationCount: number
   markNotificationRead: (id: string) => void
   markAllNotificationsRead: () => void
@@ -593,6 +726,9 @@ interface PlatformContextValue {
     urgency: NeedUrgency
     deadlineLabel: string
     description?: string
+    unit?: string
+    directDeliveryAllowed?: boolean
+    instructions?: string
   }) => MutationResult<PlatformRequirement>
   reviseRequirement: (
     needId: string,
@@ -604,6 +740,9 @@ interface PlatformContextValue {
       urgency?: NeedUrgency
       deadlineLabel?: string
       description?: string
+      unit?: string
+      directDeliveryAllowed?: boolean
+      instructions?: string
       status?: RequirementStatus
     },
   ) => MutationResult<void>
@@ -672,7 +811,80 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
     items: [],
     error: '',
   }))
+  const [datedCachedPublicNeeds, setDatedCachedPublicNeeds] = useState<DatedPublicNeedsCache<PlatformRequirement> | null>(
+    () => loadDatedPublicNeedsCache<PlatformRequirement>(),
+  )
+  const [myLiveContributions, setMyLiveContributions] = useState<LiveContributionDTO[]>([])
   const [cloudDiscovery, setCloudDiscovery] = useState<PublicDiscoverySnapshot | null>(null)
+  const [origin, setOrigin] = useState<OriginSelection | null>(null)
+  const [originLookupError, setOriginLookupError] = useState('')
+  const [originLoadingGps, setOriginLoadingGps] = useState(false)
+
+  const applyManualOrigin = useCallback((rawQuery: string): boolean => {
+    const trimmed = rawQuery.trim()
+    if (!trimmed) {
+      setOrigin(null)
+      setOriginLookupError('')
+      return true
+    }
+    const resolved = resolveManualOrigin(trimmed)
+    if (!resolved) {
+      setOrigin(null)
+      setOriginLookupError(
+        `Could not locate "${trimmed}" in known cities or PIN codes — distances stay hidden instead of guessing.`,
+      )
+      return false
+    }
+    setOrigin(resolved)
+    setOriginLookupError('')
+    return true
+  }, [])
+
+  const selectPresetOrigin = useCallback((id: string) => {
+    const preset = PRESET_ORIGINS.find(entry => entry.id === id) ?? null
+    setOrigin(preset)
+    setOriginLookupError('')
+  }, [])
+
+  const clearOrigin = useCallback(() => {
+    setOrigin(null)
+    setOriginLookupError('')
+  }, [])
+
+  const requestGpsOrigin = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setOriginLookupError(
+        'Browser location is unavailable here — enter a city, neighbourhood, or PIN code instead.',
+      )
+      return
+    }
+    setOriginLoadingGps(true)
+    setOriginLookupError('')
+    await new Promise<void>(resolve => {
+      navigator.geolocation.getCurrentPosition(
+        position => {
+          setOrigin({
+            id: 'origin-gps-session',
+            label: `Current location (${position.coords.latitude.toFixed(2)}, ${position.coords.longitude.toFixed(2)})`,
+            regionLabel: 'GPS session',
+            coords: { lat: position.coords.latitude, lng: position.coords.longitude },
+            source: 'gps',
+          })
+          setOriginLookupError('')
+          setOriginLoadingGps(false)
+          resolve()
+        },
+        () => {
+          setOriginLookupError(
+            'Location permission was denied — type a city, neighbourhood, or PIN code (such as Hamirpur or Delhi) instead.',
+          )
+          setOriginLoadingGps(false)
+          resolve()
+        },
+        { timeout: 8000, maximumAge: 60000 },
+      )
+    })
+  }, [])
 
   const refreshLiveRequirements = useCallback(async () => {
     if (!cloudConfigured) {
@@ -686,11 +898,15 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
     setLiveRequirementsState(prev => ({ ...prev, status: 'loading', error: '' }))
     const res = await awsService.listApprovedRequirements()
     if (res.ok) {
+      const mapped = res.data.map(mapLiveDtoToPlatformRequirement)
       setLiveRequirementsState({
         status: 'ready',
-        items: res.data.map(mapLiveDtoToPlatformRequirement),
+        items: mapped,
         error: '',
       })
+      const cachedAtIso = new Date().toISOString()
+      saveDatedPublicNeedsCache(mapped, cachedAtIso)
+      setDatedCachedPublicNeeds({ cachedAtIso, items: mapped })
       return
     }
     // Critical M17 rule: NEVER replace a failed live response with sample/practice records.
@@ -723,6 +939,325 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       })
       return { ok: true, data: mapped, message: res.message }
     },
+    [awsService],
+  )
+
+  const upsertLiveRequirement = useCallback((dto: LiveRequirementDTO): PlatformRequirement => {
+    const mapped = mapLiveDtoToPlatformRequirement(dto)
+    setLiveRequirementsState(prev => {
+      const exists = prev.items.some(item => item.id === mapped.id)
+      const nextItems = exists
+        ? prev.items.map(item => (item.id === mapped.id ? mapped : item))
+        : [mapped, ...prev.items]
+      return { status: 'ready', items: nextItems, error: '' }
+    })
+    return mapped
+  }, [])
+
+  const refreshMyLiveContributions = useCallback(async () => {
+    if (!cloudConfigured) {
+      setMyLiveContributions([])
+      return
+    }
+    const res = await awsService.listMyContributions()
+    if (res.ok) {
+      setMyLiveContributions(res.data)
+    }
+  }, [cloudConfigured, awsService])
+
+  const submitLiveContribution: PlatformContextValue['submitLiveContribution'] = useCallback(
+    async payload => {
+      const res = await awsService.submitLiveContribution(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') {
+          void refreshLiveRequirements()
+        }
+        return res
+      }
+      const mappedReq = upsertLiveRequirement(res.data.requirement)
+      setMyLiveContributions(prev => [
+        res.data.contribution,
+        ...prev.filter(item => item.id !== res.data.contribution.id),
+      ])
+      return {
+        ok: true,
+        data: { contribution: res.data.contribution, requirement: mappedReq },
+        message: res.message,
+      }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const listIncomingLiveContributions = useCallback(
+    (destinationId: string) => awsService.listIncomingContributions(destinationId),
+    [awsService],
+  )
+
+  const recordLiveContributionIntake: PlatformContextValue['recordLiveContributionIntake'] = useCallback(
+    async payload => {
+      const res = await awsService.recordContributionIntake(payload)
+      if (!res.ok) return res
+      const mappedReq = upsertLiveRequirement(res.data.requirement)
+      return {
+        ok: true,
+        data: {
+          batch: res.data.batch,
+          requirement: mappedReq,
+          contribution: res.data.contribution,
+        },
+        message: res.message,
+      }
+    },
+    [awsService, upsertLiveRequirement],
+  )
+
+  const listLiveOrgBatches = useCallback(
+    (orgId: string) => awsService.listOrgInventoryBatches(orgId),
+    [awsService],
+  )
+
+  const deliverLiveBatch: PlatformContextValue['deliverLiveBatch'] = useCallback(
+    async payload => {
+      const res = await awsService.deliverAllocatedBatch(payload)
+      if (!res.ok) return res
+      const mappedReq = upsertLiveRequirement(res.data.requirement)
+      return {
+        ok: true,
+        data: {
+          batch: res.data.batch,
+          requirement: mappedReq,
+          contribution: res.data.contribution,
+        },
+        message: res.message,
+      }
+    },
+    [awsService, upsertLiveRequirement],
+  )
+
+  const getLiveSlotAvailability = useCallback(
+    (destinationId: string, dayCount = 4) => awsService.getSlotAvailability(destinationId, dayCount),
+    [awsService],
+  )
+
+  const updateLiveContribution: PlatformContextValue['updateLiveContribution'] = useCallback(
+    async payload => {
+      const res = await awsService.updateLiveContribution(payload)
+      if (!res.ok) return res
+      const mappedReq = res.data.requirement ? upsertLiveRequirement(res.data.requirement) : null
+      setMyLiveContributions(prev =>
+        prev.map(item => (item.id === res.data.contribution.id ? res.data.contribution : item)),
+      )
+      return {
+        ok: true,
+        data: { contribution: res.data.contribution, requirement: mappedReq },
+        message: res.message,
+      }
+    },
+    [awsService, upsertLiveRequirement],
+  )
+
+  const assignLiveHubStock: PlatformContextValue['assignLiveHubStock'] = useCallback(
+    async payload => {
+      const res = await awsService.assignHubStockToRequirement(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') void refreshLiveRequirements()
+        return res
+      }
+      const mappedReq = upsertLiveRequirement(res.data.requirement)
+      return { ok: true, data: { batch: res.data.batch, requirement: mappedReq }, message: res.message }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const resolveLiveBatchDispute: PlatformContextValue['resolveLiveBatchDispute'] = useCallback(
+    async payload => {
+      const res = await awsService.resolveBatchDispute(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') void refreshLiveRequirements()
+        return res
+      }
+      const mappedReq = upsertLiveRequirement(res.data.requirement)
+      if (res.data.contribution) {
+        setMyLiveContributions(prev =>
+          prev.map(item => (item.id === res.data.contribution!.id ? res.data.contribution! : item)),
+        )
+      }
+      return {
+        ok: true,
+        data: { batch: res.data.batch, requirement: mappedReq, contribution: res.data.contribution },
+        message: res.message,
+      }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const reviseLiveRequirementDemand: PlatformContextValue['reviseLiveRequirementDemand'] = useCallback(
+    async payload => {
+      const res = await awsService.reviseRequirementDemand(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') void refreshLiveRequirements()
+        return res
+      }
+      const mappedReq = upsertLiveRequirement(res.data)
+      return { ok: true, data: mappedReq, message: res.message }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const rerouteLiveBatch: PlatformContextValue['rerouteLiveBatch'] = useCallback(
+    async payload => {
+      const res = await awsService.rerouteBatchToRequirement(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') void refreshLiveRequirements()
+        return res
+      }
+      const mappedReq = upsertLiveRequirement(res.data.requirement)
+      void refreshLiveRequirements()
+      return { ok: true, data: { batch: res.data.batch, requirement: mappedReq }, message: res.message }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const listLiveShelterRequirements: PlatformContextValue['listLiveShelterRequirements'] = useCallback(
+    async shelterId => {
+      const res = await awsService.listShelterRequirements(shelterId)
+      if (!res.ok) return res
+      const mapped = res.data.map(mapLiveDtoToPlatformRequirement)
+      setLiveRequirementsState(prev => {
+        const byId = new Map(prev.items.map(item => [item.id, item]))
+        for (const item of mapped) byId.set(item.id, item)
+        return {
+          status: prev.status === 'idle' ? 'ready' : prev.status,
+          items: Array.from(byId.values()),
+          error: prev.error,
+        }
+      })
+      return { ok: true, data: mapped, message: res.message }
+    },
+    [awsService],
+  )
+
+  const recordLiveExternalDonation: PlatformContextValue['recordLiveExternalDonation'] = useCallback(
+    async payload => {
+      const res = await awsService.recordExternalDonation(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') void refreshLiveRequirements()
+        return res
+      }
+      const mappedReq = upsertLiveRequirement(res.data.requirement)
+      return { ok: true, data: { donation: res.data.donation, requirement: mappedReq }, message: res.message }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const listLiveExternalDonations = useCallback(
+    (shelterId: string) => awsService.listShelterExternalDonations(shelterId),
+    [awsService],
+  )
+
+  const issueLiveHandoverCredential: PlatformContextValue['issueLiveHandoverCredential'] = useCallback(
+    payload => awsService.issueHandoverCredential(payload),
+    [awsService],
+  )
+
+  const inspectLiveHandoverCredential: PlatformContextValue['inspectLiveHandoverCredential'] = useCallback(
+    (code, expectedRecipientId) => awsService.inspectHandoverCredential(code, expectedRecipientId),
+    [awsService],
+  )
+
+  const commitLiveVerifiedHandover: PlatformContextValue['commitLiveVerifiedHandover'] = useCallback(
+    async payload => {
+      const res = await awsService.commitVerifiedHandover(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') void refreshLiveRequirements()
+        return res
+      }
+      const mappedReq = upsertLiveRequirement(res.data.requirement)
+      if (res.data.contribution) {
+        setMyLiveContributions(prev =>
+          prev.map(item => (item.id === res.data.contribution!.id ? res.data.contribution! : item)),
+        )
+      }
+      return {
+        ok: true,
+        data: {
+          batch: res.data.batch,
+          requirement: mappedReq,
+          contribution: res.data.contribution,
+          audit: res.data.audit,
+        },
+        message: res.message,
+      }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const getLiveContributionTracking: PlatformContextValue['getLiveContributionTracking'] = useCallback(
+    async contributionId => {
+      const res = await awsService.getContributionTracking(contributionId)
+      if (!res.ok) return res
+      const mappedReq = res.data.requirement ? upsertLiveRequirement(res.data.requirement) : null
+      return {
+        ok: true,
+        data: { contribution: res.data.contribution, requirement: mappedReq },
+        message: res.message,
+      }
+    },
+    [awsService, upsertLiveRequirement],
+  )
+
+  const explainLiveSupplyMatching = useCallback(
+    (payload: ExplainSupplyMatchingPayload) => awsService.explainSupplyMatching(payload),
+    [awsService],
+  )
+
+  const commitLiveExplainableAllocation: PlatformContextValue['commitLiveExplainableAllocation'] = useCallback(
+    async payload => {
+      const res = await awsService.commitExplainableAllocation(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') void refreshLiveRequirements()
+        return res
+      }
+      const mapped = res.data.requirements.map(upsertLiveRequirement)
+      return { ok: true, data: { batches: res.data.batches, requirements: mapped }, message: res.message }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const previewLiveMidRouteReplan = useCallback(
+    (input: {
+      batchId: string
+      condition?: 'new_sealed' | 'gently_used_clean'
+      itemSize?: string
+      transportMode?: 'vehicle' | 'foot_only'
+    }) => awsService.previewMidRouteReplan(input),
+    [awsService],
+  )
+
+  const commitLiveMidRouteReplan: PlatformContextValue['commitLiveMidRouteReplan'] = useCallback(
+    async payload => {
+      const res = await awsService.commitMidRouteReplan(payload)
+      if (!res.ok) {
+        if (res.kind === 'conflict') void refreshLiveRequirements()
+        return res
+      }
+      const mapped = res.data.requirements.map(upsertLiveRequirement)
+      if (res.data.contribution) {
+        setMyLiveContributions(prev =>
+          prev.map(item => (item.id === res.data.contribution!.id ? res.data.contribution! : item)),
+        )
+      }
+      return {
+        ok: true,
+        data: { batches: res.data.batches, requirements: mapped, contribution: res.data.contribution },
+        message: res.message,
+      }
+    },
+    [awsService, refreshLiveRequirements, upsertLiveRequirement],
+  )
+
+  const getLiveOpsReliabilitySummary = useCallback(
+    (orgId?: string) => awsService.getOpsReliabilitySummary(orgId),
     [awsService],
   )
 
@@ -798,13 +1333,29 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
     })
   }, [state.commitments, commitState])
 
-  const publicRequirements = useMemo(
-    () =>
+  const publicRequirements = useMemo(() => {
+    const active =
       dataMode === 'live'
-        ? liveRequirementsState.items
-        : state.requirements.filter(r => r.status === 'active'),
-    [dataMode, liveRequirementsState.items, state.requirements],
-  )
+        ? liveRequirementsState.items.filter(r => r.status === 'active')
+        : state.requirements.filter(r => r.status === 'active')
+
+    return active.map(req => {
+      const shelter = SHELTER_SUMMARIES[req.shelterId]
+      const addressPrivacy = req.addressPrivacy ?? shelter?.addressPrivacy ?? 'public'
+      const coords =
+        addressPrivacy === 'protected'
+          ? null
+          : (req.publicCoordinates ?? shelter?.publicCoordinates ?? null)
+      const { distanceKm, distanceKind } = computeOriginDistance(origin?.coords, coords, addressPrivacy)
+      return {
+        ...req,
+        addressPrivacy,
+        publicCoordinates: coords,
+        distanceKm,
+        distanceKind,
+      }
+    })
+  }, [dataMode, liveRequirementsState.items, state.requirements, origin])
 
   const unreadNotificationCount = useMemo(
     () => state.notifications.filter(n => !n.read).length,
@@ -1091,6 +1642,9 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
         imageAlt: `${input.itemTitle.trim()} for ${shelter.name}`,
         mapPosition: { x: 52, y: 26 },
         description: input.description?.trim() || undefined,
+        unit: input.unit?.trim() || 'units',
+        directDeliveryAllowed: input.directDeliveryAllowed ?? true,
+        instructions: input.instructions?.trim() || undefined,
         status: 'active',
       }
       const notice = makeNotice(
@@ -1878,8 +2432,41 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       liveRequirementsState,
       refreshLiveRequirements,
       publishLiveRequirement,
+      myLiveContributions,
+      refreshMyLiveContributions,
+      submitLiveContribution,
+      listIncomingLiveContributions,
+      recordLiveContributionIntake,
+      listLiveOrgBatches,
+      deliverLiveBatch,
+      getLiveSlotAvailability,
+      updateLiveContribution,
+      assignLiveHubStock,
+      resolveLiveBatchDispute,
+      reviseLiveRequirementDemand,
+      rerouteLiveBatch,
+      listLiveShelterRequirements,
+      recordLiveExternalDonation,
+      listLiveExternalDonations,
+      issueLiveHandoverCredential,
+      inspectLiveHandoverCredential,
+      commitLiveVerifiedHandover,
+      getLiveContributionTracking,
+      explainLiveSupplyMatching,
+      commitLiveExplainableAllocation,
+      previewLiveMidRouteReplan,
+      commitLiveMidRouteReplan,
+      datedCachedPublicNeeds,
+      getLiveOpsReliabilitySummary,
       cloudDiscovery,
       publicRequirements,
+      origin,
+      originLookupError,
+      originLoadingGps,
+      applyManualOrigin,
+      selectPresetOrigin,
+      requestGpsOrigin,
+      clearOrigin,
       unreadNotificationCount,
       markNotificationRead,
       markAllNotificationsRead,
@@ -1915,8 +2502,41 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       liveRequirementsState,
       refreshLiveRequirements,
       publishLiveRequirement,
+      myLiveContributions,
+      refreshMyLiveContributions,
+      submitLiveContribution,
+      listIncomingLiveContributions,
+      recordLiveContributionIntake,
+      listLiveOrgBatches,
+      deliverLiveBatch,
+      getLiveSlotAvailability,
+      updateLiveContribution,
+      assignLiveHubStock,
+      resolveLiveBatchDispute,
+      reviseLiveRequirementDemand,
+      rerouteLiveBatch,
+      listLiveShelterRequirements,
+      recordLiveExternalDonation,
+      listLiveExternalDonations,
+      issueLiveHandoverCredential,
+      inspectLiveHandoverCredential,
+      commitLiveVerifiedHandover,
+      getLiveContributionTracking,
+      explainLiveSupplyMatching,
+      commitLiveExplainableAllocation,
+      previewLiveMidRouteReplan,
+      commitLiveMidRouteReplan,
+      datedCachedPublicNeeds,
+      getLiveOpsReliabilitySummary,
       cloudDiscovery,
       publicRequirements,
+      origin,
+      originLookupError,
+      originLoadingGps,
+      applyManualOrigin,
+      selectPresetOrigin,
+      requestGpsOrigin,
+      clearOrigin,
       unreadNotificationCount,
       markNotificationRead,
       markAllNotificationsRead,

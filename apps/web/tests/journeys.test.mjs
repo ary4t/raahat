@@ -9,10 +9,16 @@ import {
 } from '../src/lib/platform-invariants.ts'
 import {
   ACTIVE_RUN_ID,
+  assertDeviceFreshForMutation,
+  enqueuePendingPlatformOp,
   loadCachedSnapshot,
+  loadDatedPublicNeedsCache,
   loadPendingCommand,
+  loadPendingPlatformOps,
   purgeWorkspaceClientState,
+  reconcilePendingPlatformOps,
   saveCachedSnapshot,
+  saveDatedPublicNeedsCache,
   savePendingCommand,
   stableInputDigest,
 } from '../src/lib/workspace-storage.ts'
@@ -270,4 +276,748 @@ test('M17 typed AWS service publishes, reads safely across sessions, and never r
   assert.equal(unauthRes.ok, false)
   assert.equal(unauthRes.kind, 'unavailable')
   assert.equal(unauthRes.code, 'UNAUTHORIZED')
+})
+
+test('M18 purges account-specific onboarding profiles, donation drafts, and auth intents on sign-out while preserving preferences', () => {
+  const store = memoryStorage()
+  store.setItem('raahat-onboarding-profile-v1:user-a', JSON.stringify({ role: 'shelter', verificationStatus: 'pending_verification' }))
+  store.setItem('raahat-donation-draft-v1', JSON.stringify({ shelterId: 'shelter-basera', quantity: 5 }))
+  store.setItem('raahat-auth-intent-v1', JSON.stringify({ returnTo: '/donate?need=req-1' }))
+  store.setItem('raahat-theme', 'dark')
+
+  purgeWorkspaceClientState(store)
+  assert.equal(store.getItem('raahat-onboarding-profile-v1:user-a'), null)
+  assert.equal(store.getItem('raahat-donation-draft-v1'), null)
+  assert.equal(store.getItem('raahat-auth-intent-v1'), null)
+  assert.equal(store.getItem('raahat-theme'), 'dark')
+})
+
+test('M18 typed service submits organisation applications as pending and rejects forbidden review updates', async () => {
+  let version = 1
+  const mockTransport = {
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: 'Pending verification', requirementJson: null } },
+    async submitOrganisationApplication(input) {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Submitted',
+        membershipJson: JSON.stringify({
+          applicantSub: 'sub-1',
+          orgId: 'org-asha-1',
+          role: input.role,
+          organisationName: input.organisationName,
+          acceptedCategories: input.acceptedCategories,
+          status: 'pending',
+          approvedShelterIds: [],
+          version,
+          source: 'dynamodb',
+          updatedAt: '2026-12-19T16:00:00.000Z',
+        }),
+      }
+    },
+    async reviewOrganisationApplication() {
+      return { ok: false, code: 'FORBIDDEN', message: 'Only authorised reviewers may approve.', membershipJson: null }
+    },
+  }
+
+  const svc = createAwsPlatformService(() => mockTransport)
+  const submitted = await svc.submitOrganisationApplication({
+    operationId: 'm18-svc-submit-000001',
+    role: 'shelter',
+    organisationName: 'Asha Night Shelter',
+    serviceArea: 'Karol Bagh',
+    acceptedCategories: ['Blankets'],
+    representativeName: 'Meera Devi',
+    representativeTitle: 'Lead',
+    verificationDocumentName: 'reg.pdf',
+  })
+  assert.equal(submitted.ok, true)
+  assert.equal(submitted.data.status, 'pending')
+
+  const forbiddenReview = await svc.reviewOrganisationApplication({
+    operationId: 'm18-svc-rev-00000001',
+    applicantSub: 'sub-1',
+    decision: 'approved',
+    expectedVersion: 1,
+  })
+  assert.equal(forbiddenReview.ok, false)
+  assert.equal(forbiddenReview.kind, 'forbidden')
+})
+
+test('M19 typed AWS service commits live pledge, records intake 8/10 releasing shortfall once, and delivers 8', async () => {
+  let reqState = {
+    id: 'req-50',
+    shelterId: 'shelter-basera',
+    shelterName: 'Basera Night Shelter',
+    area: 'Kashmere Gate',
+    category: 'Blankets',
+    itemTitle: 'Thermal blankets',
+    conditionAccepted: 'New or clean',
+    requested: 50,
+    received: 0,
+    promised: 0,
+    reserved: 0,
+    inTransit: 0,
+    remainingOpen: 50,
+    urgency: 'critical',
+    deadlineLabel: 'Tonight',
+    verified: true,
+    verificationStatus: 'verified',
+    status: 'active',
+    version: 1,
+    updatedAt: '2026-12-19T16:30:00.000Z',
+  }
+
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: JSON.stringify([reqState]) } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async submitLiveContribution(input) {
+      if (input.expectedReqVersion !== reqState.version || input.quantity > reqState.remainingOpen) {
+        return { ok: false, code: 'CONFLICT', message: 'Insufficient open capacity', contributionJson: null, requirementJson: null }
+      }
+      reqState = {
+        ...reqState,
+        promised: reqState.promised + input.quantity,
+        remainingOpen: reqState.remainingOpen - input.quantity,
+        version: reqState.version + 1,
+      }
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Confirmed',
+        contributionJson: JSON.stringify({
+          id: 'cmt-10',
+          referenceNumber: 'RHT-100001',
+          donorName: 'Donor',
+          requirementId: reqState.id,
+          shelterId: reqState.shelterId,
+          shelterName: reqState.shelterName,
+          intendedDestinationId: input.destinationId,
+          intendedDestinationName: 'Saanjh Relief Hub',
+          intendedDestinationArea: 'Connaught Place',
+          directions: 'Gate 2 Courtyard',
+          method: input.method,
+          category: 'Blankets',
+          itemTitle: reqState.itemTitle,
+          condition: input.condition,
+          promisedQuantity: input.quantity,
+          acceptedQuantity: 0,
+          rejectedQuantity: 0,
+          shortfallReleased: 0,
+          batchId: null,
+          slotDate: input.slotDate,
+          slotTime: input.slotTime,
+          status: 'promised',
+          timeline: [],
+          version: 1,
+          createdAt: '2026-12-19T16:30:00.000Z',
+          updatedAt: '2026-12-19T16:30:00.000Z',
+        }),
+        requirementJson: JSON.stringify(reqState),
+      }
+    },
+    async recordContributionIntake(input) {
+      reqState = {
+        ...reqState,
+        promised: 0,
+        reserved: input.acceptedQuantity,
+        remainingOpen: 50 - input.acceptedQuantity,
+        version: reqState.version + 1,
+      }
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Checked in',
+        batchJson: JSON.stringify({
+          id: 'lot-10',
+          orgId: 'ngo-saanjh',
+          contributionId: input.contributionId,
+          referenceNumber: 'RHT-100001',
+          requirementId: reqState.id,
+          shelterId: reqState.shelterId,
+          shelterName: reqState.shelterName,
+          category: 'Blankets',
+          itemTitle: reqState.itemTitle,
+          quantity: input.acceptedQuantity,
+          deliveredQuantity: 0,
+          status: 'allocated',
+          version: 1,
+          createdAt: '2026-12-19T16:35:00.000Z',
+          updatedAt: '2026-12-19T16:35:00.000Z',
+        }),
+        requirementJson: JSON.stringify(reqState),
+        contributionJson: JSON.stringify({ id: input.contributionId, status: 'received_by_ngo', acceptedQuantity: input.acceptedQuantity, shortfallReleased: 2, batchId: 'lot-10', version: 2 }),
+      }
+    },
+    async deliverAllocatedBatch(input) {
+      reqState = {
+        ...reqState,
+        reserved: 0,
+        received: input.deliveredQuantity ?? 8,
+        remainingOpen: 50 - (input.deliveredQuantity ?? 8),
+        version: reqState.version + 1,
+      }
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Delivered',
+        batchJson: JSON.stringify({ id: input.batchId, status: 'delivered', deliveredQuantity: input.deliveredQuantity ?? 8, version: 2 }),
+        requirementJson: JSON.stringify(reqState),
+        contributionJson: JSON.stringify({ id: 'cmt-10', status: 'received', version: 3 }),
+      }
+    },
+  }))
+
+  const pledged = await svc.submitLiveContribution({
+    operationId: 'm19-web-pledge-000001',
+    requirementId: 'req-50',
+    expectedReqVersion: 1,
+    method: 'ngo',
+    destinationId: 'ngo-saanjh',
+    condition: 'new_sealed',
+    quantity: 10,
+    slotDate: '2026-12-20',
+    slotTime: 'Morning',
+  })
+  assert.equal(pledged.ok, true)
+  assert.equal(pledged.data.requirement.remainingOpen, 40)
+  assert.equal(pledged.data.requirement.received, 0)
+
+  const intaken = await svc.recordContributionIntake({
+    operationId: 'm19-web-intake-000001',
+    contributionId: 'cmt-10',
+    expectedVersion: 1,
+    acceptedQuantity: 8,
+    shortfallReason: '2 damp blankets',
+  })
+  assert.equal(intaken.ok, true)
+  assert.equal(intaken.data.requirement.remainingOpen, 42)
+  assert.equal(intaken.data.requirement.reserved, 8)
+  assert.equal(intaken.data.requirement.received, 0)
+
+  const delivered = await svc.deliverAllocatedBatch({
+    operationId: 'm19-web-deliv-0000001',
+    batchId: 'lot-10',
+    expectedVersion: 1,
+    action: 'confirm_delivery',
+    deliveredQuantity: 8,
+  })
+  assert.equal(delivered.ok, true)
+  assert.equal(delivered.data.requirement.remainingOpen, 42)
+  assert.equal(delivered.data.requirement.received, 8)
+})
+
+test('M25 typed service reads live Asia/Kolkata schedule and cancels/reschedules promised contributions', async () => {
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async getSlotAvailability(destinationId) {
+      return {
+        ok: true,
+        code: 'OK',
+        message: '',
+        scheduleJson: JSON.stringify({
+          timeZone: 'Asia/Kolkata',
+          nowDateIso: '2026-12-20',
+          nowMinutes: 903,
+          days: [{
+            dateIso: '2026-12-20',
+            label: 'Today (20 Dec)',
+            closed: false,
+            slots: [
+              { dateIso: '2026-12-20', slotId: 'morning', label: 'Morning · 10:00 AM – 1:00 PM', available: false, reason: 'past_cutoff', booked: 1, maxCapacity: 6, remainingCapacity: 0 },
+              { dateIso: '2026-12-20', slotId: 'afternoon', label: 'Afternoon · 2:00 PM – 5:00 PM', available: true, booked: 1, maxCapacity: 6, remainingCapacity: 5 },
+            ],
+          }],
+          earliestFeasible: { dateIso: '2026-12-20', dateLabel: 'Today (20 Dec)', slotId: 'afternoon', slotLabel: 'Afternoon · 2:00 PM – 5:00 PM' },
+        }),
+      }
+    },
+    async updateLiveContribution(input) {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Updated',
+        contributionJson: JSON.stringify({ id: input.contributionId, status: 'cancelled', version: input.expectedVersion + 1 }),
+        requirementJson: JSON.stringify({ id: 'req-50', shelterId: 'shelter-basera', shelterName: 'Basera', area: 'Kashmere Gate', category: 'Blankets', itemTitle: 'Blankets', conditionAccepted: 'Clean', requested: 50, received: 0, promised: 0, reserved: 0, inTransit: 0, remainingOpen: 50, urgency: 'critical', deadlineLabel: 'Tonight', verified: true, verificationStatus: 'verified', status: 'active', version: 2, updatedAt: '2026-12-20T10:00:00.000Z' }),
+      }
+    },
+  }))
+
+  const sched = await svc.getSlotAvailability('ngo-saanjh', 4)
+  assert.equal(sched.ok, true)
+  assert.equal(sched.data.timeZone, 'Asia/Kolkata')
+  assert.equal(sched.data.days[0].slots[0].available, false)
+  assert.equal(sched.data.earliestFeasible?.slotId, 'afternoon')
+
+  const cancelled = await svc.updateLiveContribution({
+    operationId: 'm25-web-cancel-00001',
+    contributionId: 'cmt-10',
+    expectedVersion: 1,
+    action: 'cancel',
+  })
+  assert.equal(cancelled.ok, true)
+  assert.equal(cancelled.data.contribution.status, 'cancelled')
+  assert.equal(cancelled.data.requirement?.remainingOpen, 50)
+})
+
+test('M26 typed service executes hub assignment, dispute resolution, demand revision, and batch rerouting', async () => {
+  const mkReq = (overrides = {}) => ({
+    id: 'req-50',
+    shelterId: 'shelter-basera',
+    shelterName: 'Basera',
+    area: 'Kashmere Gate',
+    category: 'Blankets',
+    itemTitle: 'Blankets',
+    conditionAccepted: 'Clean',
+    requested: 50,
+    received: 8,
+    promised: 0,
+    reserved: 15,
+    inTransit: 0,
+    disputed: 0,
+    surplus: 0,
+    remainingOpen: 27,
+    urgency: 'critical',
+    deadlineLabel: 'Tonight',
+    verified: true,
+    verificationStatus: 'verified',
+    status: 'active',
+    version: 3,
+    updatedAt: '2026-12-20T10:00:00.000Z',
+    ...overrides,
+  })
+  const mkBatch = (overrides = {}) => ({
+    id: 'lot-15',
+    orgId: 'ngo-saanjh',
+    contributionId: null,
+    requirementId: 'req-50',
+    shelterId: 'shelter-basera',
+    shelterName: 'Basera',
+    referenceNumber: 'HUB-15',
+    itemTitle: 'Blankets',
+    category: 'Blankets',
+    quantity: 15,
+    disputedQuantity: 0,
+    status: 'allocated',
+    version: 1,
+    updatedAt: '2026-12-20T10:00:00.000Z',
+    ...overrides,
+  })
+
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async assignHubStockToRequirement() {
+      return { ok: true, code: 'OK', message: 'Assigned', batchJson: JSON.stringify(mkBatch()), requirementJson: JSON.stringify(mkReq()) }
+    },
+    async resolveBatchDispute() {
+      return { ok: true, code: 'OK', message: 'Resolved', batchJson: JSON.stringify(mkBatch({ status: 'delivered', quantity: 12 })), requirementJson: JSON.stringify(mkReq({ received: 20, reserved: 0, remainingOpen: 30 })), contributionJson: null }
+    },
+    async reviseRequirementDemand(input) {
+      return { ok: true, code: 'OK', message: 'Revised', requirementJson: JSON.stringify(mkReq({ requested: input.requested ?? 50, remainingOpen: 0, surplus: 10 })) }
+    },
+    async rerouteBatchToRequirement(input) {
+      return { ok: true, code: 'OK', message: 'Rerouted', batchJson: JSON.stringify(mkBatch({ requirementId: input.targetRequirementId })), requirementJson: JSON.stringify(mkReq({ id: input.targetRequirementId, shelterId: 'shelter-umeed', remainingOpen: 15 })) }
+    },
+  }))
+
+  const assigned = await svc.assignHubStockToRequirement({
+    operationId: 'm26-web-assign-001',
+    orgId: 'ngo-saanjh',
+    requirementId: 'req-50',
+    expectedReqVersion: 2,
+    quantity: 15,
+  })
+  assert.equal(assigned.ok, true)
+  assert.equal(assigned.data.requirement.remainingOpen, 27)
+
+  const resolved = await svc.resolveBatchDispute({
+    operationId: 'm26-web-resolve-01',
+    batchId: 'lot-15',
+    expectedVersion: 1,
+    resolution: 'release_coverage',
+  })
+  assert.equal(resolved.ok, true)
+  assert.equal(resolved.data.requirement.remainingOpen, 30)
+
+  const revised = await svc.reviseRequirementDemand({
+    operationId: 'm26-web-revise-001',
+    requirementId: 'req-50',
+    expectedVersion: 3,
+    requested: 20,
+  })
+  assert.equal(revised.ok, true)
+  assert.equal(revised.data.surplus, 10)
+
+  const rerouted = await svc.rerouteBatchToRequirement({
+    operationId: 'm26-web-reroute-01',
+    batchId: 'lot-15',
+    expectedBatchVersion: 1,
+    targetRequirementId: 'req-umeed',
+    expectedTargetVersion: 1,
+  })
+  assert.equal(rerouted.ok, true)
+  assert.equal(rerouted.data.batch.requirementId, 'req-umeed')
+})
+
+test('M27 typed service manages guided shelter requirements, external donations, and shelter refresh history', async () => {
+  const mkReq = (overrides = {}) => ({
+    id: 'req-basera-27',
+    shelterId: 'shelter-basera',
+    shelterName: 'Basera Night Shelter',
+    area: 'Kashmere Gate',
+    category: 'Blankets',
+    itemTitle: 'Quilted blankets',
+    conditionAccepted: 'Clean',
+    requested: 30,
+    received: 6,
+    promised: 0,
+    reserved: 0,
+    inTransit: 0,
+    disputed: 0,
+    surplus: 0,
+    remainingOpen: 24,
+    urgency: 'urgent',
+    deadlineLabel: 'Friday',
+    unit: 'blankets',
+    directDeliveryAllowed: true,
+    instructions: 'Gate 1 desk',
+    verified: true,
+    verificationStatus: 'verified',
+    status: 'active',
+    version: 2,
+    updatedAt: '2026-12-20T12:00:00.000Z',
+    ...overrides,
+  })
+
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async listShelterRequirements() {
+      return { ok: true, code: 'OK', message: '', itemsJson: JSON.stringify([mkReq({ status: 'closed', received: 14, requested: 14, remainingOpen: 0 })]) }
+    },
+    async recordExternalDonation(input) {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Recorded',
+        donationJson: JSON.stringify({
+          id: 'ext-1',
+          shelterId: 'shelter-basera',
+          requirementId: input.requirementId,
+          itemTitle: 'Quilted blankets',
+          unit: 'blankets',
+          sourceLabel: input.sourceLabel,
+          quantity: input.quantity,
+          recordedAt: '2026-12-20T12:30:00.000Z',
+        }),
+        requirementJson: JSON.stringify(mkReq({ received: 14, remainingOpen: 16, version: 3 })),
+      }
+    },
+    async listShelterExternalDonations() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: '',
+        itemsJson: JSON.stringify([{
+          id: 'ext-1',
+          shelterId: 'shelter-basera',
+          requirementId: 'req-basera-27',
+          itemTitle: 'Quilted blankets',
+          unit: 'blankets',
+          sourceLabel: 'Neighbourhood temple drive',
+          quantity: 8,
+          recordedAt: '2026-12-20T12:30:00.000Z',
+        }]),
+      }
+    },
+  }))
+
+  const ext = await svc.recordExternalDonation({
+    operationId: 'm27-web-ext-000001',
+    requirementId: 'req-basera-27',
+    expectedVersion: 2,
+    sourceLabel: 'Neighbourhood temple drive',
+    quantity: 8,
+  })
+  assert.equal(ext.ok, true)
+  assert.equal(ext.data.requirement.received, 14)
+
+  const shelterReqs = await svc.listShelterRequirements('shelter-basera')
+  assert.equal(shelterReqs.ok, true)
+  assert.equal(shelterReqs.data[0].status, 'closed')
+  assert.equal(shelterReqs.data[0].unit, 'blankets')
+
+  const logs = await svc.listShelterExternalDonations('shelter-basera')
+  assert.equal(logs.ok, true)
+  assert.equal(logs.data[0].sourceLabel, 'Neighbourhood temple drive')
+})
+
+test('M30 typed service issues, inspects read-only, verifies handovers, and fetches authorised tracking acknowledgement', async () => {
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async issueHandoverCredential() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Issued',
+        handoverCode: 'HND-A1B2C3D4',
+        expiresAtIso: '2026-12-20T18:00:00.000Z',
+        operationKind: 'ngo_intake',
+        recipientName: 'Saanjh Relief Hub',
+      }
+    },
+    async inspectHandoverCredential() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Read-only preview ready',
+        operationKind: 'ngo_intake',
+        targetKind: 'contribution',
+        targetId: 'cmt-30',
+        referenceNumber: 'RHT-M30',
+        expectedItem: 'Thermal blankets',
+        expectedQuantity: 10,
+        sendingParty: 'Ananya',
+        recipient: 'Saanjh Relief Hub',
+        intendedRecipientId: 'ngo-saanjh',
+        expiresAtIso: '2026-12-20T18:00:00.000Z',
+      }
+    },
+    async commitVerifiedHandover() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Verified handover committed.',
+        batchJson: JSON.stringify({ id: 'lot-30', orgId: 'ngo-saanjh', quantity: 8, status: 'allocated', version: 1 }),
+        requirementJson: JSON.stringify({ id: 'req-30', shelterId: 'shelter-basera', shelterName: 'Basera', area: 'North Delhi', category: 'Blankets', itemTitle: 'Thermal blankets', conditionAccepted: 'Clean', requested: 50, received: 0, promised: 0, reserved: 8, inTransit: 0, remainingOpen: 42, urgency: 'critical', deadlineLabel: 'Tonight', verified: true, verificationStatus: 'verified', status: 'active', version: 2, updatedAt: '2026-12-20T15:00:00.000Z' }),
+        contributionJson: JSON.stringify({ id: 'cmt-30', referenceNumber: 'RHT-M30', status: 'received_by_ngo', acceptedQuantity: 8, timeline: [], version: 2 }),
+        auditJson: JSON.stringify({ id: 'ha-1', verificationMode: 'credential', acceptedQuantity: 8 }),
+      }
+    },
+    async getContributionTracking(id) {
+      return {
+        ok: true,
+        code: 'OK',
+        message: '',
+        contributionJson: JSON.stringify({
+          id,
+          referenceNumber: 'RHT-M30',
+          status: 'received',
+          acceptedQuantity: 8,
+          finalAcknowledgement: {
+            acceptedQuantity: 8,
+            organisationName: 'Basera Night Shelter',
+            completedAt: '2026-12-20T16:30:00.000Z',
+            referenceNumber: 'RHT-M30',
+            routeSummary: 'Pooled stock allocated via Saanjh Relief Hub',
+          },
+          timeline: [],
+          version: 3,
+        }),
+        requirementJson: null,
+      }
+    },
+  }))
+
+  const issued = await svc.issueHandoverCredential({ targetKind: 'contribution', targetId: 'cmt-30' })
+  assert.equal(issued.ok, true)
+  assert.equal(issued.data.handoverCode, 'HND-A1B2C3D4')
+
+  const inspected = await svc.inspectHandoverCredential('HND-A1B2C3D4', 'ngo-saanjh')
+  assert.equal(inspected.ok, true)
+  assert.equal(inspected.data.expectedQuantity, 10)
+
+  const committed = await svc.commitVerifiedHandover({
+    operationId: 'm30-web-verify-0001',
+    targetKind: 'contribution',
+    targetId: 'cmt-30',
+    expectedVersion: 1,
+    verificationMode: 'credential',
+    handoverCode: 'HND-A1B2C3D4',
+    expectedRecipientId: 'ngo-saanjh',
+    acceptedQuantity: 8,
+  })
+  assert.equal(committed.ok, true)
+  assert.equal(committed.data.requirement.remainingOpen, 42)
+
+  const tracking = await svc.getContributionTracking('cmt-30')
+  assert.equal(tracking.ok, true)
+  assert.equal(tracking.data.contribution.finalAcknowledgement?.acceptedQuantity, 8)
+})
+
+test('M33 typed service computes rules-based matches, commits approved allocations, and handles mid-route replanning', async () => {
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async explainSupplyMatching() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'With 50 available: assign 20 to Basera, 15 to Umeed, leaving 15 available.',
+        planJson: JSON.stringify({
+          method: 'rules_based_ranking',
+          methodologyLabel: 'Rules-based ranking',
+          weights: {},
+          tieBreakerOrder: [],
+          availableUnits: 50,
+          totalRecommended: 35,
+          unallocatedRemaining: 15,
+          recommendations: [
+            { requirementId: 'req-b', expectedVersion: 1, shelterId: 'shelter-basera', shelterName: 'Basera', itemTitle: 'Blankets', urgency: 'critical', openBefore: 20, recommendedQuantity: 20, openAfter: 0, distanceKm: 2.1, distanceKnown: true, distanceLabel: '2.1 km away', scoreBreakdown: { severityPoints: 40, unmetProportionPoints: 25, deadlinePoints: 15, distanceAdjustment: -3.15, historicalGapPoints: 0, feasibilityPoints: 10, totalScore: 86.85 }, plainReason: 'Top match' },
+          ],
+          excludedCandidates: [],
+          summarySentence: 'With 50 available: assign 20 to Basera, leaving 30 available.',
+        }),
+      }
+    },
+    async commitExplainableAllocation() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Committed 1 allocation',
+        batchesJson: JSON.stringify([{ id: 'lot-m33-1', quantity: 20, status: 'allocated', version: 1 }]),
+        requirementsJson: JSON.stringify([{ id: 'req-b', shelterId: 'shelter-basera', shelterName: 'Basera', area: 'North', category: 'Blankets', itemTitle: 'Blankets', conditionAccepted: 'Clean', requested: 20, received: 0, promised: 0, reserved: 20, inTransit: 0, remainingOpen: 0, urgency: 'critical', deadlineLabel: 'Tonight', verified: true, verificationStatus: 'verified', status: 'active', version: 2, updatedAt: '2026-12-20T12:00:00.000Z' }]),
+        contributionJson: null,
+      }
+    },
+    async previewMidRouteReplan() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Ready',
+        previewJson: JSON.stringify({
+          method: 'rules_based_ranking',
+          batchId: 'lot-20',
+          batchVersion: 2,
+          totalInTransitUnits: 20,
+          sourceRequirementId: 'req-A',
+          sourceExpectedVersion: 2,
+          sourceShelterId: 'A',
+          sourceShelterName: 'Shelter A',
+          oldPlan: [{ shelterId: 'A', shelterName: 'Shelter A', quantity: 20 }],
+          retainedAtSource: 5,
+          surplusUnits: 15,
+          reroutedLegs: [{ requirementId: 'req-B', expectedVersion: 1, shelterId: 'B', shelterName: 'Shelter B', quantity: 15, openBefore: 18, openAfter: 3, additionalDistanceKm: 2.8, distanceLabel: '2.8 km away', plainReason: 'Compatible match' }],
+          unabsorbedUnits: 0,
+          feasible: true,
+          additionalTravelKm: 2.8,
+          declineOutcome: 'Declining preserves all 20 units.',
+          excludedCandidates: [],
+        }),
+      }
+    },
+    async commitMidRouteReplan() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Split committed',
+        batchesJson: JSON.stringify([{ id: 'lot-20-keep', quantity: 5 }, { id: 'lot-20-split-1', quantity: 15 }]),
+        requirementsJson: JSON.stringify([{ id: 'req-B', shelterId: 'B', shelterName: 'Shelter B', area: 'East', category: 'Clothing', itemTitle: 'Coats', conditionAccepted: 'Clean', requested: 18, received: 0, promised: 0, reserved: 0, inTransit: 15, remainingOpen: 3, urgency: 'urgent', deadlineLabel: 'Tonight', verified: true, verificationStatus: 'verified', status: 'active', version: 2, updatedAt: '2026-12-20T13:00:00.000Z' }]),
+        contributionJson: null,
+      }
+    },
+  }))
+
+  const explained = await svc.explainSupplyMatching({ orgId: 'ngo-saanjh', category: 'Blankets', availableUnits: 50 })
+  assert.equal(explained.ok, true)
+  assert.equal(explained.data.method, 'rules_based_ranking')
+
+  const committed = await svc.commitExplainableAllocation({
+    orgId: 'ngo-saanjh',
+    allocations: [{ requirementId: 'req-b', expectedVersion: 1, quantity: 20 }],
+  })
+  assert.equal(committed.ok, true)
+  assert.equal(committed.data.batches[0].quantity, 20)
+
+  const preview = await svc.previewMidRouteReplan({ batchId: 'lot-20' })
+  assert.equal(preview.ok, true)
+  assert.equal(preview.data.retainedAtSource, 5)
+  assert.equal(preview.data.reroutedLegs[0].openAfter, 3)
+
+  const splitCommit = await svc.commitMidRouteReplan({
+    batchId: 'lot-20',
+    expectedBatchVersion: 2,
+    sourceRequirementId: 'req-A',
+    expectedSourceVersion: 2,
+    allocations: [{ requirementId: 'req-B', expectedVersion: 1, quantity: 15 }],
+  })
+  assert.equal(splitCommit.ok, true)
+  assert.equal(splitCommit.data.requirements[0].remainingOpen, 3)
+})
+
+test('M34 caches dated read-only public needs, blocks stale writes, reconciles queued ops by operationId, and reads ops summary', async () => {
+  const backing = new Map()
+  const storage = {
+    get length() { return backing.size },
+    key(index) { return Array.from(backing.keys())[index] ?? null },
+    getItem(k) { return backing.get(k) ?? null },
+    setItem(k, v) { backing.set(k, v) },
+    removeItem(k) { backing.delete(k) },
+  }
+
+  saveDatedPublicNeedsCache([{ id: 'req-1', itemTitle: 'Blankets' }], '2026-12-20T10:00:00.000Z', storage)
+  const cached = loadDatedPublicNeedsCache(storage)
+  assert.equal(cached?.cachedAtIso, '2026-12-20T10:00:00.000Z')
+  assert.equal(cached?.items.length, 1)
+
+  // Offline write rejected and saved with durable operationId
+  const offlineCheck = assertDeviceFreshForMutation({ isOnline: false, expectedVersion: 1, latestKnownVersion: 1 })
+  assert.equal(offlineCheck.ok, false)
+  assert.equal(offlineCheck.code, 'OFFLINE_QUEUED_NEEDED')
+
+  enqueuePendingPlatformOp({
+    userId: 'user-m34',
+    operationId: 'm34-offline-retry-1',
+    kind: 'submit_contribution',
+    targetId: 'req-1',
+    expectedVersion: 1,
+    payloadJson: JSON.stringify({ quantity: 5 }),
+    createdAtIso: '2026-12-20T10:05:00.000Z',
+  }, storage)
+  assert.equal(loadPendingPlatformOps('user-m34', storage).length, 1)
+
+  // Reconnect with stale version 1 vs server version 2 blocks stale write until refreshed
+  const staleCheck = assertDeviceFreshForMutation({ isOnline: true, expectedVersion: 1, latestKnownVersion: 2 })
+  assert.equal(staleCheck.ok, false)
+  assert.equal(staleCheck.code, 'STALE_DEVICE_STATE')
+
+  // Fresh device reconciles queued operation using original operationId
+  const replayedIds = []
+  const reconciled = await reconcilePendingPlatformOps('user-m34', async op => {
+    replayedIds.push(op.operationId)
+    return { ok: true }
+  }, storage)
+  assert.deepEqual(replayedIds, ['m34-offline-retry-1'])
+  assert.equal(reconciled.replayed, 1)
+  assert.equal(reconciled.cleared, 1)
+  assert.equal(reconciled.remaining, 0)
+
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async getOpsReliabilitySummary(orgId) {
+      return {
+        ok: true,
+        code: 'OK',
+        message: '',
+        summaryJson: JSON.stringify({
+          orgId: orgId ?? 'ngo-saanjh',
+          overdueAppointments: 1,
+          overdueRefs: [],
+          expiryQueueDepth: 3,
+          unresolvedDeliveries: 2,
+          disputedBatches: 0,
+          checkedAtIso: '2026-12-20T10:10:00.000Z',
+        }),
+      }
+    },
+  }))
+  const summaryRes = await svc.getOpsReliabilitySummary('ngo-saanjh')
+  assert.equal(summaryRes.ok, true)
+  assert.equal(summaryRes.data.overdueAppointments, 1)
+  assert.equal(summaryRes.data.unresolvedDeliveries, 2)
 })

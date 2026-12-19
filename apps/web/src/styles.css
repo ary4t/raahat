@@ -44,7 +44,7 @@
     color: var(--ink-primary);
   }
 
-  :is(a, button, input, select, [tabindex]):focus-visible {
+  :is(a, button, input, select, textarea, [tabindex]):focus-visible {
     outline: 2px solid var(--primary);
     outline-offset: 2px;
   }
@@ -260,6 +260,13 @@
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
   .shimmer-pill,
   .btn-sheen::after {

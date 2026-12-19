@@ -1,6 +1,21 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { RESERVATION_TTL_MS, applyAction, computeClaimExpiry, counts, initialState, isReservationExpired } from '../src/workflow.ts'
+import {
+  RESERVATION_TTL_MS,
+  applyAction,
+  buildCoordinatorAllocationPlan,
+  buildMidRouteReplanPreview,
+  computeClaimExpiry,
+  computeDemandAccounting,
+  computeDonorAppointmentDeadline,
+  computeVolunteerPickupDeadline,
+  counts,
+  evaluateDestinationSchedule,
+  initialState,
+  isDeadlineExpired,
+  isReservationExpired,
+  validateSelectedSlot,
+} from '../src/workflow.ts'
 
 const at = '2026-12-17T14:30:00Z'
 const fixtureAction = (type, quantity = 20, item = 'BLANKET') => ({ type, quantity, item })
@@ -116,4 +131,270 @@ test('reservation expiry helpers enforce a strict configurable hold window (defa
   assert.equal(isReservationExpired(expiresAt, '2026-12-17T15:14:59.999Z'), false)
   assert.equal(isReservationExpired(expiresAt, '2026-12-17T15:15:00.000Z'), true)
   assert.equal(isReservationExpired(undefined, '2026-12-17T15:15:00.000Z'), false)
+})
+
+test('M25 enforces Asia/Kolkata 3:03 PM slot cutoff, midnight rollover, closed Sunday, and capacity alternatives even under UTC clock', () => {
+  // 09:33 UTC == 3:03 PM IST (15:03 Asia/Kolkata) on Sunday 20 Dec 2026
+  const at303PmIst = '2026-12-20T09:33:00.000Z'
+  const saanjh = evaluateDestinationSchedule({ destinationId: 'ngo-saanjh', nowIso: at303PmIst, dayCount: 4 })
+  assert.equal(saanjh.timeZone, 'Asia/Kolkata')
+  assert.equal(saanjh.nowDateIso, '2026-12-20')
+
+  const todayMorning = saanjh.days[0].slots.find(s => s.slotId === 'morning')
+  const todayAfternoon = saanjh.days[0].slots.find(s => s.slotId === 'afternoon')
+  assert.equal(todayMorning?.available, false)
+  assert.equal(todayMorning?.reason, 'past_cutoff')
+  assert.equal(todayAfternoon?.available, true)
+  assert.equal(saanjh.earliestFeasible?.dateIso, '2026-12-20')
+  assert.equal(saanjh.earliestFeasible?.slotId, 'afternoon')
+
+  // Validate rejecting a stale 10 AM - 1 PM booking at 3:03 PM IST
+  const staleCheck = validateSelectedSlot({
+    destinationId: 'ngo-saanjh',
+    slotDate: '2026-12-20',
+    slotTime: 'Morning · 10:00 AM – 1:00 PM',
+    nowIso: at303PmIst,
+  })
+  assert.equal(staleCheck.ok, false)
+  assert.equal(staleCheck.code, 'CONFLICT')
+  assert.equal(staleCheck.alternative?.slotId, 'afternoon')
+
+  // Midnight boundary: 18:35 UTC on Dec 20 == 00:05 AM IST on Dec 21
+  const atIstMidnight = '2026-12-20T18:35:00.000Z'
+  const midnightSched = evaluateDestinationSchedule({ destinationId: 'ngo-saanjh', nowIso: atIstMidnight, dayCount: 2 })
+  assert.equal(midnightSched.nowDateIso, '2026-12-21')
+  assert.equal(midnightSched.days[0].dateIso, '2026-12-21')
+
+  // Closed day (ngo-asha-kiran is closed on Sunday 2026-12-20) -> earliest skips to Monday 2026-12-21
+  const closedSun = evaluateDestinationSchedule({ destinationId: 'ngo-asha-kiran', nowIso: at303PmIst, dayCount: 3 })
+  assert.equal(closedSun.days[0].closed, true)
+  assert.equal(closedSun.earliestFeasible?.dateIso, '2026-12-21')
+
+  // Full slot capacity rejects booking & returns earliest alternative
+  const fullCheck = validateSelectedSlot({
+    destinationId: 'ngo-saanjh',
+    slotDate: '2026-12-20',
+    slotTime: 'Afternoon · 2:00 PM – 5:00 PM',
+    nowIso: at303PmIst,
+    bookedBySlotKey: { '2026-12-20#afternoon': 6 },
+  })
+  assert.equal(fullCheck.ok, false)
+  assert.equal(fullCheck.code, 'CONFLICT')
+  assert.equal(fullCheck.alternative?.slotId, 'evening')
+})
+
+test('M26 demand accounting verifies single-counting sequence, disputed hold, surplus, and IST cutoffs', () => {
+  const seq = [
+    { requested: 50, received: 0, promised: 0, reserved: 0, inTransit: 0 },
+    { requested: 50, received: 0, promised: 10, reserved: 0, inTransit: 0 },
+    { requested: 50, received: 0, promised: 30, reserved: 0, inTransit: 0 },
+    { requested: 50, received: 8, promised: 20, reserved: 0, inTransit: 0 },
+    { requested: 50, received: 8, promised: 0, reserved: 0, inTransit: 0 },
+    { requested: 50, received: 8, promised: 0, reserved: 15, inTransit: 0 },
+    { requested: 50, received: 8, promised: 0, reserved: 0, inTransit: 15 },
+    { requested: 50, received: 23, promised: 0, reserved: 0, inTransit: 0 },
+  ].map(computeDemandAccounting)
+
+  assert.deepEqual(
+    seq.map(s => [s.summaryTuple.received, s.summaryTuple.incoming, s.summaryTuple.open]),
+    [
+      [0, 0, 50],
+      [0, 10, 40],
+      [0, 30, 20],
+      [8, 20, 22],
+      [8, 0, 42],
+      [8, 15, 27],
+      [8, 15, 27],
+      [23, 0, 27],
+    ],
+  )
+
+  const disputed = computeDemandAccounting({ requested: 50, received: 20, promised: 0, reserved: 0, inTransit: 0, disputed: 3 })
+  assert.equal(disputed.disputedCoverage, 3)
+  assert.equal(disputed.openContributionCapacity, 27)
+  const released = computeDemandAccounting({ requested: 50, received: 20, promised: 0, reserved: 0, inTransit: 0, disputed: 0 })
+  assert.equal(released.openContributionCapacity, 30)
+
+  const demandCut = computeDemandAccounting({ requested: 25, received: 8, promised: 10, reserved: 15, inTransit: 0, disputed: 0 })
+  assert.equal(demandCut.openContributionCapacity, 0)
+  assert.equal(demandCut.surplusCoverage, 8)
+
+  // Evening slot ends at 20:00 IST + 60 min grace = 21:00 IST = 15:30:00Z
+  const deadline = computeDonorAppointmentDeadline('2026-12-20', 20 * 60)
+  assert.equal(deadline, '2026-12-20T15:30:00.000Z')
+  assert.equal(isDeadlineExpired(deadline, '2026-12-20T15:29:59.000Z'), false)
+  assert.equal(isDeadlineExpired(deadline, '2026-12-20T15:30:00.000Z'), true)
+
+  const volDeadline = computeVolunteerPickupDeadline('2026-12-20T10:00:00.000Z')
+  assert.deepEqual(volDeadline, {
+    holdExpiresAt: '2026-12-20T10:45:00.000Z',
+    graceExpiresAt: '2026-12-20T11:00:00.000Z',
+  })
+})
+
+test('M33 rules-based supply matching excludes incompatible candidates, leaves remainder, handles missing distances, and computes mid-route splits', () => {
+  const plan = buildCoordinatorAllocationPlan(
+    {
+      availableUnits: 50,
+      category: 'Blankets',
+      condition: 'gently_used_clean',
+      earliestArrivalHours: 4,
+    },
+    [
+      {
+        requirementId: 'req-basera',
+        version: 1,
+        shelterId: 'shelter-basera',
+        shelterName: 'Basera Night Shelter',
+        category: 'Blankets',
+        itemTitle: 'Heavy blankets',
+        conditionAccepted: 'Clean gently used',
+        requested: 20,
+        received: 0,
+        promised: 0,
+        reserved: 0,
+        inTransit: 0,
+        urgency: 'critical',
+        status: 'active',
+        distanceKm: 2.1,
+      },
+      {
+        requirementId: 'req-umeed',
+        version: 1,
+        shelterId: 'shelter-umeed',
+        shelterName: 'Umeed Family Transit Home',
+        category: 'Blankets',
+        itemTitle: 'Warm blankets',
+        conditionAccepted: 'Clean',
+        requested: 15,
+        received: 0,
+        promised: 0,
+        reserved: 0,
+        inTransit: 0,
+        urgency: 'urgent',
+        status: 'active',
+        distanceKm: null, // missing distance explicitly explained
+      },
+      {
+        requirementId: 'req-food-sealed',
+        version: 1,
+        shelterId: 'shelter-seva',
+        shelterName: 'Seva Sadan',
+        category: 'Food',
+        itemTitle: 'Ration kits',
+        conditionAccepted: 'Commercially sealed only',
+        requested: 25,
+        received: 0,
+        promised: 0,
+        reserved: 0,
+        inTransit: 0,
+        urgency: 'critical',
+        status: 'active',
+      },
+      {
+        requirementId: 'req-paused',
+        version: 1,
+        shelterId: 'shelter-paused',
+        shelterName: 'Paused Shelter',
+        category: 'Blankets',
+        itemTitle: 'Blankets',
+        conditionAccepted: 'Clean',
+        requested: 10,
+        received: 0,
+        promised: 0,
+        reserved: 0,
+        inTransit: 0,
+        urgency: 'critical',
+        status: 'paused',
+      },
+    ],
+  )
+
+  assert.equal(plan.method, 'rules_based_ranking')
+  assert.equal(plan.recommendations.length, 2)
+  assert.equal(plan.recommendations[0].shelterId, 'shelter-basera')
+  assert.equal(plan.recommendations[0].recommendedQuantity, 20)
+  assert.equal(plan.recommendations[1].shelterId, 'shelter-umeed')
+  assert.equal(plan.recommendations[1].recommendedQuantity, 15)
+  assert.equal(plan.recommendations[1].distanceKnown, false)
+  assert.match(plan.recommendations[1].distanceLabel, /Distance data unavailable/)
+  assert.equal(plan.unallocatedRemaining, 15)
+  assert.equal(plan.excludedCandidates.length, 2)
+
+  // Mid-route demand reduction: 20 travelling to A -> A cuts to 5 -> B needs 18 -> keep 5, reroute 15, leaving 3 open at B
+  const split = buildMidRouteReplanPreview({
+    batchId: 'lot-m33',
+    batchVersion: 1,
+    totalInTransitUnits: 20,
+    sourceNeed: {
+      requirementId: 'req-A',
+      version: 2,
+      shelterId: 'A',
+      shelterName: 'Shelter A',
+      category: 'Blankets',
+      itemTitle: 'Blankets',
+      conditionAccepted: 'Clean',
+      requested: 5,
+      received: 0,
+      promised: 0,
+      reserved: 0,
+      inTransit: 20,
+      urgency: 'urgent',
+      status: 'active',
+      distanceKm: 1.4,
+    },
+    offer: { category: 'Blankets', condition: 'gently_used_clean' },
+    otherCandidates: [
+      {
+        requirementId: 'req-B',
+        version: 1,
+        shelterId: 'B',
+        shelterName: 'Shelter B',
+        category: 'Blankets',
+        itemTitle: 'Blankets',
+        conditionAccepted: 'Clean',
+        requested: 18,
+        received: 0,
+        promised: 0,
+        reserved: 0,
+        inTransit: 0,
+        urgency: 'urgent',
+        status: 'active',
+        distanceKm: 2.8,
+      },
+    ],
+  })
+  assert.equal(split.retainedAtSource, 5)
+  assert.equal(split.surplusUnits, 15)
+  assert.equal(split.feasible, true)
+  assert.equal(split.reroutedLegs[0].quantity, 15)
+  assert.equal(split.reroutedLegs[0].openAfter, 3)
+
+  // Repeat with no feasible alternative -> preserves all 20
+  const infeasible = buildMidRouteReplanPreview({
+    batchId: 'lot-m33',
+    batchVersion: 1,
+    totalInTransitUnits: 20,
+    sourceNeed: {
+      requirementId: 'req-A',
+      version: 2,
+      shelterId: 'A',
+      shelterName: 'Shelter A',
+      category: 'Blankets',
+      itemTitle: 'Blankets',
+      conditionAccepted: 'Clean',
+      requested: 5,
+      received: 0,
+      promised: 0,
+      reserved: 0,
+      inTransit: 20,
+      urgency: 'urgent',
+      status: 'active',
+    },
+    offer: { category: 'Blankets', condition: 'gently_used_clean' },
+    otherCandidates: [],
+  })
+  assert.equal(infeasible.feasible, false)
+  assert.equal(infeasible.unabsorbedUnits, 15)
+  assert.match(infeasible.declineOutcome, /20 units/)
 })

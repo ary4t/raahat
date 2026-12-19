@@ -6,42 +6,44 @@
    * ---------------------------------------------------------------------- */
   --background: #FAF9F6;
   --surface: #FAF9F6;
+  --surface-supporting: #EAF2EB;
   --surface-container-lowest: #FFFFFF;
   --surface-container-low: #F4F3EF;
-  --surface-container: #ECEAE4;
-  --surface-container-high: #E4E1DA;
-  --surface-container-highest: #DBD7CF;
-  --inverse-surface: #1C1B19;
-  --inverse-on-surface: #F4F3EF;
+  --surface-container: #EAF2EB;
+  --surface-container-high: #E0ECE2;
+  --surface-container-highest: #D3E2D5;
+  --inverse-surface: #202E29;
+  --inverse-on-surface: #FAF9F6;
 
   /* 4-Tier Ink Hierarchy */
-  --ink-primary: #1C1B19;
-  --ink-secondary: #52514D;
-  --ink-tertiary: #686661;
-  --ink-disabled: #9B9891;
-  --border-subtle: rgba(28, 25, 23, 0.08);
-  --border-strong: rgba(28, 25, 23, 0.16);
+  --ink-primary: #202E29;
+  --ink-secondary: #56665E;
+  --ink-tertiary: #5E6E66;
+  --ink-disabled: #8A9790;
+  --border-subtle: rgba(32, 46, 41, 0.1);
+  --border-strong: rgba(32, 46, 41, 0.2);
 
   /* Brand & Semantic Accents */
-  --primary: #005DA9;
+  --primary: #185541;
   --on-primary: #FFFFFF;
-  --primary-container: #006FC9;
-  --primary-soft: #EBF3FC;
-  --tertiary: #904900;
-  --error-bg: #FFE5E2;
-  --error-ink: #8C0A0E;
+  --primary-container: #216E55;
+  --primary-soft: #EAF2EB;
+  --tertiary: #A45C13;
+  --error-bg: #FDECEB;
+  --error-ink: #B42318;
 
   /* Restful Tinted Surfaces */
-  --tint-sky: #EFF5FC;
-  --tint-peach: #FDF3EC;
-  --tint-lavender: #F4F1FC;
-  --tint-mint: #EEF9F2;
-  --tint-amber: #FCF6E8;
+  --tint-sky: #EDF4F7;
+  --tint-peach: #FDF2EC;
+  --tint-lavender: #F3F0FA;
+  --tint-mint: #EAF2EB;
+  --tint-amber: #FCF5E8;
 
-  --accent-coral: #D94826;
+  --accent-terracotta: #D87843;
+  --accent-coral: #D87843;
   --accent-yellow: #E5B800;
   --accent-violet: #6544E8;
-  --accent-mint: #0E8048;
+  --accent-mint: #185541;
 
   /* -------------------------------------------------------------------------
    * Typography
@@ -79,8 +81,8 @@
 
   /* Layout Containers & Breakpoint Reference */
   --container-narrow: 760px;
-  --container-grid: 1160px;
-  --container-stage: 1280px;
+  --container-grid: 1200px;
+  --container-stage: 1200px;
   --bp-xs: 320px;
   --bp-sm: 640px;
   --bp-md: 768px;
@@ -139,11 +141,11 @@
   --border-subtle: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.16);
 
-  --primary: #8AB8FF;
-  --on-primary: #00294F;
-  --primary-container: #A4C9FF;
-  --primary-soft: #172840;
-  --tertiary: #FFB783;
+  --primary: #6AD2A0;
+  --on-primary: #0F261C;
+  --primary-container: #86DEB2;
+  --primary-soft: #172B23;
+  --tertiary: #F3B36C;
   --error-bg: #5E1414;
   --error-ink: #FFDAD6;
 

@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   Truck,
 } from 'lucide-react'
+import { evaluateDestinationSchedule, type DestinationAvailabilityResult } from '@raahat/workflow'
 import { useAuth } from '../lib/auth.tsx'
 import {
   clearDonationDraft,
@@ -20,6 +21,8 @@ import {
   type ContributionMethod,
   type ItemCondition,
 } from '../lib/contributions.ts'
+import type { LiveContributionDTO } from '../services/aws-platform.ts'
+import { DataEnvironmentBanner } from '../components/layout/DataEnvironmentBanner.tsx'
 import {
   remainingOpenForRequirement,
   usePlatform,
@@ -44,37 +47,20 @@ const STEP_TITLES = [
   'Review & confirm',
 ] as const
 
-const TIME_SLOTS = [
-  'Morning · 10:00 AM – 1:00 PM',
-  'Afternoon · 2:00 PM – 5:00 PM',
-  'Evening · 5:30 PM – 8:00 PM',
-] as const
-
-function getUpcomingDateOptions() {
-  const options: Array<{ value: string; label: string }> = []
-  const now = new Date()
-  for (let i = 0; i < 4; i++) {
-    const d = new Date(now)
-    d.setDate(now.getDate() + i)
-    const iso = d.toISOString().slice(0, 10)
-    const label =
-      i === 0
-        ? `Today (${d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })})`
-        : i === 1
-          ? `Tomorrow (${d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })})`
-          : d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' })
-    options.push({ value: iso, label })
-  }
-  return options
-}
-
 export function DonatePage() {
   const { status, user, onboardingProfile } = useAuth()
   const { searchParams, navigate } = useRouter()
-  const { publicRequirements, createCommitment } = usePlatform()
+  const {
+    dataMode,
+    liveRequirementsState,
+    publicRequirements,
+    createCommitment,
+    submitLiveContribution,
+    getLiveSlotAvailability,
+    updateLiveContribution,
+  } = usePlatform()
 
   const draft = useMemo(() => loadDonationDraft(), [])
-  const dateOptions = useMemo(() => getUpcomingDateOptions(), [])
 
   const initialNeedId =
     searchParams.get('need') ??
@@ -126,15 +112,95 @@ export function DonatePage() {
     if (draft?.ngoId && partnerNgos.some(n => n.id === draft.ngoId)) return draft.ngoId
     return partnerNgos[0].id
   })
-  const [slotDate, setSlotDate] = useState<string>(() => draft?.slotDate || dateOptions[0].value)
-  const [slotTime, setSlotTime] = useState<string>(() => draft?.slotTime || TIME_SLOTS[0])
-  const [confirmed, setConfirmed] = useState<PlatformCommitment | null>(null)
-  const [error, setError] = useState('')
-  const isOffline = typeof navigator !== 'undefined' && !navigator.onLine
+  const selectedNgo = partnerNgos.find(n => n.id === selectedNgoId) ?? partnerNgos[0]
+  const activeDestinationId = method === 'direct' ? shelter.id : selectedNgo.id
+
+  const fallbackSchedule = useMemo(
+    () =>
+      evaluateDestinationSchedule({
+        destinationId: activeDestinationId,
+        nowIso: new Date().toISOString(),
+        dayCount: 4,
+      }),
+    [activeDestinationId],
+  )
+  const [liveSchedule, setLiveSchedule] = useState<DestinationAvailabilityResult | null>(null)
+  const schedule = dataMode === 'live' && liveSchedule ? liveSchedule : fallbackSchedule
 
   useEffect(() => {
-    if (selectedNeed) setSnapshotVersion(selectedNeed.version)
-  }, [selectedNeed?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+    let active = true
+    if (dataMode !== 'live') {
+      setLiveSchedule(null)
+      return
+    }
+    void getLiveSlotAvailability(activeDestinationId, 4).then(res => {
+      if (active && res.ok) setLiveSchedule(res.data)
+    })
+    return () => {
+      active = false
+    }
+  }, [dataMode, activeDestinationId, getLiveSlotAvailability])
+
+  const [slotDate, setSlotDate] = useState<string>(
+    () => draft?.slotDate || schedule.earliestFeasible?.dateIso || schedule.days[0]?.dateIso || '',
+  )
+  const [slotTime, setSlotTime] = useState<string>(
+    () => draft?.slotTime || schedule.earliestFeasible?.slotLabel || schedule.days[0]?.slots[0]?.label || '',
+  )
+  const [sealedExpiryConfirmed, setSealedExpiryConfirmed] = useState(false)
+  const [stepError, setStepError] = useState('')
+  const [confirmed, setConfirmed] = useState<PlatformCommitment | null>(null)
+  const [liveConfirmed, setLiveConfirmed] = useState<LiveContributionDTO | null>(null)
+  const [submittingLive, setSubmittingLive] = useState(false)
+  const [liveOpId, setLiveOpId] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  const [availabilityNotice, setAvailabilityNotice] = useState('')
+  const isOffline = typeof navigator !== 'undefined' && !navigator.onLine
+
+  const activeCategory = generalNgoDonation ? generalCategory : (selectedNeed?.category ?? 'Blankets')
+  const requiresSealedAndExpiry = activeCategory === 'Food' || activeCategory === 'Medicines'
+
+  useEffect(() => {
+    const selectedDay = schedule.days.find(d => d.dateIso === slotDate)
+    const selectedSlotObj = selectedDay?.slots.find(s => s.label === slotTime)
+    if ((!selectedDay || !selectedSlotObj || !selectedSlotObj.available) && schedule.earliestFeasible) {
+      setSlotDate(schedule.earliestFeasible.dateIso)
+      setSlotTime(schedule.earliestFeasible.slotLabel)
+    }
+  }, [schedule, slotDate, slotTime])
+
+  useEffect(() => {
+    if (requiresSealedAndExpiry && condition !== 'new_sealed') {
+      setCondition('new_sealed')
+    }
+  }, [requiresSealedAndExpiry, condition])
+
+  useEffect(() => {
+    if (selectedNeed) {
+      setSnapshotVersion(selectedNeed.version)
+    }
+    if (generalNgoDonation) {
+      setAvailabilityNotice('')
+      return
+    }
+    if (dataMode === 'live' && liveRequirementsState.status === 'loading') {
+      return
+    }
+    if (draft?.needId && (!selectedNeed || selectedNeed.id !== draft.needId || remainingOpen <= 0)) {
+      setAvailabilityNotice(
+        'Your saved need changed or closed while signing in. Choose an available quantity or another open requirement below.',
+      )
+      return
+    }
+    if (draft && remainingOpen > 0 && draft.quantity > remainingOpen) {
+      setQuantity(remainingOpen)
+      setAvailabilityNotice(
+        `Availability updated after sign-in: ${remainingOpen} units now remain open (adjusted from ${draft.quantity}).`,
+      )
+      return
+    }
+    setAvailabilityNotice('')
+  }, [selectedNeed?.id, selectedNeed?.version, remainingOpen, generalNgoDonation, dataMode, liveRequirementsState.status, draft]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!generalNgoDonation && !shelter.acceptsUsedItems && condition === 'gently_used_clean') {
@@ -154,14 +220,13 @@ export function DonatePage() {
     }
   }, [generalNgoDonation, remainingOpen])
 
-  const selectedNgo = partnerNgos.find(n => n.id === selectedNgoId) ?? partnerNgos[0]
-  const activeDateLabel = dateOptions.find(d => d.value === slotDate)?.label ?? slotDate
+  const activeDateLabel = schedule.days.find(d => d.dateIso === slotDate)?.label ?? slotDate
 
   const currentDonateUrl = generalNgoDonation
     ? `${ROUTES.donate}?ngo=${encodeURIComponent(selectedNgo.id)}&general=1&mode=supplies`
     : `${ROUTES.donate}?shelter=${encodeURIComponent(selectedNeed?.shelterId ?? shelter.id)}&need=${encodeURIComponent(selectedNeed?.id ?? '')}&mode=supplies`
 
-  const handleConfirm = () => {
+  const handleConfirm = async () => {
     setError('')
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setError('You appear to be offline. Reconnect to confirm your supply contribution safely.')
@@ -195,6 +260,43 @@ export function DonatePage() {
       return
     }
 
+    if (dataMode === 'live' && !generalNgoDonation && selectedNeed) {
+      const opId =
+        liveOpId ??
+        (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `cmt-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}-${Math.floor(Math.random() * 1_000_000)}`)
+      setLiveOpId(opId)
+      setSubmittingLive(true)
+      const liveRes = await submitLiveContribution({
+        operationId: opId,
+        requirementId: selectedNeed.id,
+        expectedReqVersion: snapshotVersion,
+        method,
+        destinationId: method === 'direct' ? selectedNeed.shelterId : selectedNgo.id,
+        condition,
+        quantity,
+        slotDate: activeDateLabel,
+        slotTime,
+        donorName: onboardingProfile?.fullName || user.email || 'Community donor',
+      })
+      setSubmittingLive(false)
+      if (!liveRes.ok) {
+        setError(liveRes.message)
+        if (selectedNeed) setSnapshotVersion(selectedNeed.version)
+        if (liveRes.kind === 'conflict') {
+          void getLiveSlotAvailability(activeDestinationId, 4).then(slotRes => {
+            if (slotRes.ok) setLiveSchedule(slotRes.data)
+          })
+        }
+        return
+      }
+      clearDonationDraft()
+      setLiveOpId(null)
+      setLiveConfirmed(liveRes.data.contribution)
+      return
+    }
+
     const result = createCommitment({
       userId: user.userId,
       donorName: onboardingProfile?.fullName || user.email || 'Community donor',
@@ -221,6 +323,78 @@ export function DonatePage() {
 
     clearDonationDraft()
     setConfirmed(result.data)
+  }
+
+  if (liveConfirmed) {
+    return (
+      <div className="container-grid py-12">
+        <Card variant="elevated" padding="lg" className="mx-auto max-w-2xl">
+          <CardHeader>
+            <div className="flex items-center gap-3">
+              <span className="inline-flex h-11 w-11 items-center justify-center rounded-full bg-[var(--tint-mint)] text-[var(--accent-mint)]">
+                <CheckCircle2 className="h-6 w-6" />
+              </span>
+              <div>
+                <StatusBadge tone="verified">Live contribution · promised</StatusBadge>
+                <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">Contribution confirmed</h1>
+              </div>
+            </div>
+            <div className="rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-1.5 text-right">
+              <p className="text-[11px] uppercase tracking-wider text-[var(--ink-tertiary)]">Reference</p>
+              <p className="font-mono text-[15px] font-bold text-[var(--primary)]">{liveConfirmed.referenceNumber}</p>
+            </div>
+          </CardHeader>
+
+          <CardBody className="space-y-4 text-[14.5px] text-[var(--ink-secondary)]">
+            <p>
+              Your pledge of <strong className="text-[var(--ink-primary)]">{liveConfirmed.promisedQuantity} × {liveConfirmed.itemTitle}</strong>{' '}
+              for <strong className="text-[var(--ink-primary)]">{liveConfirmed.shelterName}</strong> is recorded as{' '}
+              <strong>promised</strong> (0 received until{' '}
+              {liveConfirmed.method === 'direct' ? 'shelter confirmation' : 'NGO check-in and delivery'}).
+            </p>
+
+            <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 space-y-2">
+              <p className="text-[13px] font-semibold text-[var(--ink-primary)]">Next step &amp; appointment</p>
+              <p className="inline-flex items-start gap-2 text-[13.5px]">
+                <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
+                <span>{liveConfirmed.directions}</span>
+              </p>
+              <p className="inline-flex items-center gap-2 text-[13.5px]">
+                <Calendar className="h-4 w-4 shrink-0 text-[var(--primary)]" />
+                <span>
+                  {liveConfirmed.slotDate} · {liveConfirmed.slotTime}
+                </span>
+              </p>
+            </div>
+          </CardBody>
+
+          <CardFooter>
+            <Button to={ROUTES.explore} variant="secondary">
+              Back to Explore Needs
+            </Button>
+            {liveConfirmed.status === 'promised' && (
+              <Button
+                variant="secondary"
+                onClick={() =>
+                  void updateLiveContribution({
+                    contributionId: liveConfirmed.id,
+                    expectedVersion: liveConfirmed.version,
+                    action: 'cancel',
+                  }).then(res => {
+                    if (res.ok) setLiveConfirmed(res.data.contribution)
+                  })
+                }
+              >
+                Cancel promise
+              </Button>
+            )}
+            <Button to={ROUTES.volunteerDashboard} variant="primary" rightIcon={<ArrowRight className="h-4 w-4" />}>
+              Track live contribution
+            </Button>
+          </CardFooter>
+        </Card>
+      </div>
+    )
   }
 
   if (confirmed) {
@@ -299,8 +473,22 @@ export function DonatePage() {
         </Link>
 
         <div className="mt-4">
-          <p className="type-eyebrow text-[var(--ink-tertiary)]">Contribute · I can help</p>
+          <DataEnvironmentBanner compact />
+          <p className="type-eyebrow mt-4 text-[var(--ink-tertiary)]">Contribute · I can help</p>
           <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">How would you like to help?</h1>
+          {dataMode === 'live' && liveRequirementsState.status === 'loading' && (
+            <p className="mt-2 text-[13.5px] text-[var(--ink-secondary)]">
+              Revalidating live requirement availability...
+            </p>
+          )}
+          {availabilityNotice && (
+            <div
+              role="status"
+              className="mt-3 rounded-[var(--radius-md)] border border-[var(--tertiary)]/30 bg-[var(--tint-amber)] px-4 py-2.5 text-[13.5px] text-[var(--ink-primary)]"
+            >
+              {availabilityNotice}
+            </div>
+          )}
         </div>
 
         {mode === null && (
@@ -389,6 +577,22 @@ export function DonatePage() {
             </div>
 
             <ProgressBar className="mt-4" total={4} confirmed={step} />
+
+            <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3.5 py-2 text-[12.5px] text-[var(--ink-secondary)]">
+              <span>
+                <strong className="text-[var(--ink-primary)]">Item:</strong> {quantity} ×{' '}
+                {generalNgoDonation ? generalItemLabel || generalCategory : selectedNeed?.itemTitle ?? 'Supplies'}
+              </span>
+              <span>
+                <strong className="text-[var(--ink-primary)]">Destination:</strong>{' '}
+                {method === 'direct' ? shelter.name : selectedNgo.name}
+              </span>
+              {step >= 3 && (
+                <span>
+                  <strong className="text-[var(--ink-primary)]">Slot:</strong> {activeDateLabel} · {slotTime}
+                </span>
+              )}
+            </div>
 
             {step === 1 && (
               <div className="mt-6 space-y-5">
@@ -526,7 +730,7 @@ export function DonatePage() {
 
                     <button
                       type="button"
-                      disabled={!generalNgoDonation && !shelter.acceptsUsedItems}
+                      disabled={requiresSealedAndExpiry || (!generalNgoDonation && !shelter.acceptsUsedItems)}
                       onClick={() => setCondition('gently_used_clean')}
                       className={`rounded-[var(--radius-md)] border p-3.5 text-left transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                         condition === 'gently_used_clean'
@@ -536,19 +740,56 @@ export function DonatePage() {
                     >
                       <p className="text-[14px] font-semibold text-[var(--ink-primary)]">Gently used &amp; clean</p>
                       <p className="mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">
-                        {generalNgoDonation || shelter.acceptsUsedItems
-                          ? 'Freshly washed, intact zips & seams'
-                          : 'Not accepted for this item/shelter'}
+                        {requiresSealedAndExpiry
+                          ? 'Food and medicines must be commercially sealed'
+                          : generalNgoDonation || shelter.acceptsUsedItems
+                            ? 'Freshly washed, intact zips & seams'
+                            : 'Not accepted for this item/shelter'}
                       </p>
                     </button>
                   </div>
                 </div>
 
+                {requiresSealedAndExpiry && (
+                  <label className="flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--tint-amber)] p-3.5 text-[13px] text-[var(--ink-primary)] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={sealedExpiryConfirmed}
+                      onChange={e => {
+                        setSealedExpiryConfirmed(e.target.checked)
+                        setStepError('')
+                      }}
+                      className="mt-0.5 h-4 w-4 accent-[var(--primary)]"
+                    />
+                    <span>
+                      I confirm these {activeCategory.toLowerCase()} are commercially sealed, within expiry dates, and destined for an approved recipient.
+                    </span>
+                  </label>
+                )}
+
+                {stepError && (
+                  <p role="alert" className="rounded-[var(--radius-sm)] bg-[var(--error-bg)] px-3 py-2 text-[13px] font-medium text-[var(--error-ink)]">
+                    {stepError}
+                  </p>
+                )}
+
                 <div className="flex justify-end border-t border-[var(--border-subtle)] pt-4">
                   <Button
                     variant="primary"
                     disabled={!generalNgoDonation && remainingOpen <= 0}
-                    onClick={() => setStep(2)}
+                    onClick={() => {
+                      setStepError('')
+                      const cap = generalNgoDonation ? 200 : remainingOpen
+                      if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > cap) {
+                        setStepError(`Enter a whole quantity between 1 and ${cap}.`)
+                        return
+                      }
+                      if (requiresSealedAndExpiry && !sealedExpiryConfirmed) {
+                        setStepError('Confirm sealed packaging and valid expiry date before continuing.')
+                        return
+                      }
+                      setStep(2)
+                    }}
                     rightIcon={<ArrowRight className="h-4 w-4" />}
                   >
                     Choose delivery method
@@ -643,22 +884,43 @@ export function DonatePage() {
 
             {step === 3 && (
               <div className="mt-6 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3.5 py-2 text-[12.5px] text-[var(--ink-secondary)]">
+                  <span>
+                    Destination clock: <strong className="text-[var(--ink-primary)]">{schedule.timeZone}</strong>
+                  </span>
+                  {schedule.earliestFeasible && (
+                    <span>
+                      Earliest feasible:{' '}
+                      <strong className="text-[var(--primary)]">
+                        {schedule.earliestFeasible.dateLabel} · {schedule.earliestFeasible.slotLabel}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+
                 <div>
                   <p className="text-[14px] font-semibold text-[var(--ink-primary)]">Select preferred date</p>
                   <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
-                    {dateOptions.map(opt => (
+                    {schedule.days.map(day => (
                       <button
-                        key={opt.value}
+                        key={day.dateIso}
                         type="button"
-                        onClick={() => setSlotDate(opt.value)}
-                        className={`flex min-h-[44px] items-center gap-2 rounded-[var(--radius-sm)] border px-3.5 text-[14px] font-medium cursor-pointer ${
-                          slotDate === opt.value
+                        disabled={day.closed}
+                        onClick={() => {
+                          setSlotDate(day.dateIso)
+                          const firstOpen = day.slots.find(s => s.available)
+                          if (firstOpen) setSlotTime(firstOpen.label)
+                        }}
+                        className={`flex min-h-[44px] items-center justify-between gap-2 rounded-[var(--radius-sm)] border px-3.5 text-[14px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                          slotDate === day.dateIso
                             ? 'border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--primary)]'
                             : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-primary)]'
                         }`}
                       >
-                        <Calendar className="h-4 w-4" />
-                        <span>{opt.label}</span>
+                        <span className="inline-flex items-center gap-2">
+                          <Calendar className="h-4 w-4" />
+                          <span>{day.label}</span>
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -667,26 +929,52 @@ export function DonatePage() {
                 <div>
                   <p className="text-[14px] font-semibold text-[var(--ink-primary)]">Select arrival time window</p>
                   <div className="mt-2.5 space-y-2">
-                    {TIME_SLOTS.map(slot => (
-                      <button
-                        key={slot}
-                        type="button"
-                        onClick={() => setSlotTime(slot)}
-                        className={`flex w-full min-h-[44px] items-center gap-2.5 rounded-[var(--radius-sm)] border px-3.5 text-left text-[14px] font-medium cursor-pointer ${
-                          slotTime === slot
-                            ? 'border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--primary)]'
-                            : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-primary)]'
-                        }`}
-                      >
-                        <Clock className="h-4 w-4" />
-                        <span>{slot}</span>
-                      </button>
-                    ))}
+                    {(schedule.days.find(d => d.dateIso === slotDate)?.slots ?? schedule.days[0]?.slots ?? []).map(slot => {
+                      const isEarliest =
+                        schedule.earliestFeasible?.dateIso === slot.dateIso &&
+                        schedule.earliestFeasible?.slotId === slot.slotId
+                      return (
+                        <button
+                          key={slot.slotId}
+                          type="button"
+                          disabled={!slot.available}
+                          onClick={() => setSlotTime(slot.label)}
+                          className={`flex w-full min-h-[44px] items-center justify-between gap-2.5 rounded-[var(--radius-sm)] border px-3.5 text-left text-[14px] font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                            slotTime === slot.label && slot.available
+                              ? 'border-[var(--primary)] bg-[var(--primary-soft)] text-[var(--primary)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] text-[var(--ink-primary)]'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-2.5">
+                            <Clock className="h-4 w-4" />
+                            <span>{slot.label}</span>
+                          </span>
+                          <span className="text-[12px] text-[var(--ink-tertiary)]">
+                            {!slot.available
+                              ? slot.reason === 'full'
+                                ? 'Slot full'
+                                : slot.reason === 'past_cutoff'
+                                  ? 'Passed / cutoff'
+                                  : slot.reason === 'outside_hours'
+                                    ? 'Outside hours'
+                                    : 'Closed'
+                              : isEarliest
+                                ? `Suggested · ${slot.remainingCapacity} left`
+                                : `${slot.remainingCapacity} left`}
+                          </span>
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
 
                 <div className="flex justify-end border-t border-[var(--border-subtle)] pt-4">
-                  <Button variant="primary" onClick={() => setStep(4)} rightIcon={<ArrowRight className="h-4 w-4" />}>
+                  <Button
+                    variant="primary"
+                    disabled={!schedule.days.find(d => d.dateIso === slotDate)?.slots.find(s => s.label === slotTime)?.available}
+                    onClick={() => setStep(4)}
+                    rightIcon={<ArrowRight className="h-4 w-4" />}
+                  >
                     Review summary
                   </Button>
                 </div>
@@ -731,12 +1019,17 @@ export function DonatePage() {
                 </div>
 
                 <div className="space-y-2 rounded-[var(--radius-md)] bg-[var(--tint-sky)] p-3.5 text-[13px] text-[var(--ink-secondary)]">
-                  <StatusBadge tone="pending">Practice donation · saved on this device</StatusBadge>
+                  <StatusBadge tone={dataMode === 'live' && !generalNgoDonation ? 'verified' : 'pending'}>
+                    {dataMode === 'live' && !generalNgoDonation
+                      ? 'Live pledge · stock updates upon receipt'
+                      : 'Practice donation · saved on this device'}
+                  </StatusBadge>
                   <div className="flex items-start gap-2.5">
                     <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
                     <p className="m-0">
-                      Confirming saves these {quantity} units locally on this device only (zero AWS dispatchable stock created).
-                      Cross-device sync starts at physically checked yard stock in Live Dispatch.
+                      {dataMode === 'live' && !generalNgoDonation
+                        ? `Confirming reserves ${quantity} promised units against ${shelter.name}'s open requirement. Received stock only updates after the recipient confirms delivery.`
+                        : `Confirming saves these ${quantity} units locally on this device only (does not affect live shelter stock).`}
                     </p>
                   </div>
                 </div>
@@ -751,11 +1044,15 @@ export function DonatePage() {
                   <Button
                     variant="primary"
                     size="lg"
-                    disabled={isOffline}
-                    onClick={handleConfirm}
+                    disabled={isOffline || submittingLive}
+                    onClick={() => void handleConfirm()}
                     rightIcon={<CheckCircle2 className="h-4 w-4" />}
                   >
-                    {status === 'authenticated' ? 'Confirm contribution' : 'Sign in to confirm contribution'}
+                    {submittingLive
+                      ? 'Confirming on AWS...'
+                      : status === 'authenticated'
+                        ? 'Confirm contribution'
+                        : 'Sign in to confirm contribution'}
                   </Button>
                 </div>
               </div>

@@ -23,6 +23,7 @@ import {
 import { NEED_CATEGORIES, SHELTER_SUMMARIES, type NeedCategory, type NeedUrgency } from '../../lib/public-data.ts'
 import { Button } from '../ui/Button.tsx'
 import { Card, CardBody, CardFooter, CardHeader } from '../ui/Card.tsx'
+import { DataEnvironmentBanner } from '../layout/DataEnvironmentBanner.tsx'
 import { IssueReportForm } from '../ui/IssueReportForm.tsx'
 import { ProgressBar } from '../ui/ProgressBar.tsx'
 import { StatusBadge } from '../ui/StatusBadge.tsx'
@@ -35,7 +36,10 @@ export function ShelterDashboard() {
   const { onboardingProfile, user } = useAuth()
   const {
     state,
+    dataMode,
+    liveRequirementsState,
     publishRequirement,
+    publishLiveRequirement,
     reviseRequirement,
     recordOffPlatformDonation,
     confirmDirectCommitmentReceipt,
@@ -43,13 +47,15 @@ export function ShelterDashboard() {
     reportDeliveryFailure,
   } = usePlatform()
 
-  const shelterId = 'shelter-basera'
-  const shelterProfile = SHELTER_SUMMARIES[shelterId]
+  const shelterId = user?.groups.includes('ShelterManagerB') ? 'shelter-umeed' : 'shelter-basera'
+  const shelterProfile = SHELTER_SUMMARIES[shelterId] ?? SHELTER_SUMMARIES['shelter-basera']
   const shelterName = onboardingProfile?.organisationName || shelterProfile.name
   const greetingName = onboardingProfile?.fullName || user?.email || 'Shelter team'
 
   const [activeTab, setActiveTab] = useState<ShelterTab>('overview')
   const [actionError, setActionError] = useState('')
+  const [publishingLive, setPublishingLive] = useState(false)
+  const [pendingOpId, setPendingOpId] = useState<string | null>(null)
 
   // Guided request form state
   const [requestFormOpen, setRequestFormOpen] = useState(false)
@@ -72,8 +78,11 @@ export function ShelterDashboard() {
   const [issueText, setIssueText] = useState('')
   const [detailKey, setDetailKey] = useState<string | null>(null)
 
-  // Off-platform walk-in donation state
-  const requirements = state.requirements.filter(r => r.shelterId === shelterId)
+  // Live AWS vs. isolated Practice shelter requirements
+  const requirements =
+    dataMode === 'live'
+      ? liveRequirementsState.items.filter(r => r.shelterId === shelterId)
+      : state.requirements.filter(r => r.shelterId === shelterId)
   const [externalFormOpen, setExternalFormOpen] = useState(false)
   const [externalNeedId, setExternalNeedId] = useState(() => requirements[0]?.id ?? '')
   const [externalSource, setExternalSource] = useState('Walk-in neighbourhood donor')
@@ -104,6 +113,11 @@ export function ShelterDashboard() {
   const openNewRequestForm = () => {
     setActionError('')
     setEditingReqId(null)
+    setPendingOpId(
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `req-${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`,
+    )
     setFormCategory('Blankets')
     setFormItemTitle('')
     setFormQty(20)
@@ -129,10 +143,14 @@ export function ShelterDashboard() {
     setActiveTab('requirements')
   }
 
-  const submitRequirementForm = (event: FormEvent) => {
+  const submitRequirementForm = async (event: FormEvent) => {
     event.preventDefault()
     setActionError('')
     if (editingReqId) {
+      if (dataMode === 'live') {
+        setActionError('Live requirement edits arrive in M27. Publish a new live request or switch to Practice mode.')
+        return
+      }
       const res = reviseRequirement(editingReqId, {
         category: formCategory,
         itemTitle: formItemTitle.trim(),
@@ -146,6 +164,26 @@ export function ShelterDashboard() {
         setActionError(res.message)
         return
       }
+    } else if (dataMode === 'live') {
+      setPublishingLive(true)
+      const res = await publishLiveRequirement({
+        operationId: pendingOpId ?? undefined,
+        shelterId,
+        category: formCategory,
+        itemTitle: formItemTitle,
+        quantity: formQty,
+        conditionAccepted: formCondition,
+        urgency: formUrgency,
+        deadlineLabel: formDeadline,
+        description: formDescription || undefined,
+        area: shelterProfile.area,
+      })
+      setPublishingLive(false)
+      if (!res.ok) {
+        setActionError(res.message)
+        return
+      }
+      setPendingOpId(null)
     } else {
       const res = publishRequirement({
         shelterId,
@@ -212,13 +250,24 @@ export function ShelterDashboard() {
       activeTab={activeTab}
       onSelectTab={setActiveTab}
       greetingTitle={`Hello, ${greetingName}`}
-      greetingSubtitle={`Practice shelter board on this device. Open Live Dispatch Workspace for shared multi-device AWS custody updates.`}
+      greetingSubtitle={
+        dataMode === 'live'
+          ? 'Connected to live AWS AppSync & DynamoDB for verified requirement publishing.'
+          : 'Practice shelter board on this device. Open Live Dispatch Workspace for shared multi-device AWS custody updates.'
+      }
       headerActions={
-        <Button variant="primary" size="md" onClick={openNewRequestForm} leftIcon={<Plus className="h-4 w-4" />}>
+        <Button
+          variant="primary"
+          size="md"
+          disabled={publishingLive}
+          onClick={openNewRequestForm}
+          leftIcon={<Plus className="h-4 w-4" />}
+        >
           Request supplies
         </Button>
       }
     >
+      <DataEnvironmentBanner />
       {actionError && (
         <p role="alert" className="mb-4 rounded-[var(--radius-sm)] bg-[var(--error-bg)] px-3.5 py-2.5 text-[13.5px] font-medium text-[var(--error-ink)]">
           {actionError}

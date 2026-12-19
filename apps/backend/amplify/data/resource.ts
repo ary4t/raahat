@@ -80,9 +80,45 @@ const schema = a.schema({
     deliveredQuantity: a.integer(),
     historyJson: a.string(),
   }),
+  ApprovedRequirementListResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    itemsJson: a.string().required(),
+  }),
+  PublishRequirementResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    requirementJson: a.string(),
+  }),
   getPublicDiscovery: a.query()
     .returns(a.ref('PublicDiscoveryResult'))
-    .authorization(allow => [allow.guest(), allow.groups(dispatchGroups)])
+    .authorization(allow => [allow.guest(), allow.authenticated('identityPool'), allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  listApprovedRequirements: a.query()
+    .arguments({
+      category: a.string(),
+      limit: a.integer(),
+    })
+    .returns(a.ref('ApprovedRequirementListResult'))
+    .authorization(allow => [allow.guest(), allow.authenticated('identityPool'), allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  publishApprovedRequirement: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      shelterId: a.string().required(),
+      category: a.string().required(),
+      itemTitle: a.string().required(),
+      quantity: a.integer().required(),
+      conditionAccepted: a.string().required(),
+      urgency: a.string().required(),
+      deadlineLabel: a.string().required(),
+      description: a.string(),
+      area: a.string(),
+    })
+    .returns(a.ref('PublishRequirementResult'))
+    .authorization(allow => [allow.groups(dispatchGroups)])
     .handler(a.handler.function(dispatch)),
   getRun: a.query()
     .arguments({

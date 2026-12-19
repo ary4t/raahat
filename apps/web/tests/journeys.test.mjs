@@ -16,6 +16,7 @@ import {
   savePendingCommand,
   stableInputDigest,
 } from '../src/lib/workspace-storage.ts'
+import { createAwsPlatformService } from '../src/services/aws-platform.ts'
 
 test('donation, NGO/transit staging, and partial receipt conserve units and enforce single-use OTP', () => {
   let req = {
@@ -193,4 +194,80 @@ test('M12 separates device-local practice pledges from AWS dispatchable stock', 
   assert.equal(committed.req.received, 0)
   assert.equal(committed.req.inTransit, 0)
   assert.equal(committed.req.reserved, 0)
+})
+
+test('M17 typed AWS service publishes, reads safely across sessions, and never replaces outages with sample data', async () => {
+  const publishedRows = []
+  let simulateOutage = false
+  const mockTransport = {
+    async publishApprovedRequirement(input) {
+      const record = {
+        id: `req-${input.operationId}`,
+        shelterId: input.shelterId,
+        shelterName: 'Basera Night Shelter',
+        area: input.area ?? 'Kashmere Gate, North Delhi',
+        category: input.category,
+        itemTitle: input.itemTitle,
+        conditionAccepted: input.conditionAccepted,
+        requested: input.quantity,
+        received: 0,
+        promised: 0,
+        reserved: 0,
+        inTransit: 0,
+        remainingOpen: input.quantity,
+        urgency: input.urgency,
+        deadlineLabel: input.deadlineLabel,
+        verified: true,
+        verificationStatus: 'verified',
+        status: 'active',
+        version: 1,
+        updatedAt: '2026-12-19T10:30:00.000Z',
+      }
+      publishedRows.push(record)
+      return { ok: true, code: 'OK', message: 'Published', requirementJson: JSON.stringify(record) }
+    },
+    async listApprovedRequirements() {
+      if (simulateOutage) {
+        throw new Error('Network unreachable')
+      }
+      return { ok: true, code: 'OK', message: '', itemsJson: JSON.stringify(publishedRows) }
+    },
+  }
+
+  const svc = createAwsPlatformService(() => mockTransport, { isOutageSimulated: () => simulateOutage })
+  const pub = await svc.publishApprovedRequirement({
+    operationId: 'm17-svc-op-00000001',
+    shelterId: 'shelter-basera',
+    category: 'Blankets',
+    itemTitle: 'Heavy woollen blankets',
+    quantity: 25,
+    conditionAccepted: 'Clean & usable',
+    urgency: 'critical',
+    deadlineLabel: 'Tonight',
+  })
+  assert.equal(pub.ok, true)
+  assert.equal(pub.data.requested, 25)
+
+  const readRes = await svc.listApprovedRequirements()
+  assert.equal(readRes.ok, true)
+  assert.equal(readRes.data.length, 1)
+  assert.equal(readRes.data[0].id, 'req-m17-svc-op-00000001')
+
+  // Simulate outage -> service fails with kind: 'unavailable' and never falls back to sample records
+  simulateOutage = true
+  const outageRes = await svc.listApprovedRequirements()
+  assert.equal(outageRes.ok, false)
+  assert.equal(outageRes.kind, 'unavailable')
+
+  // Simulate AppSync 401 Permission denied -> returns UNAUTHORIZED (still no mock fallback)
+  const unauthSvc = createAwsPlatformService(() => ({
+    ...mockTransport,
+    async listApprovedRequirements() {
+      throw new Error('UnauthorizedException: Permission denied')
+    },
+  }))
+  const unauthRes = await unauthSvc.listApprovedRequirements()
+  assert.equal(unauthRes.ok, false)
+  assert.equal(unauthRes.kind, 'unavailable')
+  assert.equal(unauthRes.code, 'UNAUTHORIZED')
 })

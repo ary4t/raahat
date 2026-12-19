@@ -15,8 +15,13 @@ const table = new Table(Stack.of(lambda), 'RunLedger', {
   pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
   timeToLiveAttribute: 'expiresAt',
 })
+table.addGlobalSecondaryIndex({
+  indexName: 'gsi1',
+  partitionKey: { name: 'gsi1pk', type: AttributeType.STRING },
+  sortKey: { name: 'gsi1sk', type: AttributeType.STRING },
+})
 lambda.addToRolePolicy(new PolicyStatement({
-  actions: ['dynamodb:GetItem', 'dynamodb:PutItem'],
-  resources: [table.tableArn],
+  actions: ['dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:Query'],
+  resources: [table.tableArn, `${table.tableArn}/index/*`],
 }))
 backend.dispatch.addEnvironment('RUN_TABLE', table.tableName)

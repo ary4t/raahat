@@ -10,8 +10,10 @@ import {
 import { ROUTES, useRouter } from '../lib/router.tsx'
 import { Button } from '../components/ui/Button.tsx'
 import { Card, CardBody } from '../components/ui/Card.tsx'
+import { DataEnvironmentBanner } from '../components/layout/DataEnvironmentBanner.tsx'
 import { FilterChips, type FilterOption } from '../components/ui/FilterChips.tsx'
 import { SearchInput } from '../components/ui/SearchInput.tsx'
+import { SkeletonCard } from '../components/ui/Skeleton.tsx'
 import { ExploreMapView } from '../components/explore/ExploreMapView.tsx'
 import { NeedCard } from '../components/explore/NeedCard.tsx'
 
@@ -31,7 +33,7 @@ const URGENCY_RANK: Record<NeedUrgency, number> = {
 export function ExploreNeedsPage() {
   const { searchParams } = useRouter()
   const { t } = useI18n()
-  const { publicRequirements } = usePlatform()
+  const { dataMode, liveRequirementsState, publicRequirements, refreshLiveRequirements } = usePlatform()
   const [query, setQuery] = useState(() => searchParams.get('q') ?? '')
   const [category, setCategory] = useState<CategoryFilter>('All')
   const [filtersOpen, setFiltersOpen] = useState(false)
@@ -107,6 +109,7 @@ export function ExploreNeedsPage() {
 
   return (
     <div className="container-grid py-10 sm:py-12">
+      <DataEnvironmentBanner />
       <div className="max-w-2xl">
         <p className="type-eyebrow text-[var(--ink-tertiary)]">{t('explore.eyebrow')}</p>
         <h1 className="type-h2 mt-1.5 text-[var(--ink-primary)]">{t('explore.title')}</h1>
@@ -279,9 +282,29 @@ export function ExploreNeedsPage() {
         </Card>
       )}
 
-      {/* Results Area or Meaningful Empty State */}
+      {/* Results Area or Meaningful Empty / Outage State */}
       <div className="mt-7">
-        {visibleNeeds.length === 0 ? (
+        {dataMode === 'live' && liveRequirementsState.status === 'loading' ? (
+          <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+            <SkeletonCard />
+            <SkeletonCard />
+            <SkeletonCard />
+          </div>
+        ) : dataMode === 'live' && liveRequirementsState.status === 'unavailable' ? (
+          <Card variant="outlined" padding="lg" className="text-center">
+            <CardBody className="mx-auto max-w-xl">
+              <h2 className="type-h3 text-[var(--ink-primary)]">Live AWS requirements could not be loaded</h2>
+              <p className="mt-2 text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
+                {liveRequirementsState.error} Practice records are intentionally kept separate so failed live queries never show sample supplies as active needs.
+              </p>
+              <div className="mt-5 flex justify-center">
+                <Button variant="primary" size="md" onClick={() => void refreshLiveRequirements()}>
+                  Retry live requirements
+                </Button>
+              </div>
+            </CardBody>
+          </Card>
+        ) : visibleNeeds.length === 0 ? (
           <Card variant="tinted" tint="sky" padding="lg" className="text-center">
             <CardBody className="mx-auto max-w-xl">
               <h2 className="type-h3 text-[var(--ink-primary)]">

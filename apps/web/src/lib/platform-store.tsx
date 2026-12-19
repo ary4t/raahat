@@ -1,5 +1,11 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { cloud, type PublicDiscoverySnapshot } from '../cloud.ts'
+import {
+  createAwsPlatformService,
+  type AwsServiceResult,
+  type LiveRequirementDTO,
+  type PublishRequirementPayload,
+} from '../services/aws-platform.ts'
 import type { ContributionMethod, ItemCondition } from './contributions.ts'
 import { computeRemainingOpen } from './platform-invariants.ts'
 import {
@@ -506,8 +512,55 @@ function loadPlatformState(): PlatformState {
 
 export const remainingOpenForRequirement = computeRemainingOpen
 
+export type PlatformDataMode = 'live' | 'practice'
+
+export interface LiveRequirementsState {
+  status: 'idle' | 'loading' | 'ready' | 'unavailable'
+  items: PlatformRequirement[]
+  error: string
+}
+
+function mapLiveDtoToPlatformRequirement(dto: LiveRequirementDTO): PlatformRequirement {
+  const knownShelter = SHELTER_SUMMARIES[dto.shelterId]
+  return {
+    id: dto.id,
+    version: dto.version,
+    shelterId: dto.shelterId,
+    shelterName: dto.shelterName,
+    area: dto.area,
+    distanceKm: knownShelter?.distanceKm ?? null,
+    verified: dto.verified,
+    verificationStatus: dto.verificationStatus,
+    category: dto.category,
+    itemTitle: dto.itemTitle,
+    conditionAccepted: dto.conditionAccepted,
+    requested: dto.requested,
+    promised: dto.promised,
+    reserved: dto.reserved,
+    inTransit: dto.inTransit,
+    received: dto.received,
+    deadlineLabel: dto.deadlineLabel,
+    deadlineHours: dto.urgency === 'critical' ? 24 : dto.urgency === 'urgent' ? 72 : 120,
+    urgency: dto.urgency,
+    addedDaysAgo: 0,
+    imageUrl: knownShelter?.coverImageUrl ?? '/images/shelter-blankets-warmth.jpg',
+    imageAlt: `${dto.itemTitle} requested by ${dto.shelterName}`,
+    mapPosition: { x: 48, y: 34 },
+    description: dto.description,
+    status: dto.status,
+  }
+}
+
 interface PlatformContextValue {
   state: PlatformState
+  cloudConfigured: boolean
+  dataMode: PlatformDataMode
+  setDataMode: (mode: PlatformDataMode) => void
+  simulateOutage: boolean
+  setSimulateOutage: (enabled: boolean) => void
+  liveRequirementsState: LiveRequirementsState
+  refreshLiveRequirements: () => Promise<void>
+  publishLiveRequirement: (payload: PublishRequirementPayload) => Promise<AwsServiceResult<PlatformRequirement>>
   cloudDiscovery: PublicDiscoverySnapshot | null
   publicRequirements: PlatformRequirement[]
   unreadNotificationCount: number
@@ -605,8 +658,73 @@ interface PlatformContextValue {
 const PlatformContext = createContext<PlatformContextValue | null>(null)
 
 export function PlatformProvider({ children }: { children: ReactNode }) {
+  const cloudConfigured = Boolean(cloud)
   const [state, setState] = useState<PlatformState>(() => loadPlatformState())
+  const [dataMode, setDataMode] = useState<PlatformDataMode>(() => (cloud ? 'live' : 'practice'))
+  const [simulateOutage, setSimulateOutageState] = useState(false)
+  const outageRef = useRef(false)
+  const awsService = useMemo(
+    () => createAwsPlatformService(() => cloud, { isOutageSimulated: () => outageRef.current }),
+    [],
+  )
+  const [liveRequirementsState, setLiveRequirementsState] = useState<LiveRequirementsState>(() => ({
+    status: cloud ? 'loading' : 'idle',
+    items: [],
+    error: '',
+  }))
   const [cloudDiscovery, setCloudDiscovery] = useState<PublicDiscoverySnapshot | null>(null)
+
+  const refreshLiveRequirements = useCallback(async () => {
+    if (!cloudConfigured) {
+      setLiveRequirementsState({
+        status: 'unavailable',
+        items: [],
+        error: 'AWS Amplify configuration is not connected in this environment.',
+      })
+      return
+    }
+    setLiveRequirementsState(prev => ({ ...prev, status: 'loading', error: '' }))
+    const res = await awsService.listApprovedRequirements()
+    if (res.ok) {
+      setLiveRequirementsState({
+        status: 'ready',
+        items: res.data.map(mapLiveDtoToPlatformRequirement),
+        error: '',
+      })
+      return
+    }
+    // Critical M17 rule: NEVER replace a failed live response with sample/practice records.
+    setLiveRequirementsState({
+      status: 'unavailable',
+      items: [],
+      error: res.message,
+    })
+  }, [cloudConfigured, awsService])
+
+  const setSimulateOutage = useCallback(
+    (enabled: boolean) => {
+      outageRef.current = enabled
+      setSimulateOutageState(enabled)
+      if (dataMode === 'live') {
+        void refreshLiveRequirements()
+      }
+    },
+    [dataMode, refreshLiveRequirements],
+  )
+
+  const publishLiveRequirement: PlatformContextValue['publishLiveRequirement'] = useCallback(
+    async payload => {
+      const res = await awsService.publishApprovedRequirement(payload)
+      if (!res.ok) return res
+      const mapped = mapLiveDtoToPlatformRequirement(res.data)
+      setLiveRequirementsState(prev => {
+        const deduped = prev.items.filter(item => item.id !== mapped.id)
+        return { status: 'ready', items: [mapped, ...deduped], error: '' }
+      })
+      return { ok: true, data: mapped, message: res.message }
+    },
+    [awsService],
+  )
 
   const commitState = useCallback((updater: (prev: PlatformState) => PlatformState) => {
     setState(prev => {
@@ -619,6 +737,11 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       return next
     })
   }, [])
+
+  useEffect(() => {
+    if (!cloudConfigured || dataMode !== 'live') return
+    void refreshLiveRequirements()
+  }, [cloudConfigured, dataMode, refreshLiveRequirements])
 
   useEffect(() => {
     if (!cloud) return
@@ -676,8 +799,11 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
   }, [state.commitments, commitState])
 
   const publicRequirements = useMemo(
-    () => state.requirements.filter(r => r.status === 'active'),
-    [state.requirements],
+    () =>
+      dataMode === 'live'
+        ? liveRequirementsState.items
+        : state.requirements.filter(r => r.status === 'active'),
+    [dataMode, liveRequirementsState.items, state.requirements],
   )
 
   const unreadNotificationCount = useMemo(
@@ -1744,6 +1870,14 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
   const value = useMemo<PlatformContextValue>(
     () => ({
       state,
+      cloudConfigured,
+      dataMode,
+      setDataMode,
+      simulateOutage,
+      setSimulateOutage,
+      liveRequirementsState,
+      refreshLiveRequirements,
+      publishLiveRequirement,
       cloudDiscovery,
       publicRequirements,
       unreadNotificationCount,
@@ -1774,6 +1908,13 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
     }),
     [
       state,
+      cloudConfigured,
+      dataMode,
+      simulateOutage,
+      setSimulateOutage,
+      liveRequirementsState,
+      refreshLiveRequirements,
+      publishLiveRequirement,
       cloudDiscovery,
       publicRequirements,
       unreadNotificationCount,

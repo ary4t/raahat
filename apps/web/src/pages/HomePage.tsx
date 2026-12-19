@@ -17,6 +17,7 @@ import { useI18n } from '../lib/i18n.tsx'
 import { remainingOpenForRequirement, usePlatform } from '../lib/platform-store.tsx'
 import { NEARBY_COLLECTION_CENTRES, type NeedUrgency } from '../lib/public-data.ts'
 import { Link, ROUTES, useRouter } from '../lib/router.tsx'
+import { DataEnvironmentBanner } from '../components/layout/DataEnvironmentBanner.tsx'
 import { Button } from '../components/ui/Button.tsx'
 import { Card, CardBody, CardFooter, CardHeader } from '../components/ui/Card.tsx'
 import { ProgressBar } from '../components/ui/ProgressBar.tsx'
@@ -99,6 +100,7 @@ export function HomePage() {
     <div>
       {/* 1. Expressive Hero Section */}
       <section className="container-stage pt-8 pb-12 sm:pt-12 sm:pb-16 lg:pt-14 lg:pb-20">
+        <DataEnvironmentBanner />
         <div className="grid items-center gap-10 lg:grid-cols-[1.08fr_0.92fr] lg:gap-12">
           <div>
             <StatusBadge tone="active" showDot>

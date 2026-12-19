@@ -1,5 +1,6 @@
 import { Amplify } from 'aws-amplify'
 import { generateClient } from 'aws-amplify/api'
+import { fetchAuthSession } from 'aws-amplify/auth'
 import type { Action, DemoState, Item, Urgency } from '@raahat/workflow'
 
 const outputs = import.meta.glob('../amplify_outputs.json', { eager: true, import: 'default' })
@@ -416,18 +417,89 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
   Amplify.configure(config)
   const client = generateClient()
 
+  async function resolvePublicAuthMode(): Promise<'userPool' | 'identityPool'> {
+    try {
+      const session = await fetchAuthSession()
+      return session.tokens?.accessToken ? 'userPool' : 'identityPool'
+    } catch {
+      return 'identityPool'
+    }
+  }
+
   return {
     async readPublicDiscovery(): Promise<PublicDiscoverySnapshot | null> {
       try {
         const result = await client.graphql<{ getPublicDiscovery: WirePublicResult }>({
           query: `query GetPublicDiscovery { getPublicDiscovery { ok version snapshot } }`,
-          authMode: 'identityPool',
+          authMode: await resolvePublicAuthMode(),
         })
         if (!('data' in result) || !result.data.getPublicDiscovery?.ok) return null
         return JSON.parse(result.data.getPublicDiscovery.snapshot) as PublicDiscoverySnapshot
       } catch {
         return null
       }
+    },
+    async listApprovedRequirements(category?: string, limit?: number): Promise<{
+      ok: boolean
+      code: string
+      message: string
+      itemsJson: string
+    }> {
+      const result = await client.graphql<{
+        listApprovedRequirements: { ok: boolean; code: string; message: string; itemsJson: string }
+      }>({
+        query: `query ListApprovedRequirements($category: String, $limit: Int) {
+          listApprovedRequirements(category: $category, limit: $limit) { ok code message itemsJson }
+        }`,
+        variables: {
+          ...(category ? { category } : {}),
+          ...(limit != null ? { limit } : {}),
+        },
+        authMode: await resolvePublicAuthMode(),
+      })
+      if (!('data' in result) || !result.data.listApprovedRequirements) {
+        throw new Error('Live requirements response missing')
+      }
+      return result.data.listApprovedRequirements
+    },
+    async publishApprovedRequirement(input: {
+      operationId: string
+      shelterId: string
+      category: string
+      itemTitle: string
+      quantity: number
+      conditionAccepted: string
+      urgency: string
+      deadlineLabel: string
+      description?: string
+      area?: string
+    }): Promise<{
+      ok: boolean
+      code: string
+      message: string
+      requirementJson: string | null
+    }> {
+      const result = await client.graphql<{
+        publishApprovedRequirement: { ok: boolean; code: string; message: string; requirementJson: string | null }
+      }>({
+        query: `mutation PublishApprovedRequirement(
+          $operationId: String!, $shelterId: String!, $category: String!, $itemTitle: String!,
+          $quantity: Int!, $conditionAccepted: String!, $urgency: String!, $deadlineLabel: String!,
+          $description: String, $area: String
+        ) {
+          publishApprovedRequirement(
+            operationId: $operationId, shelterId: $shelterId, category: $category, itemTitle: $itemTitle,
+            quantity: $quantity, conditionAccepted: $conditionAccepted, urgency: $urgency,
+            deadlineLabel: $deadlineLabel, description: $description, area: $area
+          ) { ok code message requirementJson }
+        }`,
+        variables: input,
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.publishApprovedRequirement) {
+        throw new Error('Publish requirement response missing')
+      }
+      return result.data.publishApprovedRequirement
     },
     async read(orgId?: string, shiftId?: string, eventOffset?: number, eventLimit?: number): Promise<Snapshot> {
       const result = await client.graphql<{ getRun: WireResult }>({

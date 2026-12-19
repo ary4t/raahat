@@ -1,5 +1,5 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
-import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import type { Schema } from './resource'
 import {
   applyCommand, canCommand, DEFAULT_ORG_ID, DEFAULT_SHIFT_ID, dispatchGroups, dispatchSnapshot,
@@ -8,6 +8,13 @@ import {
   restoreShiftBackup,
   type CombinedPlan, type CommandName, type Identity, type Ledger, type SplitPlan, type StoredLedger,
 } from '../../src/dispatch-ledger.ts'
+import {
+  APPROVED_REQ_GSI_PK,
+  toSafePublicRequirement,
+  validateAndBuildRequirementRecord,
+  type SafePublicRequirement,
+  type StoredApprovedRequirement,
+} from '../../src/unified-requirements.ts'
 
 type Receipt = {
   fingerprint: string
@@ -22,6 +29,8 @@ type Receipt = {
 }
 type QueryHandler = Schema['getRun']['functionHandler']
 type PublicDiscoveryHandler = Schema['getPublicDiscovery']['functionHandler']
+type ListRequirementsHandler = Schema['listApprovedRequirements']['functionHandler']
+type PublishRequirementHandler = Schema['publishApprovedRequirement']['functionHandler']
 type ExportHandler = Schema['exportShift']['functionHandler']
 type RestoreHandler = Schema['restoreShift']['functionHandler']
 type CommandHandler = Schema['runCommand']['functionHandler']
@@ -31,6 +40,8 @@ type InspectCodeHandler = Schema['inspectHandoffCode']['functionHandler']
 type PledgeStatusHandler = Schema['getDonorPledgeStatus']['functionHandler']
 type QueryEvent = Parameters<QueryHandler>[0]
 type PublicDiscoveryEvent = Parameters<PublicDiscoveryHandler>[0]
+type ListRequirementsEvent = Parameters<ListRequirementsHandler>[0]
+type PublishRequirementEvent = Parameters<PublishRequirementHandler>[0]
 type ExportEvent = Parameters<ExportHandler>[0]
 type RestoreEvent = Parameters<RestoreHandler>[0]
 type CommandEvent = Parameters<CommandHandler>[0]
@@ -111,6 +122,135 @@ export const getPublicDiscovery = (async () => {
     snapshot: JSON.stringify(snapshot),
   }
 }) satisfies PublicDiscoveryHandler
+
+export const listApprovedRequirements = (async (event: ListRequirementsEvent) => {
+  const categoryFilter = event.arguments?.category?.trim()
+  const rawLimit = event.arguments?.limit
+  const limit = typeof rawLimit === 'number' && Number.isSafeInteger(rawLimit) && rawLimit > 0
+    ? Math.min(100, rawLimit)
+    : 50
+  try {
+    const queryResult = await db.send(new QueryCommand({
+      TableName: table,
+      IndexName: 'gsi1',
+      KeyConditionExpression: 'gsi1pk = :pk',
+      ExpressionAttributeValues: { ':pk': APPROVED_REQ_GSI_PK },
+      ScanIndexForward: true,
+      Limit: limit,
+    }))
+    const rawItems = (queryResult.Items ?? []) as Partial<StoredApprovedRequirement>[]
+    const items: SafePublicRequirement[] = []
+    for (const raw of rawItems) {
+      const safe = toSafePublicRequirement(raw)
+      if (!safe) continue
+      if (categoryFilter && categoryFilter !== 'All' && safe.category !== categoryFilter) continue
+      items.push(safe)
+    }
+    return {
+      ok: true,
+      code: 'OK',
+      message: '',
+      itemsJson: JSON.stringify(items),
+    }
+  } catch (error) {
+    console.error(JSON.stringify({
+      metric: 'ListRequirementsFailure',
+      error: error instanceof Error ? error.name : 'UnknownError',
+    }))
+    return {
+      ok: false,
+      code: 'UNAVAILABLE',
+      message: 'Live requirements service is temporarily unavailable.',
+      itemsJson: '[]',
+    }
+  }
+}) satisfies ListRequirementsHandler
+
+export const publishApprovedRequirement = (async (event: PublishRequirementEvent) => {
+  const caller = identityOf(event.identity)
+  const nowIso = new Date().toISOString()
+  const built = validateAndBuildRequirementRecord(caller, event.arguments, nowIso)
+  if (!built.ok) {
+    return {
+      ok: false,
+      code: built.code,
+      message: built.message,
+      requirementJson: null,
+    }
+  }
+
+  const receiptKey = `OP#REQ#${caller!.sub}#${event.arguments.operationId}`
+  const existingReceipt = await read<{
+    fingerprint: string
+    requirement?: SafePublicRequirement
+    code?: string
+    message?: string
+  }>(receiptKey)
+  if (existingReceipt) {
+    if (existingReceipt.fingerprint !== built.fingerprint) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: 'Reuse a new operationId for different requirement details.',
+        requirementJson: null,
+      }
+    }
+    return {
+      ok: true,
+      code: existingReceipt.code ?? 'OK',
+      message: existingReceipt.message ?? 'Requirement already published.',
+      requirementJson: existingReceipt.requirement ? JSON.stringify(existingReceipt.requirement) : null,
+    }
+  }
+
+  const safe = toSafePublicRequirement(built.record)!
+  const expiresAt = Math.floor(Date.now() / 1000) + RECEIPT_TTL_SECONDS
+  try {
+    await db.send(new TransactWriteCommand({
+      TransactItems: [
+        {
+          Put: {
+            TableName: table,
+            Item: built.record,
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+        {
+          Put: {
+            TableName: table,
+            Item: {
+              pk: receiptKey,
+              fingerprint: built.fingerprint,
+              requirement: safe,
+              code: 'OK',
+              message: 'Requirement published to live directory.',
+              expiresAt,
+            },
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+      ],
+    }))
+    return {
+      ok: true,
+      code: 'OK',
+      message: 'Requirement published to live directory.',
+      requirementJson: JSON.stringify(safe),
+    }
+  } catch (error) {
+    console.error(JSON.stringify({
+      metric: 'PublishRequirementFailure',
+      shelterId: built.record.shelterId,
+      error: error instanceof Error ? error.name : 'UnknownError',
+    }))
+    return {
+      ok: false,
+      code: 'UNAVAILABLE',
+      message: 'Could not persist requirement to AWS right now. Retry with the same action.',
+      requirementJson: null,
+    }
+  }
+}) satisfies PublishRequirementHandler
 
 export const getRun = (async (event: QueryEvent) => {
   const caller = identityOf(event.identity)
@@ -421,6 +561,8 @@ export const runCommand = (async (event: CommandEvent) => {
 type DispatchEvent = (
   | QueryEvent
   | PublicDiscoveryEvent
+  | ListRequirementsEvent
+  | PublishRequirementEvent
   | ExportEvent
   | RestoreEvent
   | CommandEvent
@@ -437,6 +579,8 @@ export async function handler(event: DispatchEvent) {
   const fieldName = event.fieldName ?? event.info?.fieldName
   switch (fieldName) {
     case 'getPublicDiscovery': return getPublicDiscovery()
+    case 'listApprovedRequirements': return listApprovedRequirements(event as ListRequirementsEvent)
+    case 'publishApprovedRequirement': return publishApprovedRequirement(event as PublishRequirementEvent)
     case 'getRun': return getRun(event as QueryEvent)
     case 'exportShift': return exportShift(event as ExportEvent)
     case 'restoreShift': return restoreShift(event as RestoreEvent)

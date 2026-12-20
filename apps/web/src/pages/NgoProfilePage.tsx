@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { ArrowLeft, ArrowRight, Building2, Clock, Flag, HeartHandshake, MapPin, PackageCheck } from 'lucide-react'
 import { NEARBY_COLLECTION_CENTRES } from '../lib/public-data.ts'
 import { Link, ROUTES } from '../lib/router.tsx'
+import { DataEnvironmentBanner } from '../components/layout/DataEnvironmentBanner.tsx'
+import { Alert } from '../components/ui/Alert.tsx'
 import { Button } from '../components/ui/Button.tsx'
 import { Card, CardBody, CardFooter, CardHeader } from '../components/ui/Card.tsx'
 import { IssueReportForm } from '../components/ui/IssueReportForm.tsx'
@@ -39,9 +41,12 @@ export function NgoProfilePage({ ngoId }: { ngoId: string }) {
   }
 
   const generalDonateUrl = `${ROUTES.donate}?ngo=${encodeURIComponent(ngo.id)}&general=1&mode=supplies`
+  const isFullCentre = Boolean(ngo.capacityFull)
 
   return (
     <div className="container-grid py-8 sm:py-12">
+      <DataEnvironmentBanner />
+
       <Link
         to={ROUTES.ngos}
         className="inline-flex items-center gap-1.5 text-[14px] font-medium text-[var(--ink-secondary)] no-underline hover:text-[var(--ink-primary)]"
@@ -50,6 +55,22 @@ export function NgoProfilePage({ ngoId }: { ngoId: string }) {
         Back to Find NGOs
       </Link>
 
+      {isFullCentre && (
+        <Alert
+          tone="warning"
+          className="mt-4"
+          title="Collection centre currently at full capacity"
+          action={
+            <Button to={ROUTES.ngos} variant="secondary" size="sm">
+              Find open nearby hubs
+            </Button>
+          }
+        >
+          New general drop-offs at {ngo.name} are paused while existing shelves clear. You can deliver directly to a
+          partner shelter below or choose another open NGO hub.
+        </Alert>
+      )}
+
       <section className="mt-5 overflow-hidden rounded-[var(--radius-xl)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] shadow-[var(--shadow-stage)]">
         <img src={ngo.imageUrl} alt={ngo.imageAlt} className="aspect-[16/9] max-h-[360px] w-full object-cover" />
         <div className="p-6 sm:p-8">
@@ -57,9 +78,11 @@ export function NgoProfilePage({ ngoId }: { ngoId: string }) {
             <VerificationBadge
               status={ngo.verificationStatus ?? (ngo.verified ? 'verified' : 'pending_verification')}
             />
+            {isFullCentre && <StatusBadge tone="urgent">At full capacity</StatusBadge>}
             <span className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--ink-secondary)]">
               <MapPin className="h-3.5 w-3.5 text-[var(--primary)]" />
-              {ngo.area} · ~{ngo.distanceKm.toFixed(1)} km
+              {ngo.area}
+              {typeof ngo.distanceKm === 'number' ? ` · ~${ngo.distanceKm.toFixed(1)} km` : ''}
             </span>
           </div>
           {ngo.verificationNote && (
@@ -75,38 +98,45 @@ export function NgoProfilePage({ ngoId }: { ngoId: string }) {
 
       <div className="mt-8 grid gap-8 lg:grid-cols-[1.4fr_0.9fr] lg:items-start">
         <div className="space-y-6">
-          {/* Custody Transfer Clarity */}
+          {/* What Happens After Intake & Custody Clarity */}
           <Card variant="tinted" tint="sky">
             <CardHeader>
               <div className="flex items-center gap-2">
                 <HeartHandshake className="h-5 w-5 text-[var(--primary)]" />
-                <h2 className="type-h3 text-[var(--ink-primary)]">How custody works when donating here</h2>
+                <h2 className="type-h3 text-[var(--ink-primary)]">What happens after intake &amp; custody transfer</h2>
               </div>
             </CardHeader>
-            <CardBody className="space-y-2 text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
+            <CardBody className="space-y-3 text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
               <p>{ngo.custodyNote}</p>
-              <p>
-                If you have items to give without a specific shelter in mind, choose a{' '}
-                <strong className="text-[var(--ink-primary)]">general donation</strong>—your supplies stay in{' '}
-                {ngo.name}&apos;s verified inventory until allocated to a matching shelter requirement.
-              </p>
+              <ol className="space-y-1.5 list-decimal pl-5 m-0 text-[13.5px]">
+                <li>Desk coordinator inspects item condition and confirms physical intake.</li>
+                <li>Accepted supplies enter {ngo.name}&apos;s managed inventory (separate from shelter receipts).</li>
+                <li>Stock is allocated to partner shelter requests below and confirmed on shelter delivery.</li>
+              </ol>
             </CardBody>
           </Card>
 
-          {/* Accepted Categories & Drop-off Location */}
+          {/* Accepted Categories, Service Areas & Drop-off Hours */}
           <Card>
             <CardHeader>
-              <h2 className="type-h3 text-[var(--ink-primary)]">Accepted donations &amp; drop-off details</h2>
+              <h2 className="type-h3 text-[var(--ink-primary)]">Accepted donations, capacity &amp; drop-off details</h2>
             </CardHeader>
             <CardBody className="space-y-4 text-[14px] text-[var(--ink-secondary)]">
-              <div>
-                <p className="font-semibold text-[var(--ink-primary)]">Accepted item categories</p>
-                <div className="mt-2 flex flex-wrap gap-2">
-                  {ngo.acceptedCategories.map(cat => (
-                    <StatusBadge key={cat} tone="active">
-                      {cat}
-                    </StatusBadge>
-                  ))}
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <p className="font-semibold text-[var(--ink-primary)]">Accepted item categories</p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {ngo.acceptedCategories.map(cat => (
+                      <StatusBadge key={cat} tone="active">
+                        {cat}
+                      </StatusBadge>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <p className="font-semibold text-[var(--ink-primary)]">Service areas &amp; capacity</p>
+                  <p className="mt-1 text-[13.5px]">{ngo.serviceAreas ?? ngo.area}</p>
+                  <p className="mt-0.5 text-[13px] font-medium text-[var(--primary)]">{ngo.capacityStatus}</p>
                 </div>
               </div>
 
@@ -130,17 +160,21 @@ export function NgoProfilePage({ ngoId }: { ngoId: string }) {
             </CardBody>
           </Card>
 
-          {/* Partner Shelters */}
+          {/* Targeted Shelter Partnerships vs General Inventory */}
           <Card>
             <CardHeader>
               <div className="flex items-center gap-2">
                 <Building2 className="h-5 w-5 text-[var(--primary)]" />
                 <h2 className="type-h3 text-[var(--ink-primary)]">
-                  Partner shelters ({ngo.partnerShelters.length})
+                  Targeted partner shelters ({ngo.partnerShelters.length})
                 </h2>
               </div>
             </CardHeader>
             <CardBody>
+              <p className="mb-3 text-[13px] text-[var(--ink-secondary)]">
+                Choose a specific shelter below to tie your donation directly to an open shelter need, or use the
+                general inventory option in the panel.
+              </p>
               <ul className="divide-y divide-[var(--border-subtle)] list-none p-0 m-0">
                 {ngo.partnerShelters.map(shelter => (
                   <li key={shelter.id} className="flex flex-wrap items-center justify-between gap-2 py-3 first:pt-0 last:pb-0">
@@ -149,7 +183,7 @@ export function NgoProfilePage({ ngoId }: { ngoId: string }) {
                       <p className="text-[13px] text-[var(--ink-secondary)]">{shelter.area}</p>
                     </div>
                     <Button to={`/shelters/${shelter.id}`} variant="ghost" size="sm" rightIcon={<ArrowRight className="h-3.5 w-3.5" />}>
-                      View shelter needs
+                      View targeted shelter needs
                     </Button>
                   </li>
                 ))}
@@ -172,7 +206,7 @@ export function NgoProfilePage({ ngoId }: { ngoId: string }) {
                 className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--ink-tertiary)] hover:text-[var(--error-ink)] cursor-pointer"
               >
                 <Flag className="h-3.5 w-3.5" />
-                Report an issue or concern about this organisation
+                Report a concern without exposing private contacts
               </button>
             )}
           </div>
@@ -189,22 +223,24 @@ export function NgoProfilePage({ ngoId }: { ngoId: string }) {
 
             <div className="mt-5 space-y-3">
               <Button
-                to={generalDonateUrl}
+                to={isFullCentre ? undefined : generalDonateUrl}
+                disabled={isFullCentre}
                 variant="primary"
                 size="lg"
                 fullWidth
                 leftIcon={<PackageCheck className="h-4.5 w-4.5" />}
                 rightIcon={<ArrowRight className="h-4 w-4" />}
               >
-                Donate here (General inventory)
+                {isFullCentre ? 'Centre full — intake paused' : 'Donate to general inventory'}
               </Button>
               <Button to={ROUTES.explore} variant="secondary" size="md" fullWidth>
-                Or pick a specific shelter need
+                Or pick a targeted shelter request
               </Button>
             </div>
 
             <p className="mt-4 text-[12.5px] leading-relaxed text-[var(--ink-tertiary)]">
-              General donations are held safely in {ngo.name} inventory until matched to an active shelter need.
+              General inventory stays with {ngo.name} until allocated to a matching shelter—unlike targeted pledges
+              which immediately reserve open shelter capacity.
             </p>
           </Card>
         </aside>

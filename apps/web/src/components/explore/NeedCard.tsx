@@ -1,5 +1,7 @@
 import type { MouseEvent } from 'react'
 import { ArrowRight, CalendarClock, MapPin } from 'lucide-react'
+import { formatDistanceLabel } from '@raahat/workflow'
+import { useI18nOptional } from '../../lib/i18n.tsx'
 import { remainingOpenForRequirement, type PlatformRequirement } from '../../lib/platform-store.tsx'
 import type { NeedUrgency } from '../../lib/public-data.ts'
 import { Link, ROUTES, useRouter } from '../../lib/router.tsx'
@@ -17,111 +19,136 @@ const URGENCY_BADGE: Record<NeedUrgency, { label: string; tone: StatusTone }> = 
 
 interface NeedCardProps {
   need: PlatformRequirement
+  selected?: boolean
+  onSelectCard?: () => void
+  onQuickSaveReturn?: () => void
 }
 
-export function NeedCard({ need }: NeedCardProps) {
+export function NeedCard({ need, selected = false, onSelectCard, onQuickSaveReturn }: NeedCardProps) {
   const { navigate } = useRouter()
+  const { t } = useI18nOptional()
   const remaining = remainingOpenForRequirement(need)
   const pipeline = need.promised + need.reserved + need.inTransit
   const shelterProfileUrl = `/shelters/${need.shelterId}`
   const contributeUrl = `${ROUTES.donate}?shelter=${encodeURIComponent(need.shelterId)}&need=${encodeURIComponent(need.id)}`
   const urgency = URGENCY_BADGE[need.urgency]
+  const urgencyLabel = t(`status.${need.urgency}`)
+  const isFulfilled = remaining <= 0
 
   const handleCardClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null
     if (target?.closest('a, button')) return
+    if (onSelectCard) {
+      onSelectCard()
+      return
+    }
+    onQuickSaveReturn?.()
     navigate(shelterProfileUrl)
   }
+
+  const distanceText =
+    need.addressPrivacy === 'protected'
+      ? t('need.protectedArea')
+      : typeof need.distanceKm === 'number'
+        ? formatDistanceLabel(need.distanceKm, need.distanceKind ?? 'straight_line_estimate')
+        : null
 
   return (
     <Card
       padding="none"
       interactive
       onClick={handleCardClick}
-      className="flex h-full cursor-pointer flex-col justify-between overflow-hidden"
+      className={`flex h-full cursor-pointer flex-col justify-between overflow-hidden ${
+        selected ? 'border-[var(--primary)] ring-2 ring-[var(--primary)]/30' : ''
+      }`}
     >
       <div>
-        <Link to={shelterProfileUrl} className="block relative aspect-[16/10] w-full overflow-hidden bg-[var(--surface-container-low)]">
+        <Link
+          to={shelterProfileUrl}
+          onClick={() => onQuickSaveReturn?.()}
+          className="block relative h-36 sm:h-40 w-full overflow-hidden bg-[var(--surface-container-low)]"
+        >
           <img
             src={need.imageUrl}
             alt={need.imageAlt}
+            width={1080}
+            height={720}
+            sizes="(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 33vw"
+            decoding="async"
             className="h-full w-full object-cover transition-transform duration-300 hover:scale-[1.02]"
             loading="lazy"
           />
-          <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
-            <StatusBadge tone={urgency.tone} showDot>
-              {urgency.label}
+          <div className="absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">
+            <StatusBadge tone={isFulfilled ? 'verified' : urgency.tone} showDot={!isFulfilled}>
+              {isFulfilled ? t('need.fulfilledJustNow') : urgencyLabel}
             </StatusBadge>
             <VerificationBadge status={need.verificationStatus} compact />
           </div>
-          <span className="absolute right-3 bottom-3 rounded-[var(--radius-pill)] bg-black/65 px-2.5 py-0.5 text-[11.5px] font-medium text-white backdrop-blur-xs">
+          <span className="absolute right-2.5 bottom-2.5 rounded-[var(--radius-pill)] bg-black/65 px-2.5 py-0.5 text-[11px] font-medium text-white backdrop-blur-xs">
             {need.category}
           </span>
         </Link>
 
-        <div className="p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-[var(--ink-secondary)]">
-            <span className="inline-flex items-center gap-1 font-medium">
+        <div className="p-3.5 sm:p-4">
+          <div className="flex flex-wrap items-center justify-between gap-1.5 text-[12px] text-[var(--ink-secondary)]">
+            <span className="inline-flex items-center gap-1 font-medium truncate max-w-full">
               <MapPin className="h-3.5 w-3.5 shrink-0 text-[var(--primary)]" />
-              <span>{need.area}</span>
+              <span className="truncate">{need.area}</span>
             </span>
-            {typeof need.distanceKm === 'number' && (
-              <span className="font-mono text-[12px] text-[var(--ink-tertiary)]">
-                ~{need.distanceKm.toFixed(1)} km
+            {distanceText && (
+              <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">
+                {distanceText}
               </span>
             )}
           </div>
 
-          <h2 className="mt-2 text-[18px] font-semibold leading-snug text-[var(--ink-primary)]">
-            <Link to={shelterProfileUrl} className="text-inherit no-underline hover:text-[var(--primary)]">
+          <h2 className="mt-1.5 text-[16.5px] font-semibold leading-snug text-[var(--ink-primary)]">
+            <Link
+              to={shelterProfileUrl}
+              onClick={() => onQuickSaveReturn?.()}
+              className="text-inherit no-underline hover:text-[var(--primary)]"
+            >
               {need.itemTitle}
             </Link>
           </h2>
-          <p className="mt-0.5 text-[14px] font-medium text-[var(--ink-secondary)]">{need.shelterName}</p>
-
-          <dl className="mt-3 grid grid-cols-3 gap-2 rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-2 text-center">
-            <div>
-              <dt className="text-[11px] text-[var(--ink-tertiary)]">Requested</dt>
-              <dd className="font-mono text-[14px] font-semibold tabular-nums text-[var(--ink-primary)]">
-                {need.requested}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[11px] text-[var(--ink-tertiary)]">Received</dt>
-              <dd className="font-mono text-[14px] font-semibold tabular-nums text-[var(--accent-mint)]">
-                {need.received}
-              </dd>
-            </div>
-            <div>
-              <dt className="text-[11px] text-[var(--ink-tertiary)]">Remaining</dt>
-              <dd className="font-mono text-[14px] font-semibold tabular-nums text-[var(--primary)]">
-                {remaining}
-              </dd>
-            </div>
-          </dl>
+          <p className="mt-0.5 text-[13px] font-medium text-[var(--ink-secondary)] truncate">{need.shelterName}</p>
 
           <ProgressBar
-            className="mt-3.5"
+            className="mt-3"
             total={need.requested}
             confirmed={need.received}
             promised={pipeline}
             showLegend
           />
 
-          <p className="mt-3 inline-flex items-center gap-1.5 text-[12.5px] text-[var(--ink-secondary)]">
+          <p className="mt-2.5 inline-flex items-center gap-1.5 text-[12px] text-[var(--ink-secondary)]">
             <CalendarClock className="h-3.5 w-3.5 shrink-0 text-[var(--ink-tertiary)]" />
             <span>{need.deadlineLabel}</span>
           </p>
         </div>
       </div>
 
-      <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] px-5 py-3.5">
-        <Link to={shelterProfileUrl} className="editorial-link text-[13.5px] font-medium">
-          View shelter
+      <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3.5 py-3 sm:px-4">
+        <Link
+          to={shelterProfileUrl}
+          onClick={() => onQuickSaveReturn?.()}
+          className="editorial-link text-[13px] font-medium"
+        >
+          {t('need.viewShelter')}
         </Link>
-        <Button to={contributeUrl} variant="primary" size="sm" rightIcon={<ArrowRight className="h-3.5 w-3.5" />}>
-          I can help
-        </Button>
+        {isFulfilled ? (
+          <Button
+            to={`${ROUTES.ngos}?q=${encodeURIComponent(need.category)}`}
+            variant="secondary"
+            size="sm"
+          >
+            {t('need.seeAlternatives')}
+          </Button>
+        ) : (
+          <Button to={contributeUrl} variant="primary" size="sm" rightIcon={<ArrowRight className="h-3.5 w-3.5" />}>
+            {t('need.iCanHelp')}
+          </Button>
+        )}
       </div>
     </Card>
   )

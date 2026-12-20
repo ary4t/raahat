@@ -1,3 +1,5 @@
+import type { DistanceKind, GeoCoordinates } from '@raahat/workflow'
+
 export type NeedUrgency = 'normal' | 'urgent' | 'critical'
 export type VerificationState = 'verified' | 'pending_verification' | 'action_required'
 
@@ -24,6 +26,9 @@ export interface ShelterRequirement {
   shelterName: string
   area: string
   distanceKm: number | null
+  distanceKind?: DistanceKind
+  addressPrivacy?: 'public' | 'protected'
+  publicCoordinates?: GeoCoordinates | null
   verified: boolean
   verificationStatus?: VerificationState
   category: NeedCategory
@@ -51,10 +56,15 @@ export interface ShelterSummary {
   id: string
   name: string
   area: string
-  distanceKm: number
+  distanceKm: number | null
+  distanceKind?: DistanceKind
+  addressPrivacy?: 'public' | 'protected'
+  publicCoordinates?: GeoCoordinates | null
   verified: boolean
   verificationStatus?: VerificationState
   verificationNote?: string
+  operationalStatus?: 'open' | 'closed'
+  closureReason?: string
   intro: string
   aboutDetails: string
   servingSummary: string
@@ -76,13 +86,17 @@ export interface CollectionCentreSummary {
   id: string
   name: string
   area: string
-  distanceKm: number
+  distanceKm: number | null
+  distanceKind?: DistanceKind
+  publicCoordinates?: GeoCoordinates | null
   verified: boolean
   verificationStatus?: VerificationState
   verificationNote?: string
   hours: string
   acceptedCategories: NeedCategory[]
   capacityStatus: string
+  capacityFull?: boolean
+  serviceAreas?: string
   partnerSheltersCount: number
   about: string
   dropOffAddress: string
@@ -100,7 +114,9 @@ export const SHELTER_SUMMARIES: Record<string, ShelterSummary> = {
     id: 'shelter-basera',
     name: 'Basera Night Shelter',
     area: 'Kashmere Gate, North Delhi',
-    distanceKm: 2.1,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.6675, lng: 77.2286 },
     verified: true,
     intro:
       'Provides safe overnight beds, warm bedding, and evening meals for daily-wage workers and elderly residents near North Delhi transit hubs.',
@@ -144,7 +160,10 @@ export const SHELTER_SUMMARIES: Record<string, ShelterSummary> = {
     id: 'shelter-umeed',
     name: 'Umeed Women & Child Shelter',
     area: 'Lajpat Nagar II, South Delhi',
-    distanceKm: 4.6,
+    distanceKm: null,
+    distanceKind: 'protected_area',
+    addressPrivacy: 'protected',
+    publicCoordinates: null,
     verified: true,
     intro:
       'Supports women and children in transition with safe accommodation, winter clothing, hygiene essentials, and school continuity support.',
@@ -183,7 +202,9 @@ export const SHELTER_SUMMARIES: Record<string, ShelterSummary> = {
     id: 'shelter-seva-kunj',
     name: 'Seva Kunj Community Home',
     area: 'Mayur Vihar Phase 1, East Delhi',
-    distanceKm: 5.8,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.609, lng: 77.2945 },
     verified: true,
     intro:
       'Runs an evening community kitchen and senior care wing serving low-income families across East Delhi.',
@@ -219,7 +240,9 @@ export const SHELTER_SUMMARIES: Record<string, ShelterSummary> = {
     id: 'shelter-navjyoti',
     name: 'Navjyoti Care Residence',
     area: 'Sarai Rohilla, Central Delhi',
-    distanceKm: 3.2,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.6645, lng: 77.1862 },
     verified: true,
     intro:
       'Offers convalescent shelter beds and basic first-aid support for recovering patients discharged without family support.',
@@ -253,10 +276,14 @@ export const SHELTER_SUMMARIES: Record<string, ShelterSummary> = {
     id: 'shelter-nirmal',
     name: 'Nirmal Winter Camp',
     area: 'Nizamuddin East, South East Delhi',
-    distanceKm: 8.4,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.5884, lng: 77.2535 },
     verified: false,
     verificationStatus: 'pending_verification',
     verificationNote: 'Municipal winter camp permit review in progress.',
+    operationalStatus: 'closed',
+    closureReason: 'Closed temporarily for municipal safety inspection until next week. Please donate via partner NGO Hamdard Care Point.',
     intro:
       'Seasonal winter relief shelter operated by neighbourhood volunteers providing warm mats, tarps, and hot tea.',
     aboutDetails:
@@ -282,6 +309,38 @@ export const SHELTER_SUMMARIES: Record<string, ShelterSummary> = {
       },
     ],
   },
+  'shelter-hamirpur': {
+    id: 'shelter-hamirpur',
+    name: 'Shakti Night Shelter Hamirpur',
+    area: 'Hamirpur Bus Stand, Hamirpur, HP',
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 31.6862, lng: 76.5213 },
+    verified: true,
+    intro:
+      'Mountain winter night shelter near Hamirpur ISBT supporting transit workers, elderly travellers, and hill-district families during cold waves.',
+    aboutDetails:
+      'Accepts warm woollen blankets, thermal wear, and sealed dry rations throughout the Himachal winter season.',
+    servingSummary: '48 winter beds · Municipal shelter',
+    acceptsUsedItems: true,
+    conditionPolicy: 'Clean, freshly washed heavy woollen blankets and thermal jackets.',
+    acceptedCategories: ['Blankets', 'Clothing', 'Food'],
+    directDeliveryAvailable: true,
+    directDeliveryHours: 'Daily · 7:30 AM – 9:00 PM',
+    partnerNgos: [{ id: 'ngo-hamirpur', name: 'Beas Valley Relief Point', area: 'Gandhi Chowk, Hamirpur' }],
+    publicAddressApproved: true,
+    publicLocationNote: 'Municipal Transit Wing, beside Hamirpur Bus Stand.',
+    directionsText: 'Enter through the courtyard gate opposite the Hamirpur Bus Stand waiting shed.',
+    privacyNote: 'Public courtyard reception is open for daytime drop-offs; guest rooms stay private.',
+    coverImageUrl: '/images/shelter-blankets-warmth.jpg',
+    gallery: [
+      {
+        url: '/images/shelter-blankets-warmth.jpg',
+        alt: 'Stacked woollen blankets inside Shakti Night Shelter Hamirpur',
+        caption: 'Winter blanket shelf intake desk',
+      },
+    ],
+  },
 }
 
 export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
@@ -290,7 +349,9 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     shelterId: 'shelter-basera',
     shelterName: 'Basera Night Shelter',
     area: 'Kashmere Gate, North Delhi',
-    distanceKm: 2.1,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.6675, lng: 77.2286 },
     verified: true,
     category: 'Blankets',
     itemTitle: 'Heavy woollen blankets',
@@ -311,7 +372,9 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     shelterId: 'shelter-basera',
     shelterName: 'Basera Night Shelter',
     area: 'Kashmere Gate, North Delhi',
-    distanceKm: 2.1,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.6675, lng: 77.2286 },
     verified: true,
     category: 'Clothing',
     itemTitle: 'Adult winter jackets (M/L)',
@@ -332,7 +395,9 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     shelterId: 'shelter-basera',
     shelterName: 'Basera Night Shelter',
     area: 'Kashmere Gate, North Delhi',
-    distanceKm: 2.1,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.6675, lng: 77.2286 },
     verified: true,
     category: 'Food',
     itemTitle: 'Ready dry ration & tea kits',
@@ -353,7 +418,10 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     shelterId: 'shelter-umeed',
     shelterName: 'Umeed Women & Child Shelter',
     area: 'Lajpat Nagar II, South Delhi',
-    distanceKm: 4.6,
+    distanceKm: null,
+    distanceKind: 'protected_area',
+    addressPrivacy: 'protected',
+    publicCoordinates: null,
     verified: true,
     category: 'Clothing',
     itemTitle: 'Winter jackets (Women & Kids)',
@@ -374,7 +442,9 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     shelterId: 'shelter-seva-kunj',
     shelterName: 'Seva Kunj Community Home',
     area: 'Mayur Vihar Phase 1, East Delhi',
-    distanceKm: 5.8,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.609, lng: 77.2945 },
     verified: true,
     category: 'Food',
     itemTitle: 'Dry winter ration kits (5 kg)',
@@ -395,7 +465,9 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     shelterId: 'shelter-navjyoti',
     shelterName: 'Navjyoti Care Residence',
     area: 'Sarai Rohilla, Central Delhi',
-    distanceKm: 3.2,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.6645, lng: 77.1862 },
     verified: true,
     category: 'Medicines',
     itemTitle: 'Basic first-aid & ORS kits',
@@ -416,7 +488,10 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     shelterId: 'shelter-umeed',
     shelterName: 'Umeed Women & Child Shelter',
     area: 'Lajpat Nagar II, South Delhi',
-    distanceKm: 4.6,
+    distanceKm: null,
+    distanceKind: 'protected_area',
+    addressPrivacy: 'protected',
+    publicCoordinates: null,
     verified: true,
     category: 'Hygiene Products',
     itemTitle: 'Sanitary pads & winter soap kits',
@@ -437,7 +512,9 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     shelterId: 'shelter-nirmal',
     shelterName: 'Nirmal Winter Camp',
     area: 'Nizamuddin East, South East Delhi',
-    distanceKm: 8.4,
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 28.5884, lng: 77.2535 },
     verified: false,
     verificationStatus: 'pending_verification',
     category: 'Other Essentials',
@@ -454,6 +531,29 @@ export const SHELTER_REQUIREMENTS: ShelterRequirement[] = [
     imageAlt: 'Warm bedding and winter mats stacked neatly on wooden shelves',
     mapPosition: { x: 66, y: 60 },
   },
+  {
+    id: 'need-hamirpur-blankets',
+    shelterId: 'shelter-hamirpur',
+    shelterName: 'Shakti Night Shelter Hamirpur',
+    area: 'Hamirpur Bus Stand, Hamirpur, HP',
+    distanceKm: null,
+    addressPrivacy: 'public',
+    publicCoordinates: { lat: 31.6862, lng: 76.5213 },
+    verified: true,
+    category: 'Blankets',
+    itemTitle: 'Heavy thermal blankets (hill winter)',
+    conditionAccepted: 'New or freshly washed clean',
+    requested: 24,
+    received: 8,
+    promised: 4,
+    deadlineLabel: 'Needed within 48 hours',
+    deadlineHours: 48,
+    urgency: 'urgent',
+    addedDaysAgo: 0,
+    imageUrl: '/images/shelter-blankets-warmth.jpg',
+    imageAlt: 'Heavy winter woollen blankets stacked at Shakti Night Shelter Hamirpur',
+    mapPosition: { x: 30, y: 18 },
+  },
 ]
 
 export const FEATURED_SHELTER_NEEDS = [
@@ -467,7 +567,8 @@ export const NEARBY_COLLECTION_CENTRES: CollectionCentreSummary[] = [
     id: 'ngo-saanjh',
     name: 'Saanjh Relief Hub',
     area: 'Connaught Place, Central Delhi',
-    distanceKm: 1.4,
+    distanceKm: null,
+    publicCoordinates: { lat: 28.6315, lng: 77.2167 },
     verified: true,
     hours: 'Open daily · 9:00 AM – 8:00 PM',
     acceptedCategories: ['Blankets', 'Clothing', 'Hygiene Products'],
@@ -494,7 +595,8 @@ export const NEARBY_COLLECTION_CENTRES: CollectionCentreSummary[] = [
     id: 'ngo-asha-kiran',
     name: 'Aasha Kiran Collection Centre',
     area: 'Rohini Sector 7, North West Delhi',
-    distanceKm: 3.9,
+    distanceKm: null,
+    publicCoordinates: { lat: 28.7041, lng: 77.118 },
     verified: true,
     hours: 'Mon – Sat · 10:00 AM – 7:00 PM',
     acceptedCategories: ['Blankets', 'Food', 'Medicines'],
@@ -520,7 +622,8 @@ export const NEARBY_COLLECTION_CENTRES: CollectionCentreSummary[] = [
     id: 'ngo-hamdard',
     name: 'Hamdard Care Point',
     area: 'Okhla Phase II, South East Delhi',
-    distanceKm: 6.2,
+    distanceKm: null,
+    publicCoordinates: { lat: 28.5355, lng: 77.2732 },
     verified: true,
     hours: 'Open daily · 8:30 AM – 6:30 PM',
     acceptedCategories: ['Clothing', 'Food', 'Other Essentials'],
@@ -547,7 +650,8 @@ export const NEARBY_COLLECTION_CENTRES: CollectionCentreSummary[] = [
     id: 'ngo-seva-sangam',
     name: 'Seva Sangam Neighbourhood Desk',
     area: 'Janakpuri District Centre, West Delhi',
-    distanceKm: 9.1,
+    distanceKm: null,
+    publicCoordinates: { lat: 28.6289, lng: 77.0819 },
     verified: false,
     verificationStatus: 'action_required',
     verificationNote: 'Action required: Please re-upload a readable copy of your trust registration certificate.',
@@ -566,5 +670,57 @@ export const NEARBY_COLLECTION_CENTRES: CollectionCentreSummary[] = [
     imageAlt: 'Volunteers sorting winter clothes at Seva Sangam collection desk',
     mapPosition: { x: 16, y: 58 },
     searchKeywords: ['winter clothes', 'sweaters', 'blankets', 'hygiene'],
+  },
+  {
+    id: 'ngo-hamirpur',
+    name: 'Beas Valley Relief Point',
+    area: 'Gandhi Chowk, Hamirpur, HP',
+    distanceKm: null,
+    publicCoordinates: { lat: 31.6895, lng: 76.5235 },
+    verified: true,
+    hours: 'Mon – Sat · 9:00 AM – 6:30 PM',
+    acceptedCategories: ['Blankets', 'Clothing', 'Food', 'Medicines'],
+    capacityStatus: 'Accepting hill-winter drop-offs',
+    serviceAreas: 'Hamirpur Town, Nadaun Road, Sujanpur block',
+    partnerSheltersCount: 1,
+    about:
+      'Hamirpur district collection centre receiving blankets, woollens, and dry food for hill-region shelters across Hamirpur.',
+    dropOffAddress: 'Civic Hall Counter, Gandhi Chowk, Hamirpur, HP 177001',
+    directions: '50 metres north of Gandhi Chowk fountain opposite District Library.',
+    custodyNote:
+      'Once accepted at Beas Valley Relief Point, local volunteers handle winter sorting and onward delivery to Hamirpur shelters.',
+    partnerShelters: [{ id: 'shelter-hamirpur', name: 'Shakti Night Shelter Hamirpur', area: 'Hamirpur Bus Stand' }],
+    imageUrl: '/images/shelter-blankets-warmth.jpg',
+    imageAlt: 'Blankets sorted neatly at Beas Valley Relief Point in Hamirpur',
+    mapPosition: { x: 32, y: 20 },
+    searchKeywords: ['hamirpur', '177001', 'blankets', 'winter clothes', 'himachal'],
+  },
+  {
+    id: 'ngo-karol-full',
+    name: 'Karol Bagh Overflow Relief Hub',
+    area: 'Karol Bagh, Central Delhi',
+    distanceKm: null,
+    publicCoordinates: { lat: 28.6514, lng: 77.1907 },
+    verified: true,
+    hours: 'Mon – Sun · 9:00 AM – 7:00 PM',
+    acceptedCategories: ['Blankets', 'Clothing'],
+    capacityStatus: 'Currently at full capacity — drop-offs paused',
+    capacityFull: true,
+    serviceAreas: 'Karol Bagh, Patel Nagar, Rajendra Place',
+    partnerSheltersCount: 2,
+    about:
+      'Central Delhi sorting bay that temporarily pauses new intake whenever shelves reach full fire-safety capacity.',
+    dropOffAddress: 'Block 4 Civic Hall Yard, Karol Bagh, Central Delhi',
+    directions: 'Opposite Karol Bagh Metro Gate 1. Please choose an open nearby hub while sorting clears.',
+    custodyNote:
+      'When space reopens, accepted items transfer into managed NGO inventory for dispatch to partner shelters.',
+    partnerShelters: [
+      { id: 'shelter-basera', name: 'Basera Night Shelter', area: 'Kashmere Gate, North Delhi' },
+      { id: 'shelter-navjyoti', name: 'Navjyoti Care Residence', area: 'Sarai Rohilla, Central Delhi' },
+    ],
+    imageUrl: '/images/shelter-blankets-warmth.jpg',
+    imageAlt: 'Full shelves of sorted blankets inside Karol Bagh Overflow Relief Hub',
+    mapPosition: { x: 36, y: 42 },
+    searchKeywords: ['karol bagh', 'full', 'blankets', 'jackets'],
   },
 ]

@@ -85,12 +85,170 @@ const schema = a.schema({
     code: a.string().required(),
     message: a.string().required(),
     itemsJson: a.string().required(),
+    nextToken: a.string(),
   }),
   PublishRequirementResult: a.customType({
     ok: a.boolean().required(),
     code: a.string().required(),
     message: a.string().required(),
     requirementJson: a.string(),
+  }),
+  OrganisationMembershipResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    membershipJson: a.string(),
+  }),
+  OrganisationApplicationListResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    applicationsJson: a.string().required(),
+  }),
+  LiveContributionResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    contributionJson: a.string(),
+    requirementJson: a.string(),
+  }),
+  LiveContributionListResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    itemsJson: a.string().required(),
+  }),
+  LiveBatchResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    batchJson: a.string(),
+    requirementJson: a.string(),
+    contributionJson: a.string(),
+  }),
+  LiveBatchListResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    batchesJson: a.string().required(),
+  }),
+  SlotAvailabilityResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    scheduleJson: a.string().required(),
+  }),
+  ExternalDonationResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    donationJson: a.string(),
+    requirementJson: a.string(),
+  }),
+  ExternalDonationListResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    itemsJson: a.string().required(),
+  }),
+  HandoverCredentialIssueResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    handoverCode: a.string(),
+    expiresAtIso: a.string(),
+    operationKind: a.string(),
+    recipientName: a.string(),
+  }),
+  HandoverInspectionResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    operationKind: a.string(),
+    targetKind: a.string(),
+    targetId: a.string(),
+    referenceNumber: a.string(),
+    expectedItem: a.string(),
+    expectedQuantity: a.integer(),
+    sendingParty: a.string(),
+    recipient: a.string(),
+    intendedRecipientId: a.string(),
+    expiresAtIso: a.string(),
+  }),
+  VerifiedHandoverResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    batchJson: a.string(),
+    requirementJson: a.string(),
+    contributionJson: a.string(),
+    auditJson: a.string(),
+  }),
+  SupplyMatchingPlanResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    planJson: a.string(),
+  }),
+  MultiBatchAllocationResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    batchesJson: a.string(),
+    requirementsJson: a.string(),
+    contributionJson: a.string(),
+  }),
+  MidRouteReplanPreviewResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    previewJson: a.string(),
+  }),
+  OpsReliabilitySummaryResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    summaryJson: a.string(),
+  }),
+  PrivateNotificationItem: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    id: a.string(),
+    eventId: a.string(),
+    recipientSub: a.string(),
+    kind: a.string(),
+    category: a.string(),
+    referenceNumber: a.string(),
+    title: a.string(),
+    body: a.string(),
+    createdAtIso: a.string(),
+    read: a.boolean(),
+    readAtIso: a.string(),
+    destinationPath: a.string(),
+    version: a.integer(),
+  }),
+  PrivateNotificationListResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    itemsJson: a.string().required(),
+    unreadCount: a.integer().required(),
+  }),
+  PrivateNotificationBulkResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    updatedCount: a.integer().required(),
+  }),
+  OperationalRecoveryResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    batchJson: a.string(),
+    requirementJson: a.string(),
+    recoveryPlanJson: a.string(),
+    reportJson: a.string(),
   }),
   getPublicDiscovery: a.query()
     .returns(a.ref('PublicDiscoveryResult'))
@@ -100,6 +258,11 @@ const schema = a.schema({
     .arguments({
       category: a.string(),
       limit: a.integer(),
+      nextToken: a.string(),
+      originLat: a.float(),
+      originLng: a.float(),
+      originQuery: a.string(),
+      radiusKm: a.float(),
     })
     .returns(a.ref('ApprovedRequirementListResult'))
     .authorization(allow => [allow.guest(), allow.authenticated('identityPool'), allow.authenticated()])
@@ -116,9 +279,375 @@ const schema = a.schema({
       deadlineLabel: a.string().required(),
       description: a.string(),
       area: a.string(),
+      unit: a.string(),
+      directDeliveryAllowed: a.boolean(),
+      instructions: a.string(),
     })
     .returns(a.ref('PublishRequirementResult'))
-    .authorization(allow => [allow.groups(dispatchGroups)])
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  listShelterRequirements: a.query()
+    .arguments({
+      shelterId: a.string().required(),
+    })
+    .returns(a.ref('ApprovedRequirementListResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  getMyMembershipStatus: a.query()
+    .returns(a.ref('OrganisationMembershipResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  submitOrganisationApplication: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      role: a.string().required(),
+      organisationName: a.string().required(),
+      registrationNumber: a.string(),
+      serviceArea: a.string().required(),
+      acceptedCategories: a.string().array().required(),
+      addressPrivacy: a.string(),
+      representativeName: a.string().required(),
+      representativeTitle: a.string().required(),
+      contactPhone: a.string(),
+      verificationDocumentName: a.string().required(),
+      verificationDocKey: a.string(),
+    })
+    .returns(a.ref('OrganisationMembershipResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  listOrganisationApplications: a.query()
+    .arguments({
+      statusFilter: a.string(),
+      limit: a.integer(),
+    })
+    .returns(a.ref('OrganisationApplicationListResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  reviewOrganisationApplication: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      applicantSub: a.string().required(),
+      decision: a.string().required(),
+      expectedVersion: a.integer().required(),
+      reviewerNote: a.string(),
+      approvedShelterIds: a.string().array(),
+    })
+    .returns(a.ref('OrganisationMembershipResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  submitLiveContribution: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      requirementId: a.string().required(),
+      expectedReqVersion: a.integer().required(),
+      method: a.string().required(),
+      destinationId: a.string().required(),
+      condition: a.string().required(),
+      quantity: a.integer().required(),
+      slotDate: a.string().required(),
+      slotTime: a.string().required(),
+      donorName: a.string(),
+    })
+    .returns(a.ref('LiveContributionResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  listMyContributions: a.query()
+    .arguments({ limit: a.integer() })
+    .returns(a.ref('LiveContributionListResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  listIncomingContributions: a.query()
+    .arguments({
+      destinationId: a.string().required(),
+      limit: a.integer(),
+    })
+    .returns(a.ref('LiveContributionListResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  recordContributionIntake: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      contributionId: a.string().required(),
+      expectedVersion: a.integer().required(),
+      acceptedQuantity: a.integer().required(),
+      shortfallReason: a.string(),
+    })
+    .returns(a.ref('LiveBatchResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  listOrgInventoryBatches: a.query()
+    .arguments({
+      orgId: a.string().required(),
+      limit: a.integer(),
+    })
+    .returns(a.ref('LiveBatchListResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  deliverAllocatedBatch: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      batchId: a.string().required(),
+      expectedVersion: a.integer().required(),
+      action: a.string().required(),
+      deliveredQuantity: a.integer(),
+      disputedQuantity: a.integer(),
+      note: a.string(),
+    })
+    .returns(a.ref('LiveBatchResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  assignHubStockToRequirement: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      orgId: a.string().required(),
+      requirementId: a.string().required(),
+      expectedReqVersion: a.integer().required(),
+      quantity: a.integer().required(),
+    })
+    .returns(a.ref('LiveBatchResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  resolveBatchDispute: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      batchId: a.string().required(),
+      expectedVersion: a.integer().required(),
+      resolution: a.string().required(),
+      note: a.string(),
+    })
+    .returns(a.ref('LiveBatchResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  reviseRequirementDemand: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      requirementId: a.string().required(),
+      expectedVersion: a.integer().required(),
+      requested: a.integer(),
+      status: a.string(),
+      category: a.string(),
+      itemTitle: a.string(),
+      unit: a.string(),
+      conditionAccepted: a.string(),
+      urgency: a.string(),
+      deadlineLabel: a.string(),
+      directDeliveryAllowed: a.boolean(),
+      instructions: a.string(),
+    })
+    .returns(a.ref('PublishRequirementResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  recordExternalDonation: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      requirementId: a.string().required(),
+      expectedVersion: a.integer().required(),
+      sourceLabel: a.string().required(),
+      quantity: a.integer().required(),
+      note: a.string(),
+    })
+    .returns(a.ref('ExternalDonationResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  listShelterExternalDonations: a.query()
+    .arguments({
+      shelterId: a.string().required(),
+      limit: a.integer(),
+    })
+    .returns(a.ref('ExternalDonationListResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  issueHandoverCredential: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      targetKind: a.string().required(),
+      targetId: a.string().required(),
+      ttlSeconds: a.integer(),
+    })
+    .returns(a.ref('HandoverCredentialIssueResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  inspectHandoverCredential: a.query()
+    .arguments({
+      code: a.string().required(),
+      expectedRecipientId: a.string(),
+    })
+    .returns(a.ref('HandoverInspectionResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  commitVerifiedHandover: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      targetKind: a.string().required(),
+      targetId: a.string().required(),
+      expectedVersion: a.integer().required(),
+      verificationMode: a.string().required(),
+      handoverCode: a.string(),
+      manualFallbackReason: a.string(),
+      expectedRecipientId: a.string(),
+      acceptedQuantity: a.integer().required(),
+      disputedQuantity: a.integer(),
+      shortfallReason: a.string(),
+      note: a.string(),
+    })
+    .returns(a.ref('VerifiedHandoverResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  getContributionTracking: a.query()
+    .arguments({
+      contributionId: a.string().required(),
+    })
+    .returns(a.ref('LiveContributionResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  explainSupplyMatching: a.query()
+    .arguments({
+      orgId: a.string().required(),
+      category: a.string().required(),
+      availableUnits: a.integer().required(),
+      condition: a.string(),
+      itemSize: a.string(),
+      transportMode: a.string(),
+      earliestArrivalHours: a.integer(),
+      weightsJson: a.string(),
+    })
+    .returns(a.ref('SupplyMatchingPlanResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  commitExplainableAllocation: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      orgId: a.string().required(),
+      allocationsJson: a.string().required(),
+    })
+    .returns(a.ref('MultiBatchAllocationResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  previewMidRouteReplan: a.query()
+    .arguments({
+      batchId: a.string().required(),
+      condition: a.string(),
+      itemSize: a.string(),
+      transportMode: a.string(),
+    })
+    .returns(a.ref('MidRouteReplanPreviewResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  commitMidRouteReplan: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      batchId: a.string().required(),
+      expectedBatchVersion: a.integer().required(),
+      sourceRequirementId: a.string().required(),
+      expectedSourceVersion: a.integer().required(),
+      allocationsJson: a.string().required(),
+    })
+    .returns(a.ref('MultiBatchAllocationResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  getOpsReliabilitySummary: a.query()
+    .arguments({
+      orgId: a.string(),
+    })
+    .returns(a.ref('OpsReliabilitySummaryResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  rerouteBatchToRequirement: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      batchId: a.string().required(),
+      expectedBatchVersion: a.integer().required(),
+      targetRequirementId: a.string().required(),
+      expectedTargetVersion: a.integer().required(),
+    })
+    .returns(a.ref('LiveBatchResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  expireOverdueWork: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      contributionId: a.string().required(),
+      nowIsoOverride: a.string(),
+    })
+    .returns(a.ref('LiveContributionResult'))
+    .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  listMyNotifications: a.query()
+    .arguments({
+      limit: a.integer(),
+    })
+    .returns(a.ref('PrivateNotificationListResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  markNotificationRead: a.mutation()
+    .arguments({
+      notificationId: a.string().required(),
+    })
+    .returns(a.ref('PrivateNotificationItem'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  markAllNotificationsRead: a.mutation()
+    .returns(a.ref('PrivateNotificationBulkResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  publishPrivateNotification: a.mutation()
+    .arguments({
+      eventId: a.string().required(),
+      recipientSub: a.string().required(),
+      kind: a.string().required(),
+      referenceNumber: a.string().required(),
+      title: a.string().required(),
+      body: a.string().required(),
+      destinationPath: a.string().required(),
+    })
+    .returns(a.ref('PrivateNotificationItem'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  onPrivateNotification: a.subscription()
+    .for(a.ref('publishPrivateNotification'))
+    .arguments({
+      recipientSub: a.string().required(),
+    })
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.custom({ entry: './notificationSubscription.js' })),
+  reportOperationalRecovery: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      action: a.string().required(),
+      batchId: a.string(),
+      expectedVersion: a.integer(),
+      reason: a.string(),
+      usableQuantity: a.integer(),
+      damagedQuantity: a.integer(),
+      reopensAtIso: a.string(),
+      departureCutoffIso: a.string(),
+      reportId: a.string(),
+      orgId: a.string(),
+      targetName: a.string(),
+      referenceId: a.string(),
+    })
+    .returns(a.ref('OperationalRecoveryResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  getSlotAvailability: a.query()
+    .arguments({
+      destinationId: a.string().required(),
+      dayCount: a.integer(),
+    })
+    .returns(a.ref('SlotAvailabilityResult'))
+    .authorization(allow => [allow.guest(), allow.authenticated('identityPool'), allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  updateLiveContribution: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      contributionId: a.string().required(),
+      expectedVersion: a.integer().required(),
+      action: a.string().required(),
+      newSlotDate: a.string(),
+      newSlotTime: a.string(),
+    })
+    .returns(a.ref('LiveContributionResult'))
+    .authorization(allow => [allow.authenticated()])
     .handler(a.handler.function(dispatch)),
   getRun: a.query()
     .arguments({

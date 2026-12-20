@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
-import { ArrowRight, MapPin, ShieldCheck } from 'lucide-react'
-import { type PlatformRequirement } from '../../lib/platform-store.tsx'
+import { useEffect, useMemo, useState } from 'react'
+import { ArrowRight, MapPin, Shield, ShieldCheck } from 'lucide-react'
+import { formatDistanceLabel, projectCoordinatesToMap } from '@raahat/workflow'
+import { usePlatform, type PlatformRequirement } from '../../lib/platform-store.tsx'
 import type { NeedUrgency } from '../../lib/public-data.ts'
 import { ROUTES } from '../../lib/router.tsx'
 import { Button } from '../ui/Button.tsx'
@@ -22,23 +23,57 @@ const URGENCY_TONE: Record<NeedUrgency, { label: string; tone: StatusTone }> = {
 
 interface ExploreMapViewProps {
   needs: PlatformRequirement[]
+  selectedId?: string
+  onSelectNeed?: (id: string) => void
+  splitSideBySide?: boolean
 }
 
-export function ExploreMapView({ needs }: ExploreMapViewProps) {
-  const [selectedId, setSelectedId] = useState<string>(() => needs[0]?.id ?? '')
+export function ExploreMapView({
+  needs,
+  selectedId: controlledId,
+  onSelectNeed,
+  splitSideBySide = false,
+}: ExploreMapViewProps) {
+  const { origin } = usePlatform()
+  const [internalId, setInternalId] = useState<string>(() => needs[0]?.id ?? '')
+  const selectedId = controlledId !== undefined && controlledId !== '' ? controlledId : internalId
+
+  const selectNeed = (id: string) => {
+    setInternalId(id)
+    onSelectNeed?.(id)
+  }
 
   useEffect(() => {
-    if (!needs.some(n => n.id === selectedId)) {
-      setSelectedId(needs[0]?.id ?? '')
+    if (!needs.some(n => n.id === selectedId) && needs[0]?.id) {
+      setInternalId(needs[0].id)
+      onSelectNeed?.(needs[0].id)
     }
-  }, [needs, selectedId])
+  }, [needs, selectedId, onSelectNeed])
+
+  const plottableNeeds = useMemo(
+    () => needs.filter(n => n.addressPrivacy !== 'protected' && n.publicCoordinates),
+    [needs],
+  )
+  const protectedNeeds = useMemo(
+    () => needs.filter(n => n.addressPrivacy === 'protected' || !n.publicCoordinates),
+    [needs],
+  )
+
+  const projectedPositions = useMemo(
+    () =>
+      projectCoordinatesToMap(
+        plottableNeeds.map(n => ({ id: n.id, coords: n.publicCoordinates })),
+        origin?.coords ?? null,
+      ),
+    [plottableNeeds, origin?.coords],
+  )
 
   const activeNeed = needs.find(n => n.id === selectedId) ?? needs[0]
 
   return (
-    <div className="grid gap-5 lg:grid-cols-[1.25fr_0.75fr]">
+    <div className={splitSideBySide ? 'space-y-4' : 'grid gap-5 lg:grid-cols-[1.25fr_0.75fr]'}>
       {/* Neighbourhood Interactive Map Canvas */}
-      <div className="relative min-h-[360px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] shadow-[var(--shadow-card)] sm:min-h-[420px]">
+      <div className="relative min-h-[340px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] shadow-[var(--shadow-card)] sm:min-h-[400px]">
         <svg
           aria-hidden="true"
           viewBox="0 0 100 100"
@@ -56,23 +91,35 @@ export function ExploreMapView({ needs }: ExploreMapViewProps) {
           <path d="M 62 6 C 65 32, 72 60, 76 96" fill="none" stroke="var(--primary)" strokeOpacity="0.22" strokeWidth="2.2" />
         </svg>
 
-        <div className="absolute top-3 left-3 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)]/90 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] backdrop-blur-xs">
-          Select a shelter pin to inspect open requirements
+        <div className="absolute top-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)]/90 px-3 py-1.5 text-[12px] font-medium text-[var(--ink-secondary)] backdrop-blur-xs">
+            {origin
+              ? `Pins arranged relative to ${origin.label} · click to highlight card`
+              : 'Select a shelter pin to highlight its requirement card'}
+          </div>
+          {protectedNeeds.length > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)]/95 px-2.5 py-1 text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              <Shield className="h-3 w-3 text-[var(--primary)]" />
+              {protectedNeeds.length} protected shelter{protectedNeeds.length > 1 ? 's' : ''} omitted from pin coords
+            </span>
+          )}
         </div>
 
-        {needs.map((need, index) => {
+        {plottableNeeds.map((need, index) => {
           const isSelected = activeNeed?.id === need.id
-          const offsetX = index % 2 === 1 && needs.some((m, i) => i < index && m.shelterId === need.shelterId) ? 5 : 0
+          const pos = projectedPositions[need.id] ?? need.mapPosition
+          const offsetX =
+            index % 2 === 1 && plottableNeeds.some((m, i) => i < index && m.shelterId === need.shelterId) ? 5 : 0
           return (
             <button
               key={need.id}
               type="button"
-              onClick={() => setSelectedId(need.id)}
+              onClick={() => selectNeed(need.id)}
               aria-label={`${need.shelterName} — ${need.itemTitle}`}
               aria-pressed={isSelected}
               style={{
-                left: `${Math.min(90, need.mapPosition.x + offsetX)}%`,
-                top: `${need.mapPosition.y}%`,
+                left: `${Math.min(90, pos.x + offsetX)}%`,
+                top: `${pos.y}%`,
               }}
               className={`absolute -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded-[var(--radius-pill)] px-2.5 py-1 text-[12px] font-semibold shadow-md transition-transform cursor-pointer ${
                 PIN_TONE[need.urgency]
@@ -113,7 +160,11 @@ export function ExploreMapView({ needs }: ExploreMapViewProps) {
               <p className="mt-1 text-[14px] font-medium text-[var(--ink-secondary)]">{activeNeed.shelterName}</p>
               <p className="mt-0.5 text-[13px] text-[var(--ink-tertiary)]">
                 {activeNeed.area}
-                {typeof activeNeed.distanceKm === 'number' ? ` · ~${activeNeed.distanceKm.toFixed(1)} km` : ''}
+                {activeNeed.addressPrivacy === 'protected'
+                  ? ' · Approximate neighbourhood · address protected'
+                  : typeof activeNeed.distanceKm === 'number'
+                    ? ` · ${formatDistanceLabel(activeNeed.distanceKm, activeNeed.distanceKind ?? 'straight_line_estimate')}`
+                    : ''}
               </p>
 
               <ProgressBar

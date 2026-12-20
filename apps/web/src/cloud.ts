@@ -5,7 +5,11 @@ import { uploadData } from 'aws-amplify/storage'
 import type { Action, DemoState, Item, Urgency } from '@raahat/workflow'
 
 const outputs = import.meta.glob('../amplify_outputs.json', { eager: true, import: 'default' })
-const config = outputs['../amplify_outputs.json'] as Parameters<typeof Amplify.configure>[0] | undefined
+const rawEnvOutputs = (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_AMPLIFY_OUTPUTS_JSON
+const envOutputs = rawEnvOutputs
+  ? (JSON.parse(rawEnvOutputs) as Parameters<typeof Amplify.configure>[0])
+  : undefined
+const config = (outputs['../amplify_outputs.json'] as Parameters<typeof Amplify.configure>[0] | undefined) ?? envOutputs
 
 export interface MatchRanking {
   shelterId: string

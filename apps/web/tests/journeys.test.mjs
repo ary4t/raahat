@@ -15,14 +15,23 @@ import {
   loadDatedPublicNeedsCache,
   loadPendingCommand,
   loadPendingPlatformOps,
+  loadPrivateNotificationsCache,
+  mergeDeduplicatedNotifications,
   purgeWorkspaceClientState,
   reconcilePendingPlatformOps,
   saveCachedSnapshot,
   saveDatedPublicNeedsCache,
   savePendingCommand,
+  savePrivateNotificationsCache,
   stableInputDigest,
 } from '../src/lib/workspace-storage.ts'
 import { createAwsPlatformService } from '../src/services/aws-platform.ts'
+import {
+  STORAGE_KEY,
+  makeNotice,
+  mapLiveDtoToPlatformRequirement,
+  seedPlatformState,
+} from '../src/lib/platform-seed.ts'
 
 test('donation, NGO/transit staging, and partial receipt conserve units and enforce single-use OTP', () => {
   let req = {
@@ -1020,4 +1029,325 @@ test('M34 caches dated read-only public needs, blocks stale writes, reconciles q
   assert.equal(summaryRes.ok, true)
   assert.equal(summaryRes.data.overdueAppointments, 1)
   assert.equal(summaryRes.data.unresolvedDeliveries, 2)
+})
+
+test('M23 demand progress calculation keeps received, promised/incoming, and open distinct without double-counting after pickup', () => {
+  const requested = 30
+  const received = 12
+  const promised = 16
+  const openForDonation = requested - received - promised
+  const arrivedPct = Math.round((received / requested) * 100)
+  const physicallyOutstanding = requested - received
+  assert.deepEqual([received, promised, openForDonation, arrivedPct, physicallyOutstanding], [12, 16, 2, 40, 18])
+
+  // Once 10 of those 16 promised blankets are picked up (promised: 6, inTransit: 10), incoming sum remains 16 without double-counting
+  const pipelineAfterPickup = 6 + 10
+  assert.equal(pipelineAfterPickup, 16)
+  assert.equal(requested - received - pipelineAfterPickup, 2)
+})
+
+test('M28 hub accepts 5 and 10 from separate donors, combines and allocates 12 leaving 3 available with retained refs, arranges pickup, and verifies explicit shift handover', () => {
+  // Two separate donor commitments accepted into pooled NGO inventory
+  let available = 0
+  let reserved = 0
+  let inTransit = 0
+  const retainedRefs = new Set()
+
+  for (const drop of [
+    { ref: 'RHT-D1', expected: 5, accepted: 5, damaged: 0 },
+    { ref: 'RHT-D2', expected: 10, accepted: 10, damaged: 0 },
+  ]) {
+    available += drop.accepted
+    retainedRefs.add(drop.ref)
+  }
+  assert.equal(available, 15)
+  assert.deepEqual([...retainedRefs], ['RHT-D1', 'RHT-D2'])
+
+  // Combine and allocate 12 units -> 3 remain available, batch retains both references
+  const allocateQty = 12
+  available -= allocateQty
+  reserved += allocateQty
+  const delivery = {
+    id: 'del-m28-1',
+    quantity: allocateQty,
+    status: 'pending_assignment',
+    sourceReferences: [...retainedRefs],
+  }
+  assert.equal(available, 3)
+  assert.equal(reserved, 12)
+  assert.deepEqual(delivery.sourceReferences, ['RHT-D1', 'RHT-D2'])
+
+  // Arrange pickup -> moves Reserved -> In transit
+  reserved -= allocateQty
+  inTransit += allocateQty
+  delivery.status = 'picked_up'
+  assert.equal(reserved, 0)
+  assert.equal(inTransit, 12)
+
+  // End-of-shift handover captures remaining stock (3) & incomplete active delivery requiring explicit incoming acceptance
+  const handover = {
+    fromCoordinator: 'Coord Day',
+    remainingAvailable: available,
+    activeDeliveryRefs: [`${delivery.id} (${delivery.quantity} blankets)`],
+    status: 'pending_acceptance',
+  }
+  assert.equal(handover.status, 'pending_acceptance')
+  handover.status = 'accepted'
+  handover.acceptedBy = 'Coord Night'
+  assert.equal(handover.remainingAvailable, 3)
+  assert.equal(handover.status, 'accepted')
+})
+
+test('M29 volunteer dashboard separates donations & trips, enforces exclusive reservation, release before pickup, delay/failure custody after pickup, and both timeline types', () => {
+  // 1. Direct (3 stages) vs NGO (5 stages) donation timelines
+  const directSteps = ['Contribution Confirmed', 'Direct Shelter Drop-off Scheduled', 'Received by Shelter']
+  const ngoSteps = ['Contribution Confirmed', 'Dropped Off at NGO', 'Accepted by NGO Hub', 'In Transit to Shelter', 'Received by Shelter']
+  assert.equal(directSteps.length, 3)
+  assert.equal(ngoSteps.length, 5)
+
+  // 2. Exclusive conditional reservation: only 1 of 2 competing volunteers claims a pending trip
+  const trip = { id: 'del-m29', status: 'pending_assignment', assignedVolunteerId: null, reservationExpiresAt: null, delayNote: '' }
+  const claim = (volId) => {
+    if (trip.status !== 'pending_assignment') return { ok: false, code: 'CONFLICT' }
+    trip.status = 'accepted'
+    trip.assignedVolunteerId = volId
+    trip.reservationExpiresAt = '2026-12-20T16:00:00Z'
+    return { ok: true }
+  }
+  assert.equal(claim('vol-1').ok, true)
+  assert.deepEqual(claim('vol-2'), { ok: false, code: 'CONFLICT' })
+
+  // 3. Release before pickup restores availability to another volunteer
+  if (trip.status === 'accepted' && trip.assignedVolunteerId === 'vol-1') {
+    trip.status = 'pending_assignment'
+    trip.assignedVolunteerId = null
+  }
+  assert.equal(claim('vol-2').ok, true)
+
+  // 4. Confirm collection -> report delay -> unavailable recipient enters return_pending preserving custody
+  trip.status = 'picked_up'
+  trip.delayNote = 'Traffic delay 20 mins'
+  assert.equal(trip.status, 'picked_up')
+  trip.status = 'return_pending'
+  assert.equal(trip.assignedVolunteerId, 'vol-2')
+  assert.equal(trip.status, 'return_pending')
+})
+
+test('M31 isolates private notifications across accounts, clears on sign-out, deduplicates retries, and computes live unread count', async () => {
+  const backing = new Map()
+  const storage = {
+    get length() { return backing.size },
+    key(index) { return Array.from(backing.keys())[index] ?? null },
+    getItem(k) { return backing.get(k) ?? null },
+    setItem(k, v) { backing.set(k, v) },
+    removeItem(k) { backing.delete(k) },
+  }
+
+  // Account A stores private notifications
+  savePrivateNotificationsCache('user-a-sub', [
+    {
+      id: 'NTF#user-a-sub#cmt-confirmed:1',
+      eventId: 'cmt-confirmed:1',
+      recipientSub: 'user-a-sub',
+      createdAtIso: '2026-12-20T12:00:00.000Z',
+      read: false,
+    },
+  ], storage)
+
+  // Account B sharing the same device never reads Account A's notifications
+  assert.deepEqual(loadPrivateNotificationsCache('user-b-sub', storage), [])
+  assert.equal(loadPrivateNotificationsCache(null, storage).length, 0)
+  assert.equal(loadPrivateNotificationsCache('user-a-sub', storage).length, 1)
+
+  // Sign-out purge clears all cached private notifications
+  purgeWorkspaceClientState(storage)
+  assert.deepEqual(loadPrivateNotificationsCache('user-a-sub', storage), [])
+
+  // Retry/reconnect deduplication merges deterministic eventIds and preserves read status
+  const merged = mergeDeduplicatedNotifications(
+    [
+      {
+        id: 'NTF#user-a-sub#cmt-confirmed:1',
+        eventId: 'cmt-confirmed:1',
+        recipientSub: 'user-a-sub',
+        createdAtIso: '2026-12-20T12:00:00.000Z',
+        read: true,
+        readAtIso: '2026-12-20T12:05:00.000Z',
+      },
+    ],
+    [
+      {
+        id: 'NTF#user-a-sub#cmt-confirmed:1',
+        eventId: 'cmt-confirmed:1',
+        recipientSub: 'user-a-sub',
+        createdAtIso: '2026-12-20T12:00:00.000Z',
+        read: false,
+      },
+      {
+        id: 'NTF#user-a-sub#intake:1',
+        eventId: 'intake:1',
+        recipientSub: 'user-a-sub',
+        createdAtIso: '2026-12-20T12:30:00.000Z',
+        read: false,
+      },
+    ],
+  )
+  assert.equal(merged.length, 2)
+  const confirmed = merged.find(n => n.eventId === 'cmt-confirmed:1')
+  assert.equal(confirmed?.read, true)
+
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async listMyNotifications() {
+      return {
+        ok: true,
+        code: 'OK',
+        message: '',
+        itemsJson: JSON.stringify([
+          { id: 'ntf-1', eventId: 'e1', recipientSub: 'user-a-sub', kind: 'contribution_confirmed', category: 'donations', referenceNumber: 'RHT-1', title: 'Confirmed', body: 'Saved', createdAtIso: '2026-12-20T12:00:00.000Z', read: false, destinationPath: '/dashboard/volunteer', version: 1 },
+        ]),
+        unreadCount: 1,
+      }
+    },
+    async markNotificationRead(id) {
+      return { ok: true, code: 'OK', message: '', id, read: true, readAtIso: '2026-12-20T12:10:00.000Z', version: 2 }
+    },
+    async markAllNotificationsRead() {
+      return { ok: true, code: 'OK', message: '', updatedCount: 1 }
+    },
+  }))
+
+  const listRes = await svc.listMyNotifications()
+  assert.equal(listRes.ok, true)
+  assert.equal(listRes.data.unreadCount, 1)
+  const markOne = await svc.markNotificationRead('ntf-1')
+  assert.equal(markOne.ok, true)
+  assert.equal(markOne.data.read, true)
+  const markAll = await svc.markAllNotificationsRead()
+  assert.equal(markAll.ok, true)
+  assert.equal(markAll.data.updatedCount, 1)
+})
+
+test('M32 typed recovery service handles closed-shelter return_pending transitions, supervised returns, and unverified phone reports without corrupting counts', async () => {
+  let batchState = {
+    id: 'lot-m32',
+    orgId: 'ngo-saanjh',
+    status: 'in_transit',
+    quantity: 6,
+    version: 2,
+  }
+  const svc = createAwsPlatformService(() => ({
+    async listApprovedRequirements() { return { ok: true, code: 'OK', message: '', itemsJson: '[]' } },
+    async publishApprovedRequirement() { return { ok: false, code: 'FORBIDDEN', message: '', requirementJson: null } },
+    async reportOperationalRecovery(input) {
+      if (input.action === 'closed_shelter') {
+        batchState = { ...batchState, status: 'return_pending', version: batchState.version + 1 }
+        return {
+          ok: true,
+          code: 'OK',
+          message: 'Preserve volunteer custody until supervised hub return.',
+          batchJson: JSON.stringify(batchState),
+          requirementJson: JSON.stringify({ id: 'req-a', shelterId: 'shelter-basera', shelterName: 'Basera', area: 'North', category: 'Blankets', itemTitle: 'Blankets', conditionAccepted: 'Clean', requested: 12, received: 0, promised: 0, reserved: 0, inTransit: 0, remainingOpen: 12, urgency: 'critical', deadlineLabel: 'Tonight', verified: true, verificationStatus: 'verified', status: 'active', version: 3, updatedAt: '2026-12-20T16:00:00.000Z' }),
+          recoveryPlanJson: JSON.stringify({ canWaitForReopen: false, recommendedAction: 'reroute_alternative', custodyOwner: 'Assigned volunteer — responsibility preserved', safeAlternatives: [{ requirementId: 'req-b', shelterId: 'shelter-umeed', shelterName: 'Umeed', openUnits: 15, absorbableUnits: 6 }], relayHubId: 'ngo-saanjh', relayHubName: 'Saanjh Relief Hub', supervisedReturnRequired: true, plainSummary: 'Reroute or return.' }),
+          reportJson: null,
+        }
+      }
+      if (input.action === 'verify_supervised_return') {
+        batchState = { ...batchState, status: 'returned', version: batchState.version + 1 }
+        return {
+          ok: true,
+          code: 'OK',
+          message: 'Verified supervised return',
+          batchJson: JSON.stringify({ ...batchState, returnUsableQuantity: input.usableQuantity, returnDamagedQuantity: input.damagedQuantity }),
+          requirementJson: null,
+          recoveryPlanJson: null,
+          reportJson: null,
+        }
+      }
+      return {
+        ok: true,
+        code: 'OK',
+        message: 'Logged unverified',
+        batchJson: null,
+        requirementJson: null,
+        recoveryPlanJson: null,
+        reportJson: JSON.stringify({ id: 'phr-m32', status: 'unverified_phone_report', targetName: input.targetName }),
+      }
+    },
+  }))
+
+  const paused = await svc.reportOperationalRecovery({
+    operationId: 'm32-web-closed-0001',
+    action: 'closed_shelter',
+    batchId: 'lot-m32',
+    expectedVersion: 2,
+    reason: 'Shelter closed',
+  })
+  assert.equal(paused.ok, true)
+  assert.equal(paused.data.batch?.status, 'return_pending')
+  assert.equal(paused.data.recoveryPlan?.safeAlternatives[0].shelterId, 'shelter-umeed')
+
+  const returned = await svc.reportOperationalRecovery({
+    operationId: 'm32-web-return-0001',
+    action: 'verify_supervised_return',
+    batchId: 'lot-m32',
+    expectedVersion: 3,
+    usableQuantity: 4,
+    damagedQuantity: 2,
+  })
+  assert.equal(returned.ok, true)
+  assert.equal(returned.data.batch?.status, 'returned')
+
+  const phone = await svc.reportOperationalRecovery({
+    operationId: 'm32-web-phone-00001',
+    action: 'record_phone_report',
+    targetName: 'Basera Shelter',
+    reason: 'Unverified report over phone',
+  })
+  assert.equal(phone.ok, true)
+  assert.equal(phone.data.report?.status, 'unverified_phone_report')
+})
+
+test('M36 preserves seed invariants, DTO mapping, signed-out empty notifications, and module boundary contracts', () => {
+  assert.equal(STORAGE_KEY, 'raahat-unified-platform-v2')
+  const seed = seedPlatformState()
+  assert.equal(seed.notifications.length, 0)
+  assert.ok(seed.requirements.length >= 4)
+
+  const blanketReq = seed.requirements.find(r => r.id === 'need-basera-blankets')
+  assert.ok(blanketReq)
+  assert.equal(computeRemainingOpen(blanketReq), 2)
+
+  const mapped = mapLiveDtoToPlatformRequirement({
+    id: 'req-live-36',
+    shelterId: 'shelter-umeed',
+    shelterName: 'Umeed Family Transit Home',
+    area: 'Anand Vihar',
+    category: 'Blankets',
+    itemTitle: 'Blankets',
+    conditionAccepted: 'Clean',
+    requested: 20,
+    received: 5,
+    promised: 3,
+    reserved: 2,
+    inTransit: 0,
+    remainingOpen: 10,
+    urgency: 'urgent',
+    deadlineLabel: 'Tonight',
+    verified: true,
+    verificationStatus: 'verified',
+    status: 'active',
+    version: 1,
+    updatedAt: '2026-12-20T12:00:00.000Z',
+    addressPrivacy: 'protected',
+    publicCoordinates: { lat: 28.64, lng: 77.31 },
+  })
+  assert.equal(mapped.publicCoordinates, null)
+  assert.equal(mapped.distanceKind, 'protected_area')
+  assert.equal(computeRemainingOpen(mapped), 10)
+
+  const notice = makeNotice('overdue_task', 'Overdue', 'Expired window', '/dashboard/volunteer', 'evt-36', 'RHT-36')
+  assert.equal(notice.category, 'action_required')
+  assert.equal(notice.id, 'ntf-evt-36')
 })

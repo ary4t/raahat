@@ -1,95 +1,199 @@
 # Raahat
 
-**Get donated relief supplies from a collection yard to night shelters that need them — with zero lost units even when demand drops or gates shut mid-route.**
+**Coordinating community relief under uneven distribution and changing demand.**
 
-Raahat is a winter relief dispatch system for [WeMakeDevs Winter Hacks](https://www.wemakedevs.org/aws/winter). Coordinators register checked stock (`BLANKET`, thermal mats, hot meals, ration kits, sized jackets, medical kits), volunteers claim and deliver batches, and shelters independently confirm what physically arrived.
+During floods, cold waves, and sudden shelter crowding, supplies rarely fail because nobody donated—they fail because **five donors send blankets to one visible shelter while another nearby shelter stays short**, or because a shelter revises its request down while supplies are already on the road. **Raahat** turns pledges, collection-centre stock, and volunteer deliveries into **one verified workflow where every physical item is counted once**.
 
-[Run locally](#run-locally) · [AWS sandbox](#aws-sandbox) · [Demo scenario](#demo-scenario) · [Architecture](#architecture)
-
----
-
-## Platform Capabilities
-
-| Layer | Verified capability |
-| --- | --- |
-| **Authoritative AWS Ledger (`/dispatch`)** | Cognito group RBAC, AppSync GraphQL queries/mutations, Lambda conditional DynamoDB transactions (`TransactWriteCommand`), compact idempotent operation receipts (30-day TTL), DynamoDB PITR backups, paginated event history, multi-org/multi-shift carry-forward, and scoped shift closeout CSV/JSON/redacted exports. |
-| **Mid-route & Gate Resilience** | Direct 2-way splits (`previewSplit` / `acceptSplit`), shelter relay storage (`BR-001-RELAY`), failed-handoff custody (`return-pending`) with usable vs. damaged yard audit (`verifyReturn`), partial receipts (`missing`/`disputed`), deduplicated night-shift exception queue, reopen cutoff assessment (`leave-by`), bounded 2-stop combined pre-pickup claims, and 10m handoff dock leases. |
-| **Field Tools & Bilingual UI** | Verified gate entrance pins + external directions links without GPS permission, non-mutating delivery QR/short verification codes (`inspectHandoffCode`), English / Hindi (`EN / हिंदी`) custody labels + reviewable voice draft notes, and blanket-only shadow pilot boundary (`setPilotMode`). |
-| **Device-Local Practice Mode (`Donate` & Dashboards)** | Donor promise walkthroughs outside `/dispatch` explicitly save in browser storage on the current device (`Practice donation · saved on this device`) so sample pledges never mint fake AWS dispatchable inventory. |
+Visitors can browse verified shelter requirements and NGO collection centres without creating an account. Sign-in is requested only when someone commits supplies, volunteers for transport, posts requirements, or confirms physical receipt.
 
 ---
 
-## Run locally
+## Core Workflow: 3 Roles, 2 Donation Paths
 
-Use Node.js **22.18+** from the repository root:
+### Three Participant Roles
 
-```sh
-npm ci
+| Role | What they do in Raahat | Dashboard & Guardrails |
+| :--- | :--- | :--- |
+| **Individual / Volunteer** (`Volunteer`) | Donate supplies or accept verified NGO delivery runs—never forced to own a vehicle | Guided 4-step donation journey, live journey timeline, transport runs, delay/damage reporting |
+| **Shelter Representative** (`ShelterManager`) | Publish active needs, review incoming deliveries, and confirm actual counts received | Request creation/revision/pause/close, partial & damaged receipt confirmation, non-Raahat direct receipt logging |
+| **NGO / Collection Coordinator** (`Coordinator`) | Receive donor drop-offs, track inventory by batch state, allocate stock, and manage active dispatches | Inventory state ledger (`available`, `reserved`, `in-transit`, `distributed`), demand matching, OTP/QR handover, mid-route diversion preview & recovery queue |
+
+### Two Supported Donation Paths
+
+1. **Direct to Shelter:** The donor specifies item quantity/condition, picks a verified shelter slot, receives an appointment reference, and the shelter records physical receipt upon handover.
+2. **Drop-off at a Nearby NGO Collection Centre:** The donor drops supplies at a verified NGO hub. Once physically accepted by the coordinator, responsibility shifts to the NGO, which bundles incoming stock and dispatches it to shelters directly or via a volunteer run—with mid-route surplus rerouting and OTP/QR confirmation.
+
+---
+
+## Public Discovery & Onboarding Screenshots
+
+All screenshots below were captured locally from the built Vite application (`@raahat/web`) using Chromium (`1280×800`). Practice mode banners clearly distinguish local sample records from live synced AWS records, and authenticated workspaces remain gated behind Amazon Cognito.
+
+| Public Discovery (`/` Home) | Explore Needs (`/explore`, Practice mode) |
+| :---: | :---: |
+| ![Home Discovery](docs/screenshots/01-home-discovery.png) | ![Explore Needs](docs/screenshots/02-explore-needs.png) |
+
+| Verified Shelter Profile (`/shelters/shelter-basera`) | Find NGOs & Centres (`/ngos`) |
+| :---: | :---: |
+| ![Shelter Profile](docs/screenshots/03-shelter-profile.png) | ![Find NGOs](docs/screenshots/04-find-ngos.png) |
+
+| Guided Role Onboarding (`/register`) | How It Works (`/how-it-works`) |
+| :---: | :---: |
+| ![Role Onboarding](docs/screenshots/05-onboarding-roles.png) | ![How It Works](docs/screenshots/06-how-it-works.png) |
+
+---
+
+## Key Capabilities & Guarantees
+
+- **Strict Stock State Accounting:** `requested`, `promised`, `reserved`, `in-transit`, and physically `received` quantities stay separated so one pledge never inflates two progress bars (`packages/workflow` + transactional AppSync mutations).
+- **Mid-Route Demand Revision & Surplus Diversion:** When a shelter reduces an open requirement before delivery arrives, active runs recalculate surplus units, preview revised split handovers across shelters, and require recipient/volunteer acknowledgement before updating delivery targets.
+- **Unattended Discovery + Gated Operations:** Public visitors query approved requirements and public NGO metadata through AWS Amplify Gen 2 / AppSync without credentials; Cognito User Pool + DynamoDB conditional writes (`OP#*` idempotency) guard mutations and operational dashboards.
+- **Handover Verification & Recovery Workflows:** 6-digit single-use handover confirmation codes (`OTP`) / signed QR tokens, partial or damaged quantity adjustment on receipt, explicit `Report a problem` queues (`Coordinator` inbox sorted by urgency), and offline mutation buffering via `assertDeviceFreshForMutation` + `reconcilePendingPlatformOps`.
+- **Accessible & Bilingual (EN / HI):** English and Hindi dictionary switching, IST timezone formatting, `320px+` responsive layouts, keyboard-navigable controls, and code-split routes (`React.lazy` in `apps/web/src/App.tsx`).
+- **Maintainable Domain Boundaries:** Explicit module ownership across workflow rules (`packages/workflow`), backend Lambda/AppSync handlers (`apps/backend`), and React surfaces (`apps/web`). See [MODULE_OWNERSHIP.md](docs/local/MODULE_OWNERSHIP.md).
+
+---
+
+## AWS Architecture (Amplify Gen 2)
+
+```mermaid
+flowchart TB
+  subgraph Client["Web App (@raahat/web · React 19 + Vite)"]
+    Pub["Public Routes: /, /explore, /ngos, /shelters/:id"]
+    Dash["Authenticated Workspaces: Volunteer, Shelter, Coordinator"]
+    Cache["Offline Snapshot & Pending Queue (workspace-storage.ts)"]
+  end
+
+  subgraph Auth["Amazon Cognito"]
+    Guest["Identity Pool (Unauthenticated Guest Role · Read Approved Public Data)"]
+    Users["User Pool Groups (Volunteer, ShelterManager, ShelterManagerB, Coordinator)"]
+  end
+
+  subgraph API["AWS AppSync GraphQL API"]
+    PubQ["Public Read Queries (listApprovedRequirements, listPublicOrganisations)"]
+    PrivOps["Authenticated Mutations & Queries (Promises, Receipts, Allocations, Recovery, Notifications)"]
+  end
+
+  subgraph Compute["AWS Lambda & Scheduling"]
+    Dispatch["Dispatch & Domain Lambda (Transactional Guards, Structured Redacted Logs)"]
+    Sweep["Amazon EventBridge (15m Scheduled Expiry & Stale Reservation Sweep)"]
+  end
+
+  subgraph Data["Persistence & Monitoring"]
+    DDB[("Amazon DynamoDB · RunLedger + GSI (PITR + 30d TTL + OP#* Idempotency)")]
+    S3[("Amazon S3 · Private Verification Docs & Receipts")]
+    CW["Amazon CloudWatch (Raahat/Reliability Metrics & 5 CDK Alarms)"]
+  end
+
+  Pub --> Guest --> PubQ
+  Dash --> Users --> PrivOps
+  Cache -->|Reconnect via original operationId| PrivOps
+  PubQ --> Dispatch
+  PrivOps --> Dispatch
+  Sweep --> Dispatch
+  Dispatch --> DDB
+  Dispatch --> S3
+  Dispatch --> CW
+```
+
+### AWS Stack Details (`ap-southeast-2`)
+- **Observability (`apps/backend/src/observability.ts`):** Structured JSON logs in `Raahat/Reliability` scrub sensitive fields (`phone`, `email`, `handoverCode`, `otp`, `pin`, `address`, `directions`, `representative`, `verificationDoc`).
+- **CloudWatch Alarms (`apps/backend/amplify/backend.ts`):** `RaahatLambdaErrorsAlarm`, `RaahatLambdaThrottlesAlarm`, `RaahatLambdaLatencyAlarm`, `RaahatTransactionConflictSpikeAlarm`, and `RaahatExpirySweepFailureAlarm`.
+- **Detailed AWS sandbox, security & cost notes:** See [docs/aws-sandbox.md](docs/aws-sandbox.md) and [docs/unified-aws-architecture.md](docs/unified-aws-architecture.md).
+
+---
+
+## Local Setup, Practice Mode & Live AWS Sync
+
+### Prerequisites
+- Node.js `>= 22.18.0` and npm workspaces
+- Optional for live AWS sandbox deployment: AWS CLI profile with credentials configured for `ap-southeast-2`
+
+### Install & Run Locally
+
+```bash
+npm install
 npm run dev
 ```
 
-Run verification checks across all three workspaces (`packages/workflow`, `apps/backend`, `apps/web`):
+Open the local Vite dev server URL shown in the terminal (default `http://localhost:5173`).
 
-```sh
-npm test          # 39 passing unit + mocked-DynamoDB handler tests (8 workflow, 26 backend, 5 web)
-npm run typecheck # Amplify Gen 2 backend TypeScript check
-npm run build     # Frontend TypeScript check + Vite production bundle
+### Practice Mode vs. Live AWS Mode
+
+- **Live AWS Mode:** Public pages query the configured AppSync endpoint using Cognito guest credentials. Live and practice records remain separate.
+- **Practice Mode (`?practice=1` or the in-app "Practice mode" switch):** Loads realistic sample shelters, requirements, and NGO hubs locally in browser storage (`session` / `localStorage`) so reviewers and donors can test filters, bilingual toggles, shelter profiles, and workflows offline or without live credentials. A persistent top banner indicates `"Practice mode · Sample records saved on this device only"`.
+
+### Demo Roles Setup (No Credentials Stored in Repo)
+
+Never commit Cognito passwords or personal test data to the repository. To run live multi-role demonstrations in a deployed Amplify Gen 2 environment:
+1. Create test users in your Amazon Cognito User Pool (`apps/web/amplify_outputs.json` -> `auth.user_pool_id`) for each required role.
+2. Assign Cognito groups matching backend authorization checks:
+   - `Coordinator` (NGO collection centre & dispatch workspace)
+   - `ShelterManager` (Primary shelter account, e.g. Shelter A)
+   - `ShelterManagerB` (Secondary shelter account for surplus reroute demos)
+   - `Volunteer` (Individual donor + transport runner)
+3. Approve test organisations from the Reviewer / Coordinator verification queue before demonstrating verified badges publicly.
+
+---
+
+## Verification & Test Commands
+
+Run workspace verification from the repository root (`d:\raahat\raahat`):
+
+```bash
+npm run typecheck
+npm test
+npm run build
+npm run test:e2e --workspace @raahat/web
 ```
 
----
+Optional live AWS Playwright run (only when Cognito credentials + live stack are configured via environment variables):
 
-## AWS sandbox
-
-With an AWS CLI profile configured in your target account and region (e.g. `ap-southeast-2`), deploy the backend from the repo root:
-
-```sh
-npm run sandbox -- --profile raahat-dev --once
+```bash
+RAAHAT_E2E_LIVE_AWS=1 npm run test:e2e --workspace @raahat/web
 ```
 
-This synthesizes and deploys Cognito, AppSync GraphQL, AWS Lambda, and DynamoDB (`RunLedger` with Point-in-Time Recovery and TTL receipts), writing client configuration to gitignored `apps/web/amplify_outputs.json`. Invite demo users (`Coordinator`, `Volunteer`, `ShelterManager`, `ShelterManagerB`) into the Cognito user pool per [the AWS sandbox guide](docs/aws-sandbox.md) and start `npm run dev` to run live AWS sync in **Live Dispatch** (`/dispatch`).
+
 
 ---
 
-## Demo scenario (Demand drop -> Closed gate -> Return audit -> Second delivery)
+## 2:58 Demo Scenario (Mid-Route Demand Revision Walkthrough)
 
-Start at physically checked yard stock (`BR-001`): **20 blankets** registered at the yard. Shelter A asks for 20; Shelter B asks for 18. A volunteer collects all 20 for A, and while in transit A revises its request down to **5**:
-
-| Checkpoint | A received | B received | Yard (usable) | With driver | Damaged | B still needs |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| A reduces `20 -> 5`; split accepted | 0 | 0 | 0 | 20 | 0 | 3 |
-| A confirms `5`; B gate is closed (failed handoff) | 5 | 0 | 0 | 15 (`return-pending`) | 0 | 18 |
-| Yard inspects return (`12 usable`, `3 damaged`) | 5 | 0 | 12 | 0 | 3 | 18 |
-| B reopens `21:05–21:40` (cutoff `21:15`), second pickup & receipt | 5 | 12 | 0 | 0 | 3 | 6 |
-
-All 20 original units remain accounted (`5 + 12 + 0 + 0 + 3 = 20`) at every single step, while Shelter B's open shortfall stays separated from incoming stock until physical confirmation. See [the AWS API walkthrough](docs/aws-sandbox.md#preview-and-accept-a-split).
-
----
-
-## Architecture
-
-```mermaid
-flowchart LR
-    Web["React + TypeScript + Vite"] -->|Auth SRP / Groups| Cognito["Amazon Cognito"]
-    Web -->|Queries & Commands| AppSync["AWS AppSync GraphQL"]
-    AppSync --> Lambda["AWS Lambda Handler"]
-    Lambda -->|Versioned Ledger + 30d TTL Receipts + PITR| DynamoDB["Amazon DynamoDB"]
-    Rules["Shared @raahat/workflow"] -.-> Web
-    Rules -.-> Lambda
-```
-
-| Workspace | Responsibility |
-| --- | --- |
-| [apps/web](apps/web) | React dispatch workspace (`/dispatch`), practice flows, bilingual EN/HI field controls, and Amplify API client |
-| [apps/backend](apps/backend) | Amplify Gen 2 resources (`backend.ts`), GraphQL schema, Lambda command router, DynamoDB transactions, and tests |
-| [packages/workflow](packages/workflow) | Pure TypeScript item catalog, quantity/size matching, reservation expiry, and custody state machine |
-
-Every state transition checks the caller's Cognito role & org scope, validates current stock and demand on the server, and commits both the version-locked ledger (`#version = :expected`) and a compact operation receipt (`operationId`) in a single DynamoDB `TransactWriteCommand`. Retrying a dropped response with the exact `operationId` replays the saved outcome without double-counting stock.
+1. **`0:00–0:15` Problem:** Two nearby shelters need winter blankets; a mid-route demand drop can strand or misroute supplies.
+2. **`0:15–0:35` Live Needs:** Shelter A posts `50` blankets; Shelter B needs `18` blankets.
+3. **`0:35–0:55` Donor Commitment:** Donor pledges `20` blankets -> Shelter A shows `20` promised, `30` open, `0` physically received.
+4. **`0:55–1:15` NGO Acceptance:** Coordinator accepts `18` arriving blankets at the hub and closes the `2`-unit pledge shortfall cleanly -> Shelter A reflects `32` open.
+5. **`1:15–1:35` Dispatch Pickup:** Volunteer collects `18` blankets with handover confirmation; no duplicate stock deduction occurs.
+6. **`1:35–1:55` Mid-Route Revision:** Shelter A lowers its requirement from `50` to `5` before arrival -> system identifies `13` surplus units.
+7. **`1:55–2:15` Safe Reroute:** Coordinator previews a `5`-unit drop for Shelter A and `13`-unit diversion to Shelter B; volunteer reviews and accepts the updated plan.
+8. **`2:15–2:30` Physical Confirmation:** Shelter A confirms `5` (`fulfilled`) and Shelter B confirms `13` (`5` still open) — all `18` physical blankets reconciled.
+9. **`2:30–2:50` AWS Evidence:** Show Amplify deployment stack, AppSync operation, redacted Lambda `Raahat/Reliability` log, and matching DynamoDB `RunLedger` state transition.
+10. **`2:50–2:58` Outcome:** Verified, non-duplicated humanitarian coordination from public need to physical receipt.
 
 ---
 
-## Winter Hacks submission & Credits
+## Rollback, Recovery & Cleanup
 
-- Prepared for [WeMakeDevs Winter Hacks](https://www.wemakedevs.org/aws/winter) (`20 December 2026`).
-- [Official submission rules](https://www.wemakedevs.org/aws/winter/rules)
-- AI coding assistants used during development and documentation: **Antigravity** and **OpenAI Codex**.
-- Motion attribution preserved in [the Motion Primitives license notice](apps/web/MOTION-PRIMITIVES-LICENSE.md).
+- **Application / Schema Rollback:** `git revert <commit>` and re-deploy the Amplify sandbox/branch (`npm run sandbox -- --profile <profile> --once`).
+- **DynamoDB Point-in-Time Recovery (PITR):** Restore `RunLedger` to a pre-incident timestamp into a recovery table in AWS DynamoDB Console and audit counts via `exportShift`.
+- **Operational Recovery Inside App:** Coordinators handle overdue handovers, damaged arrivals, and partial receipts directly in the `Problems requiring attention` queue without modifying database records manually.
+- **Cost Cleanup (`ampx sandbox delete`):** When finished testing a temporary sandbox, tear down CloudFormation, EventBridge, alarms, Lambdas, and tables with:
+  ```bash
+  npx ampx sandbox delete --profile <profile>
+  ```
+
+---
+
+## Deployment & Operational Notes
+
+- **Live AWS Setup:** Configure demo Cognito accounts and approve initial organisations and requirements to populate live discovery.
+- **Authenticated Dashboard E2E Scope:** Automated Playwright specs in this workspace verify public discovery, filters, EN/HI switching, mobile responsiveness (`320px–1440px`), and auth boundary enforcement; end-to-end live Cognito dashboard runs require `RAAHAT_E2E_LIVE_AWS=1` with live test user credentials.
+- **Offline / Browser Geolocation:** Straight-line distance sorting accepts typed cities/PINs or browser location (with explicit permission prompt) without calling paid Amazon Location routing indexes.
+
+---
+
+## Hackathon Compliance & AI Disclosure
+
+- **Event:** WeMakeDevs AWS Winter Hacks (`https://wemakedevs.org/hackathons/awswinterhacks`, rules checked on **2026-12-20**).
+
+- **AI Tools Disclosure:** **Antigravity** and **OpenAI Codex** were used to assist with architecture structuring, React UI implementation, TypeScript/Playwright test authoring, documentation updates, and screenshot verification. All engineering behaviour, security boundaries, and test checks were reviewed and verified in the repository.

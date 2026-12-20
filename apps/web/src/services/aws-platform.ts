@@ -622,6 +622,80 @@ export interface AwsPlatformTransport {
     message: string
     summaryJson: string | null
   }>
+  listMyNotifications?: (limit?: number) => Promise<{
+    ok: boolean
+    code: string
+    message: string
+    itemsJson: string
+    unreadCount: number
+  }>
+  markNotificationRead?: (notificationId: string) => Promise<{
+    ok: boolean
+    code: string
+    message: string
+    id?: string | null
+    read?: boolean | null
+    readAtIso?: string | null
+    version?: number | null
+  }>
+  markAllNotificationsRead?: () => Promise<{
+    ok: boolean
+    code: string
+    message: string
+    updatedCount: number
+  }>
+  subscribePrivateNotifications?: (
+    recipientSub: string,
+    onEvent: (item: PrivateNotificationDTO) => void,
+  ) => { unsubscribe: () => void }
+  reportOperationalRecovery?: (input: {
+    operationId: string
+    action: string
+    batchId?: string
+    expectedVersion?: number
+    reason?: string
+    usableQuantity?: number
+    damagedQuantity?: number
+    reopensAtIso?: string
+    departureCutoffIso?: string
+    reportId?: string
+    orgId?: string
+    targetName?: string
+    referenceId?: string
+  }) => Promise<{
+    ok: boolean
+    code: string
+    message: string
+    batchJson: string | null
+    requirementJson: string | null
+    recoveryPlanJson: string | null
+    reportJson: string | null
+  }>
+}
+
+export interface PrivateNotificationDTO {
+  id: string
+  eventId: string
+  recipientSub: string
+  kind:
+    | 'contribution_confirmed'
+    | 'upcoming_dropoff'
+    | 'intake_received'
+    | 'delivery_assigned'
+    | 'in_transit'
+    | 'receipt_confirmed'
+    | 'contribution_cancelled'
+    | 'overdue_task'
+    | 'issue_reported'
+  category: 'donations' | 'deliveries' | 'action_required'
+  referenceNumber: string
+  title: string
+  body: string
+  createdAtIso: string
+  read: boolean
+  readAtIso?: string
+  destinationPath: string
+  version: number
 }
 
 export interface OpsReliabilitySummaryDTO {
@@ -1583,6 +1657,135 @@ export function createAwsPlatformService(
         return { ok: true, data: JSON.parse(res.summaryJson) as OpsReliabilitySummaryDTO }
       } catch {
         return { ok: false, kind: 'unavailable', code: 'NETWORK_ERROR', message: 'Could not reach reliability summary.' }
+      }
+    },
+
+    async listMyNotifications(limit = 40): Promise<AwsServiceResult<{ items: PrivateNotificationDTO[]; unreadCount: number }>> {
+      const transport = transportProvider()
+      if (!transport?.listMyNotifications) {
+        return { ok: false, kind: 'unconfigured', code: 'UNCONFIGURED', message: 'Private notifications API unavailable.' }
+      }
+      if (options?.isOutageSimulated?.()) {
+        return { ok: false, kind: 'unavailable', code: 'SIMULATED_OUTAGE', message: 'Offline: showing cached notifications.' }
+      }
+      try {
+        const res = await transport.listMyNotifications(limit)
+        if (!res.ok) {
+          return { ok: false, kind: failureKindFromCode(res.code), code: res.code, message: res.message || 'Notifications unavailable.' }
+        }
+        const items = (JSON.parse(res.itemsJson) as PrivateNotificationDTO[]) || []
+        return { ok: true, data: { items, unreadCount: res.unreadCount ?? items.filter(i => !i.read).length } }
+      } catch {
+        return { ok: false, kind: 'unavailable', code: 'NETWORK_ERROR', message: 'Could not reach notifications service.' }
+      }
+    },
+
+    async markNotificationRead(notificationId: string): Promise<AwsServiceResult<{ id: string; read: boolean; readAtIso?: string }>> {
+      const transport = transportProvider()
+      if (!transport?.markNotificationRead) {
+        return { ok: false, kind: 'unconfigured', code: 'UNCONFIGURED', message: 'Mark notification API unavailable.' }
+      }
+      try {
+        const res = await transport.markNotificationRead(notificationId)
+        if (!res.ok) {
+          return { ok: false, kind: failureKindFromCode(res.code), code: res.code, message: res.message || 'Could not mark notification read.' }
+        }
+        return {
+          ok: true,
+          data: {
+            id: res.id ?? notificationId,
+            read: Boolean(res.read ?? true),
+            ...(res.readAtIso ? { readAtIso: res.readAtIso } : {}),
+          },
+        }
+      } catch {
+        return { ok: false, kind: 'unavailable', code: 'NETWORK_ERROR', message: 'Could not update notification state.' }
+      }
+    },
+
+    async markAllNotificationsRead(): Promise<AwsServiceResult<{ updatedCount: number }>> {
+      const transport = transportProvider()
+      if (!transport?.markAllNotificationsRead) {
+        return { ok: false, kind: 'unconfigured', code: 'UNCONFIGURED', message: 'Bulk notification update API unavailable.' }
+      }
+      try {
+        const res = await transport.markAllNotificationsRead()
+        if (!res.ok) {
+          return { ok: false, kind: failureKindFromCode(res.code), code: res.code, message: res.message || 'Could not mark notifications read.' }
+        }
+        return { ok: true, data: { updatedCount: res.updatedCount } }
+      } catch {
+        return { ok: false, kind: 'unavailable', code: 'NETWORK_ERROR', message: 'Could not mark all notifications read.' }
+      }
+    },
+
+    subscribePrivateNotifications(
+      recipientSub: string,
+      onEvent: (item: PrivateNotificationDTO) => void,
+    ): { unsubscribe: () => void } {
+      const transport = transportProvider()
+      if (!transport?.subscribePrivateNotifications || !recipientSub) {
+        return { unsubscribe: () => {} }
+      }
+      return transport.subscribePrivateNotifications(recipientSub, onEvent)
+    },
+
+    async reportOperationalRecovery(payload: {
+      operationId?: string
+      action: string
+      batchId?: string
+      expectedVersion?: number
+      reason?: string
+      usableQuantity?: number
+      damagedQuantity?: number
+      reopensAtIso?: string
+      departureCutoffIso?: string
+      reportId?: string
+      orgId?: string
+      targetName?: string
+      referenceId?: string
+    }): Promise<AwsServiceResult<{
+      batch: LiveInventoryBatchDTO | null
+      requirement: LiveRequirementDTO | null
+      recoveryPlan: import('@raahat/workflow').ClosedShelterRecoveryPlan | null
+      report: Record<string, unknown> | null
+    }>> {
+      const transport = transportProvider()
+      if (!transport?.reportOperationalRecovery) {
+        return { ok: false, kind: 'unconfigured', code: 'UNCONFIGURED', message: 'Recovery API unavailable.' }
+      }
+      const operationId = payload.operationId ?? createOperationId()
+      try {
+        const res = await transport.reportOperationalRecovery({
+          operationId,
+          action: payload.action,
+          ...(payload.batchId ? { batchId: payload.batchId } : {}),
+          ...(payload.expectedVersion != null ? { expectedVersion: payload.expectedVersion } : {}),
+          ...(payload.reason ? { reason: payload.reason } : {}),
+          ...(payload.usableQuantity != null ? { usableQuantity: payload.usableQuantity } : {}),
+          ...(payload.damagedQuantity != null ? { damagedQuantity: payload.damagedQuantity } : {}),
+          ...(payload.reopensAtIso ? { reopensAtIso: payload.reopensAtIso } : {}),
+          ...(payload.departureCutoffIso ? { departureCutoffIso: payload.departureCutoffIso } : {}),
+          ...(payload.reportId ? { reportId: payload.reportId } : {}),
+          ...(payload.orgId ? { orgId: payload.orgId } : {}),
+          ...(payload.targetName ? { targetName: payload.targetName } : {}),
+          ...(payload.referenceId ? { referenceId: payload.referenceId } : {}),
+        })
+        if (!res.ok) {
+          return { ok: false, kind: failureKindFromCode(res.code), code: res.code, message: res.message || 'Recovery action rejected.' }
+        }
+        return {
+          ok: true,
+          data: {
+            batch: res.batchJson ? (JSON.parse(res.batchJson) as LiveInventoryBatchDTO) : null,
+            requirement: res.requirementJson ? (JSON.parse(res.requirementJson) as LiveRequirementDTO) : null,
+            recoveryPlan: res.recoveryPlanJson ? (JSON.parse(res.recoveryPlanJson) as import('@raahat/workflow').ClosedShelterRecoveryPlan) : null,
+            report: res.reportJson ? (JSON.parse(res.reportJson) as Record<string, unknown>) : null,
+          },
+          message: res.message,
+        }
+      } catch {
+        return { ok: false, kind: 'unavailable', code: 'NETWORK_ERROR', message: 'Recovery update failed before confirmation. Retry safely.' }
       }
     },
   }

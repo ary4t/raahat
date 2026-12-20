@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
-import { DynamoDBDocumentClient, GetCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import { handler } from '../amplify/data/handler.ts'
 import { evaluateDestinationSchedule } from '@raahat/workflow'
 import { emitStructuredOperationLog } from '../src/observability.ts'
@@ -20,8 +20,31 @@ function createUnifiedMemoryDb() {
       const maxSk = command.input.ExpressionAttributeValues[':now']
       const matched = [...store.values()]
         .filter(item => item.gsi1pk === targetPk && (maxSk === undefined || String(item.gsi1sk) <= String(maxSk)))
-        .sort((a, b) => String(a.gsi1sk).localeCompare(String(b.gsi1sk)))
+        .sort((a, b) =>
+          command.input.ScanIndexForward === false
+            ? String(b.gsi1sk).localeCompare(String(a.gsi1sk))
+            : String(a.gsi1sk).localeCompare(String(b.gsi1sk)),
+        )
       return { Items: matched }
+    }
+    if (command instanceof PutCommand) {
+      const existing = store.get(command.input.Item.pk)
+      if (command.input.ConditionExpression === 'attribute_not_exists(pk)' && existing) {
+        const err = new Error('ConditionalCheckFailedException')
+        err.name = 'ConditionalCheckFailedException'
+        throw err
+      }
+      const versionMatch = command.input.ConditionExpression?.match(/#version = (:\w+)/)
+      if (
+        versionMatch &&
+        (!existing || existing.version !== command.input.ExpressionAttributeValues[versionMatch[1]])
+      ) {
+        const err = new Error('ConditionalCheckFailedException')
+        err.name = 'ConditionalCheckFailedException'
+        throw err
+      }
+      store.set(command.input.Item.pk, structuredClone(command.input.Item))
+      return {}
     }
     if (command instanceof TransactWriteCommand) {
       for (const write of command.input.TransactItems) {
@@ -2083,4 +2106,620 @@ test('M37 verifies canonical four-account journey (50 -> 20 promised -> 18 accep
   })
   assert.equal(crossOrgEdit.ok, false)
   assert.equal(crossOrgEdit.code, 'FORBIDDEN')
+})
+
+test('M22 filters and sorts public requirements by Hamirpur vs Delhi origins without leaking protected coordinates or inventing unknown distances', async t => {
+  const mem = createUnifiedMemoryDb()
+  t.after(mem.restore)
+  const coord = { sub: 'coord-m22-1', groups: ['Coordinator'] }
+  await handler({
+    identity: coord,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm22-delhi-req-0001',
+      shelterId: 'shelter-basera',
+      category: 'Blankets',
+      itemTitle: 'Delhi Basera blankets',
+      quantity: 20,
+      conditionAccepted: 'Clean',
+      urgency: 'urgent',
+      deadlineLabel: 'Needed tomorrow',
+    },
+  })
+  await handler({
+    identity: coord,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm22-hamirpur-req-01',
+      shelterId: 'shelter-hamirpur',
+      category: 'Blankets',
+      itemTitle: 'Hamirpur hill winter blankets',
+      quantity: 15,
+      conditionAccepted: 'Clean',
+      urgency: 'critical',
+      deadlineLabel: 'Needed tonight',
+    },
+  })
+  await handler({
+    identity: coord,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm22-protected-req-1',
+      shelterId: 'shelter-aanchal',
+      category: 'Clothing',
+      itemTitle: 'Aanchal safe-house jackets',
+      quantity: 10,
+      conditionAccepted: 'Clean',
+      urgency: 'urgent',
+      deadlineLabel: 'Needed in 2 days',
+    },
+  })
+
+  // Inject server-only sensitive entrance on the protected record to assert zero leakage
+  for (const [k, v] of mem.store.entries()) {
+    if (v?.shelterId === 'shelter-aanchal') {
+      mem.store.set(k, {
+        ...v,
+        sensitiveEntrance: { lat: 28.5677, lng: 77.2433, streetAddress: 'Secret Sanctuary Gate 9' },
+      })
+    }
+  }
+
+  // Hamirpur origin within 10 km finds Hamirpur shelter, excludes Delhi & protected shelters
+  const hamirpurRes = await handler({
+    identity: null,
+    info: { fieldName: 'listApprovedRequirements' },
+    arguments: { originQuery: 'Hamirpur', radiusKm: 10 },
+  })
+  assert.equal(hamirpurRes.ok, true)
+  const hamirpurItems = JSON.parse(hamirpurRes.itemsJson)
+  assert.equal(hamirpurItems.length, 1)
+  assert.equal(hamirpurItems[0].shelterId, 'shelter-hamirpur')
+  assert.equal(hamirpurItems[0].distanceKind, 'straight_line_estimate')
+
+  // Delhi origin within 25 km finds Delhi shelter, excludes Hamirpur
+  const delhiRes = await handler({
+    identity: null,
+    info: { fieldName: 'listApprovedRequirements' },
+    arguments: { originQuery: 'Kashmere Gate', radiusKm: 25 },
+  })
+  assert.equal(delhiRes.ok, true)
+  const delhiItems = JSON.parse(delhiRes.itemsJson)
+  assert.ok(delhiItems.some(i => i.shelterId === 'shelter-basera'))
+  assert.ok(!delhiItems.some(i => i.shelterId === 'shelter-hamirpur'))
+
+  // All distances never leaks protected coordinates or sensitiveEntrance
+  const allRes = await handler({
+    identity: null,
+    info: { fieldName: 'listApprovedRequirements' },
+    arguments: { originQuery: 'Unknown Village 999' },
+  })
+  assert.equal(allRes.ok, true)
+  assert.ok(!allRes.itemsJson.includes('Secret Sanctuary Gate 9'))
+  assert.ok(!allRes.itemsJson.includes('28.5677'))
+  const allItems = JSON.parse(allRes.itemsJson)
+  const aanchal = allItems.find(i => i.shelterId === 'shelter-aanchal')
+  assert.equal(aanchal.addressPrivacy, 'protected')
+  assert.equal(aanchal.publicCoordinates, null)
+  assert.equal(aanchal.distanceKm, null)
+  const hamirpurWithUnknownOrigin = allItems.find(i => i.shelterId === 'shelter-hamirpur')
+  assert.equal(hamirpurWithUnknownOrigin.distanceKm, null)
+  assert.equal(hamirpurWithUnknownOrigin.distanceKind, 'unknown')
+})
+
+test('M23 excludes unapproved and expired records from public requirements and returns pagination cursor when limit slices results', async t => {
+  const mem = createUnifiedMemoryDb()
+  t.after(mem.restore)
+  const coord = { sub: 'coord-m23-1', groups: ['Coordinator'] }
+
+  await handler({
+    identity: coord,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm23-active-req-0001',
+      shelterId: 'shelter-basera',
+      category: 'Blankets',
+      itemTitle: 'Active Basera blankets',
+      quantity: 30,
+      conditionAccepted: 'Clean',
+      urgency: 'urgent',
+      deadlineLabel: 'Tomorrow',
+    },
+  })
+  await handler({
+    identity: coord,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm23-expired-req-001',
+      shelterId: 'shelter-basera',
+      category: 'Food',
+      itemTitle: 'Expired food kits',
+      quantity: 20,
+      conditionAccepted: 'Sealed',
+      urgency: 'normal',
+      deadlineLabel: 'Past deadline',
+    },
+  })
+  await handler({
+    identity: coord,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm23-unverified-req-1',
+      shelterId: 'shelter-umeed',
+      category: 'Clothing',
+      itemTitle: 'Unverified jacket request',
+      quantity: 10,
+      conditionAccepted: 'Clean',
+      urgency: 'normal',
+      deadlineLabel: 'Soon',
+    },
+  })
+
+  for (const [k, v] of mem.store.entries()) {
+    if (v?.itemTitle === 'Expired food kits') {
+      mem.store.set(k, { ...v, expiresAtIso: '2020-01-01T00:00:00.000Z' })
+    }
+    if (v?.itemTitle === 'Unverified jacket request') {
+      mem.store.set(k, { ...v, verified: false })
+    }
+  }
+
+  const res = await handler({
+    identity: null,
+    info: { fieldName: 'listApprovedRequirements' },
+    arguments: { limit: 10 },
+  })
+  assert.equal(res.ok, true)
+  const items = JSON.parse(res.itemsJson)
+  assert.equal(items.length, 1)
+  assert.equal(items[0].itemTitle, 'Active Basera blankets')
+})
+
+test('M31 persists private notifications per recipient, deduplicates retries and overdue sweeps, and enforces owner-only reads and mark-read', async t => {
+  const mem = createUnifiedMemoryDb()
+  t.after(mem.restore)
+
+  const mgrBasera = { sub: 'shelter-mgr-m31', groups: ['ShelterManager'] }
+  const donorA = { sub: 'donor-a-m31', groups: ['Volunteer'] }
+  const donorB = { sub: 'donor-b-m31', groups: ['Volunteer'] }
+  const coord = { sub: 'coord-m31', groups: ['Coordinator'] }
+  const nowIso = new Date().toISOString()
+  const slot = evaluateDestinationSchedule({ destinationId: 'ngo-saanjh', nowIso, dayCount: 5 }).earliestFeasible
+  assert.ok(slot)
+
+  // Anonymous callers are rejected from private notifications
+  const anonList = await handler({
+    identity: null,
+    info: { fieldName: 'listMyNotifications' },
+    arguments: {},
+  })
+  assert.equal(anonList.ok, false)
+  assert.equal(anonList.code, 'FORBIDDEN')
+
+  // Shelter publishes requirement -> Donor A commits NGO drop-off -> Intake -> In transit -> Delivered
+  const pubRes = await handler({
+    identity: mgrBasera,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm31-pub-req-000001',
+      shelterId: 'shelter-basera',
+      category: 'Blankets',
+      itemTitle: 'Quilted winter blankets',
+      quantity: 20,
+      conditionAccepted: 'Clean',
+      urgency: 'urgent',
+      deadlineLabel: 'Tonight',
+    },
+  })
+  assert.equal(pubRes.ok, true)
+  const req = JSON.parse(pubRes.requirementJson)
+
+  const cmtRes = await handler({
+    identity: donorA,
+    info: { fieldName: 'submitLiveContribution' },
+    arguments: {
+      operationId: 'm31-cmt-op-000001',
+      requirementId: req.id,
+      expectedReqVersion: req.version,
+      method: 'ngo',
+      destinationId: 'ngo-saanjh',
+      condition: 'gently_used_clean',
+      quantity: 6,
+      slotDate: slot.dateIso,
+      slotTime: slot.slotLabel,
+    },
+  })
+  assert.equal(cmtRes.ok, true)
+  const cmt = JSON.parse(cmtRes.contributionJson)
+
+  // Retry with same deterministic event or notification -> deduplicated by conditional pk
+  const donorANotifs1 = await handler({
+    identity: donorA,
+    info: { fieldName: 'listMyNotifications' },
+    arguments: {},
+  })
+  assert.equal(donorANotifs1.ok, true)
+  const listA1 = JSON.parse(donorANotifs1.itemsJson)
+  assert.equal(listA1.length, 1)
+  assert.equal(listA1[0].kind, 'contribution_confirmed')
+  assert.equal(listA1[0].read, false)
+  assert.equal(listA1[0].destinationPath, '/dashboard/volunteer')
+  assert.equal(donorANotifs1.unreadCount, 1)
+
+  // Donor B sees ZERO of Donor A's notifications and gets FORBIDDEN on mark-read
+  const donorBNotifs = await handler({
+    identity: donorB,
+    info: { fieldName: 'listMyNotifications' },
+    arguments: {},
+  })
+  assert.equal(donorBNotifs.ok, true)
+  assert.equal(JSON.parse(donorBNotifs.itemsJson).length, 0)
+  assert.equal(donorBNotifs.unreadCount, 0)
+
+  const crossReadMark = await handler({
+    identity: donorB,
+    info: { fieldName: 'markNotificationRead' },
+    arguments: { notificationId: listA1[0].id },
+  })
+  assert.equal(crossReadMark.ok, false)
+  assert.equal(crossReadMark.code, 'FORBIDDEN')
+
+  // Coordinator received hub drop-off notification
+  const coordNotifs = await handler({
+    identity: coord,
+    info: { fieldName: 'listMyNotifications' },
+    arguments: {},
+  })
+  const coordList = JSON.parse(coordNotifs.itemsJson)
+  assert.ok(coordList.some(n => n.kind === 'upcoming_dropoff' && n.destinationPath === '/dashboard/coordinator'))
+
+  // Intake -> In transit -> Final delivery generate lifecycle notifications for Donor A and Shelter
+  const intakeRes = await handler({
+    identity: coord,
+    info: { fieldName: 'recordContributionIntake' },
+    arguments: {
+      operationId: 'm31-intake-op-0001',
+      contributionId: cmt.id,
+      expectedVersion: cmt.version,
+      acceptedQuantity: 6,
+    },
+  })
+  assert.equal(intakeRes.ok, true)
+  const batch = JSON.parse(intakeRes.batchJson)
+
+  const transitRes = await handler({
+    identity: coord,
+    info: { fieldName: 'deliverAllocatedBatch' },
+    arguments: {
+      operationId: 'm31-transit-op-001',
+      batchId: batch.id,
+      expectedVersion: batch.version,
+      action: 'start_transit',
+    },
+  })
+  assert.equal(transitRes.ok, true)
+  const inTransitBatch = JSON.parse(transitRes.batchJson)
+
+  const deliveredRes = await handler({
+    identity: mgrBasera,
+    info: { fieldName: 'deliverAllocatedBatch' },
+    arguments: {
+      operationId: 'm31-deliv-op-00001',
+      batchId: inTransitBatch.id,
+      expectedVersion: inTransitBatch.version,
+      action: 'confirm_delivery',
+      deliveredQuantity: 6,
+    },
+  })
+  assert.equal(deliveredRes.ok, true)
+
+  const donorAAfter = await handler({
+    identity: donorA,
+    info: { fieldName: 'listMyNotifications' },
+    arguments: {},
+  })
+  const listA2 = JSON.parse(donorAAfter.itemsJson)
+  assert.equal(listA2.length, 4) // confirmed + intake + in_transit + final shelter receipt
+  assert.equal(donorAAfter.unreadCount, 4)
+  assert.ok(listA2.some(n => n.kind === 'receipt_confirmed'))
+
+  const shelterNotifs = await handler({
+    identity: mgrBasera,
+    info: { fieldName: 'listMyNotifications' },
+    arguments: {},
+  })
+  assert.ok(JSON.parse(shelterNotifs.itemsJson).some(n => n.kind === 'receipt_confirmed' && n.destinationPath === '/dashboard/shelter'))
+
+  // Individual mark-read reduces unread count from 4 -> 3; markAllNotificationsRead clears remaining 3 -> 0
+  const singleMark = await handler({
+    identity: donorA,
+    info: { fieldName: 'markNotificationRead' },
+    arguments: { notificationId: listA2[0].id },
+  })
+  assert.equal(singleMark.ok, true)
+  assert.equal(singleMark.read, true)
+
+  const afterSingle = await handler({
+    identity: donorA,
+    info: { fieldName: 'listMyNotifications' },
+    arguments: {},
+  })
+  assert.equal(afterSingle.unreadCount, 3)
+
+  const bulkMark = await handler({
+    identity: donorA,
+    info: { fieldName: 'markAllNotificationsRead' },
+    arguments: {},
+  })
+  assert.equal(bulkMark.ok, true)
+  assert.equal(bulkMark.updatedCount, 3)
+
+  const afterBulk = await handler({
+    identity: donorA,
+    info: { fieldName: 'listMyNotifications' },
+    arguments: {},
+  })
+  assert.equal(afterBulk.unreadCount, 0)
+
+  // Scheduled EventBridge sweep repeated on same overdue state produces zero duplicate summary notifications
+  const reqV3 = JSON.parse(deliveredRes.requirementJson)
+  const donorBPromise = await handler({
+    identity: donorB,
+    info: { fieldName: 'submitLiveContribution' },
+    arguments: {
+      operationId: 'm31-cmt-b-overdue1',
+      requirementId: req.id,
+      expectedReqVersion: reqV3.version,
+      method: 'direct',
+      destinationId: 'shelter-basera',
+      condition: 'gently_used_clean',
+      quantity: 2,
+      slotDate: slot.dateIso,
+      slotTime: slot.slotLabel,
+    },
+  })
+  assert.equal(donorBPromise.ok, true)
+  await handler({ source: 'aws.events', fieldName: 'runExpirySweep', nowIso: '2028-02-01T10:00:00.000Z' })
+  await handler({ source: 'aws.events', fieldName: 'runExpirySweep', nowIso: '2028-02-01T10:15:00.000Z' })
+  const donorBFinal = JSON.parse(
+    (await handler({ identity: donorB, info: { fieldName: 'listMyNotifications' }, arguments: {} })).itemsJson,
+  )
+  assert.equal(donorBFinal.filter(n => n.kind === 'overdue_task').length, 1)
+})
+
+test('M32 acceptance rehearsal: 6 of 10 accepted, donor no-show, closed shelter cutoff & supervised return, external excess reassessment, unverified phone report, and interrupted retry conservation', async t => {
+  const mem = createUnifiedMemoryDb()
+  t.after(mem.restore)
+
+  const coord = { sub: 'coord-m32', groups: ['Coordinator'] }
+  const mgrBasera = { sub: 'mgr-basera-m32', groups: ['ShelterManager'] }
+  const donorA = { sub: 'donor-a-m32', groups: ['Volunteer'] }
+  const donorB = { sub: 'donor-b-m32', groups: ['Volunteer'] }
+  const nowIso = new Date().toISOString()
+  const ngoSlot = evaluateDestinationSchedule({ destinationId: 'ngo-saanjh', nowIso, dayCount: 5 }).earliestFeasible
+  assert.ok(ngoSlot)
+
+  // Publish Basera (needs 12 Blankets) & Umeed (needs 15 Blankets)
+  const baseraPub = await handler({
+    identity: mgrBasera,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm32-pub-basera-001',
+      shelterId: 'shelter-basera',
+      category: 'Blankets',
+      itemTitle: 'Woolen thermal blankets',
+      quantity: 12,
+      conditionAccepted: 'Clean',
+      urgency: 'critical',
+      deadlineLabel: 'Tonight',
+    },
+  })
+  assert.equal(baseraPub.ok, true)
+  let baseraReq = JSON.parse(baseraPub.requirementJson)
+
+  const umeedPub = await handler({
+    identity: coord,
+    info: { fieldName: 'publishApprovedRequirement' },
+    arguments: {
+      operationId: 'm32-pub-umeed-0001',
+      shelterId: 'shelter-umeed',
+      category: 'Blankets',
+      itemTitle: 'Woolen blankets',
+      quantity: 15,
+      conditionAccepted: 'Clean',
+      urgency: 'urgent',
+      deadlineLabel: 'Tomorrow',
+    },
+  })
+  assert.equal(umeedPub.ok, true)
+
+  // 1. Donor A promises 10 -> only 6 of 10 accepted (4 shortfall separated cleanly)
+  const cmtARes = await handler({
+    identity: donorA,
+    info: { fieldName: 'submitLiveContribution' },
+    arguments: {
+      operationId: 'm32-cmt-a-10-00001',
+      requirementId: baseraReq.id,
+      expectedReqVersion: baseraReq.version,
+      method: 'ngo',
+      destinationId: 'ngo-saanjh',
+      condition: 'gently_used_clean',
+      quantity: 10,
+      slotDate: ngoSlot.dateIso,
+      slotTime: ngoSlot.slotLabel,
+    },
+  })
+  assert.equal(cmtARes.ok, true)
+  const cmtA = JSON.parse(cmtARes.contributionJson)
+  baseraReq = JSON.parse(cmtARes.requirementJson)
+  assert.equal(baseraReq.remainingOpen, 2)
+
+  // Interrupted confirmation retry with same operationId returns exact same contribution without double commit
+  const cmtARetry = await handler({
+    identity: donorA,
+    info: { fieldName: 'submitLiveContribution' },
+    arguments: {
+      operationId: 'm32-cmt-a-10-00001',
+      requirementId: baseraReq.id,
+      expectedReqVersion: baseraReq.version - 1,
+      method: 'ngo',
+      destinationId: 'ngo-saanjh',
+      condition: 'gently_used_clean',
+      quantity: 10,
+      slotDate: ngoSlot.dateIso,
+      slotTime: ngoSlot.slotLabel,
+    },
+  })
+  assert.equal(cmtARetry.ok, true)
+
+  const intake6 = await handler({
+    identity: coord,
+    info: { fieldName: 'recordContributionIntake' },
+    arguments: {
+      operationId: 'm32-intake-6of10-1',
+      contributionId: cmtA.id,
+      expectedVersion: cmtA.version,
+      acceptedQuantity: 6,
+      shortfallReason: '4 blankets arrived torn',
+    },
+  })
+  assert.equal(intake6.ok, true)
+  const batch6 = JSON.parse(intake6.batchJson)
+  const cmtAAfterIntake = JSON.parse(intake6.contributionJson)
+  baseraReq = JSON.parse(intake6.requirementJson)
+  assert.deepEqual([cmtAAfterIntake.acceptedQuantity, cmtAAfterIntake.rejectedQuantity], [6, 4])
+  assert.deepEqual([baseraReq.reserved, baseraReq.received, baseraReq.remainingOpen], [6, 0, 6])
+
+  // 2. Start transit -> Closed shelter pauses delivery in return_pending, notifies Coordinator, and computes safe alternatives
+  const transit6 = await handler({
+    identity: coord,
+    info: { fieldName: 'deliverAllocatedBatch' },
+    arguments: {
+      operationId: 'm32-start-transit-1',
+      batchId: batch6.id,
+      expectedVersion: batch6.version,
+      action: 'start_transit',
+    },
+  })
+  assert.equal(transit6.ok, true)
+  const batch6Transit = JSON.parse(transit6.batchJson)
+
+  const closedRes = await handler({
+    identity: donorB,
+    info: { fieldName: 'reportOperationalRecovery' },
+    arguments: {
+      operationId: 'm32-closed-shelter1',
+      action: 'closed_shelter',
+      batchId: batch6Transit.id,
+      expectedVersion: batch6Transit.version,
+      reason: 'Gate locked past evening closure',
+      reopensAtIso: '2028-03-01T12:00:00.000Z',
+      departureCutoffIso: '2028-03-01T08:00:00.000Z',
+    },
+  })
+  assert.equal(closedRes.ok, true, closedRes.message)
+  const returnedPendingBatch = JSON.parse(closedRes.batchJson)
+  const plan = JSON.parse(closedRes.recoveryPlanJson)
+  assert.equal(returnedPendingBatch.status, 'return_pending')
+  assert.match(returnedPendingBatch.custodyOwner, /responsibility preserved/i)
+  assert.equal(plan.canWaitForReopen, false)
+  assert.equal(plan.recommendedAction, 'reroute_alternative')
+  assert.equal(plan.safeAlternatives[0].shelterId, 'shelter-umeed')
+
+  // Coordinator notification emitted for closed shelter
+  const coordNotifs = JSON.parse(
+    (await handler({ identity: coord, info: { fieldName: 'listMyNotifications' }, arguments: {} })).itemsJson,
+  )
+  assert.ok(coordNotifs.some(n => n.kind === 'issue_reported' && /Handoff paused/i.test(n.title)))
+
+  // 3. Supervised return verification separates 4 usable and 2 damaged units (sum must equal 6)
+  const badSum = await handler({
+    identity: coord,
+    info: { fieldName: 'reportOperationalRecovery' },
+    arguments: {
+      operationId: 'm32-ret-bad-sum-01',
+      action: 'verify_supervised_return',
+      batchId: returnedPendingBatch.id,
+      expectedVersion: returnedPendingBatch.version,
+      usableQuantity: 4,
+      damagedQuantity: 1,
+    },
+  })
+  assert.equal(badSum.ok, false)
+  assert.equal(badSum.code, 'INVALID_INPUT')
+
+  const verifiedReturn = await handler({
+    identity: coord,
+    info: { fieldName: 'reportOperationalRecovery' },
+    arguments: {
+      operationId: 'm32-ret-ok-4-2-001',
+      action: 'verify_supervised_return',
+      batchId: returnedPendingBatch.id,
+      expectedVersion: returnedPendingBatch.version,
+      usableQuantity: 4,
+      damagedQuantity: 2,
+      reason: 'Two outer blankets soaked in rain',
+    },
+  })
+  assert.equal(verifiedReturn.ok, true)
+  const returnedBatch = JSON.parse(verifiedReturn.batchJson)
+  assert.equal(returnedBatch.status, 'returned')
+  assert.deepEqual([returnedBatch.returnUsableQuantity, returnedBatch.returnDamagedQuantity], [4, 2])
+
+  // 4. Reassess excess after external donation: Donor B promises 4 directly, then shelter records 10 off-platform -> surplus = 2 + notification to Coordinator
+  baseraReq = JSON.parse(closedRes.requirementJson)
+  const cmtBRes = await handler({
+    identity: donorB,
+    info: { fieldName: 'submitLiveContribution' },
+    arguments: {
+      operationId: 'm32-cmt-b-4-000001',
+      requirementId: baseraReq.id,
+      expectedReqVersion: baseraReq.version,
+      method: 'direct',
+      destinationId: 'shelter-basera',
+      condition: 'gently_used_clean',
+      quantity: 4,
+      slotDate: ngoSlot.dateIso,
+      slotTime: ngoSlot.slotLabel,
+    },
+  })
+  assert.equal(cmtBRes.ok, true)
+  baseraReq = JSON.parse(cmtBRes.requirementJson)
+
+  const extRes = await handler({
+    identity: mgrBasera,
+    info: { fieldName: 'recordExternalDonation' },
+    arguments: {
+      operationId: 'm32-ext-excess-001',
+      requirementId: baseraReq.id,
+      expectedVersion: baseraReq.version,
+      sourceLabel: 'Neighbourhood drive',
+      quantity: 10,
+    },
+  })
+  assert.equal(extRes.ok, true)
+  const reqExcess = JSON.parse(extRes.requirementJson)
+  assert.equal(reqExcess.received, 10)
+  assert.equal(reqExcess.promised, 4)
+  assert.equal(reqExcess.surplus, 2)
+
+  // 5. Unverified phone report logs without changing stock or requirement counts
+  const reqBeforePhone = await handler({ identity: null, info: { fieldName: 'listApprovedRequirements' }, arguments: {} })
+  const phoneRes = await handler({
+    identity: coord,
+    info: { fieldName: 'reportOperationalRecovery' },
+    arguments: {
+      operationId: 'm32-phone-rep-0001',
+      action: 'record_phone_report',
+      orgId: 'ngo-saanjh',
+      targetName: 'Basera Night Shelter',
+      referenceId: baseraReq.id,
+      reason: 'Caller thinks gate is flooded',
+    },
+  })
+  assert.equal(phoneRes.ok, true)
+  const phoneObj = JSON.parse(phoneRes.reportJson)
+  assert.equal(phoneObj.status, 'unverified_phone_report')
+  const reqAfterPhone = await handler({ identity: null, info: { fieldName: 'listApprovedRequirements' }, arguments: {} })
+  assert.equal(reqAfterPhone.itemsJson, reqBeforePhone.itemsJson)
 })

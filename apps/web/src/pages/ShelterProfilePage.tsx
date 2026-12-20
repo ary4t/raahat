@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -13,9 +13,12 @@ import {
   PackageCheck,
   Truck,
 } from 'lucide-react'
+import { formatDistanceLabel } from '@raahat/workflow'
 import { remainingOpenForRequirement, usePlatform } from '../lib/platform-store.tsx'
-import { SHELTER_SUMMARIES, type NeedUrgency } from '../lib/public-data.ts'
-import { buildAuthRedirect, Link, ROUTES, useRouter } from '../lib/router.tsx'
+import { SHELTER_SUMMARIES, type NeedUrgency, type ShelterSummary } from '../lib/public-data.ts'
+import { Link, ROUTES, useRouter } from '../lib/router.tsx'
+import { DataEnvironmentBanner } from '../components/layout/DataEnvironmentBanner.tsx'
+import { Alert } from '../components/ui/Alert.tsx'
 import { Button } from '../components/ui/Button.tsx'
 import { Card, CardBody, CardFooter, CardHeader } from '../components/ui/Card.tsx'
 import { IssueReportForm } from '../components/ui/IssueReportForm.tsx'
@@ -30,10 +33,52 @@ const URGENCY_BADGE: Record<NeedUrgency, { label: string; tone: StatusTone }> = 
 }
 
 export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
-  const { pathname, searchParams } = useRouter()
+  const { searchParams } = useRouter()
   const { publicRequirements } = usePlatform()
-  const shelter = SHELTER_SUMMARIES[shelterId]
-  const requirements = publicRequirements.filter(item => item.shelterId === shelterId)
+
+  const requirements = useMemo(
+    () => publicRequirements.filter(item => item.shelterId === shelterId),
+    [publicRequirements, shelterId],
+  )
+
+  const shelter: ShelterSummary | undefined = useMemo(() => {
+    const known = SHELTER_SUMMARIES[shelterId]
+    if (known) return known
+    if (requirements.length === 0) return undefined
+    const first = requirements[0]
+    const isProtected = first.addressPrivacy === 'protected'
+    return {
+      id: shelterId,
+      name: first.shelterName,
+      area: first.area,
+      distanceKm: first.distanceKm,
+      distanceKind: first.distanceKind,
+      addressPrivacy: first.addressPrivacy ?? 'public',
+      publicCoordinates: isProtected ? null : (first.publicCoordinates ?? null),
+      verified: first.verified,
+      verificationStatus: first.verificationStatus,
+      operationalStatus: 'open',
+      intro: first.description || `Approved community relief shelter in ${first.area}.`,
+      aboutDetails:
+        first.instructions ||
+        'All contributions are checked by authorised shelter staff at arrival; verification documents remain strictly private.',
+      servingSummary: `Verified partner shelter · ${first.area}`,
+      acceptsUsedItems: first.acceptsUsed ?? true,
+      conditionPolicy: first.conditionAccepted,
+      acceptedCategories: Array.from(new Set(requirements.map(r => r.category))),
+      directDeliveryAvailable: first.directDeliveryAllowed ?? true,
+      directDeliveryHours: 'Daily · 9:00 AM – 6:30 PM',
+      partnerNgos: [{ id: 'ngo-saanjh', name: 'Saanjh Relief Hub', area: 'Connaught Place, Delhi' }],
+      publicAddressApproved: !isProtected,
+      publicLocationNote: isProtected ? `General neighbourhood: ${first.area}` : `${first.shelterName}, ${first.area}`,
+      directionsText: isProtected
+        ? 'Exact street address is shared only after a verified donation slot is booked, or you may drop off via a partner NGO.'
+        : 'Confirm your donation slot to receive full reception desk check-in directions.',
+      privacyNote: 'Beneficiary records, private contacts, and verification documents are never published on public profiles.',
+      coverImageUrl: first.imageUrl,
+      gallery: [{ url: first.imageUrl, alt: first.imageAlt, caption: 'Approved shelter intake area' }],
+    }
+  }, [shelterId, requirements])
 
   const initialNeed = searchParams.get('contribute')
   const [selectedNeedId, setSelectedNeedId] = useState<string>(() => {
@@ -82,6 +127,7 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
     )
   }
 
+  const isClosedShelter = shelter.operationalStatus === 'closed'
   const selectedNeed = requirements.find(req => req.id === selectedNeedId) ?? requirements[0]
   const activePhoto = shelter.gallery[activePhotoIdx] ?? {
     url: shelter.coverImageUrl,
@@ -90,9 +136,15 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
   }
   const donateSuppliesUrl = `${ROUTES.donate}?shelter=${encodeURIComponent(shelter.id)}&need=${encodeURIComponent(selectedNeed?.id ?? '')}&mode=supplies`
   const donateChoiceUrl = `${ROUTES.donate}?shelter=${encodeURIComponent(shelter.id)}&need=${encodeURIComponent(selectedNeed?.id ?? '')}`
+  const isProtected = !shelter.publicAddressApproved || shelter.addressPrivacy === 'protected'
+  const receivingParty = shelter.directDeliveryAvailable && !isClosedShelter
+    ? `${shelter.name} intake desk (direct) or ${shelter.partnerNgos[0]?.name ?? 'partner NGO'}`
+    : `${shelter.partnerNgos[0]?.name ?? 'Partner NGO hub'} (onward delivery)`
 
   return (
     <div className="container-grid py-8 sm:py-12">
+      <DataEnvironmentBanner />
+
       <Link
         to={ROUTES.explore}
         className="inline-flex items-center gap-1.5 text-[14px] font-medium text-[var(--ink-secondary)] no-underline hover:text-[var(--ink-primary)]"
@@ -100,6 +152,29 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
         <ArrowLeft className="h-4 w-4" />
         Back to Explore Needs
       </Link>
+
+      {isClosedShelter && (
+        <Alert
+          tone="critical"
+          className="mt-4"
+          title="Shelter currently closed for direct drop-offs"
+          action={
+            shelter.partnerNgos[0] ? (
+              <Button to={`/ngos/${shelter.partnerNgos[0].id}`} variant="secondary" size="sm">
+                Donate via {shelter.partnerNgos[0].name}
+              </Button>
+            ) : undefined
+          }
+        >
+          {shelter.closureReason || 'Direct intake at this shelter is paused. Please contribute through an authorised partner NGO.'}
+        </Alert>
+      )}
+
+      {isProtected && (
+        <Alert tone="info" className="mt-4" title="Protected shelter address">
+          This organisation serves vulnerable residents. Only its general neighbourhood ({shelter.area}) is shown publicly — exact street gates are protected and never published in public feeds.
+        </Alert>
+      )}
 
       {/* Header + Cover Photograph + Approved Gallery */}
       <section className="mt-5 overflow-hidden rounded-[var(--radius-xl)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] shadow-[var(--shadow-stage)]">
@@ -120,9 +195,15 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
               <VerificationBadge
                 status={shelter.verificationStatus ?? (shelter.verified ? 'verified' : 'pending_verification')}
               />
+              {isClosedShelter && <StatusBadge tone="critical">Closed temporarily</StatusBadge>}
               <span className="inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--ink-secondary)]">
                 <MapPin className="h-3.5 w-3.5 text-[var(--primary)]" />
-                {shelter.area} · ~{shelter.distanceKm.toFixed(1)} km
+                {shelter.area}
+                {isProtected
+                  ? ' · Address protected'
+                  : typeof shelter.distanceKm === 'number'
+                    ? ` · ${formatDistanceLabel(shelter.distanceKm, shelter.distanceKind ?? 'straight_line_estimate')}`
+                    : ''}
               </span>
             </div>
 
@@ -184,89 +265,102 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
 
           {/* Individual Active Requirements */}
           <section aria-labelledby="requirements-heading" className="space-y-4">
-            <div className="flex flex-wrap items-end justify-between gap-2">
-              <div>
-                <h2 id="requirements-heading" className="type-h3 text-[var(--ink-primary)]">
-                  Current active requirements ({requirements.length})
-                </h2>
-                <p className="mt-0.5 text-[13.5px] text-[var(--ink-secondary)]">
-                  Each need tracks received items separately from promised donations.
-                </p>
-              </div>
+            <div>
+              <h2 id="requirements-heading" className="type-h3 text-[var(--ink-primary)]">
+                Active requirements ({requirements.length})
+              </h2>
+              <p className="mt-0.5 text-[13.5px] text-[var(--ink-secondary)]">
+                Check accepted condition, receiving party, and open quantity before contributing.
+              </p>
             </div>
 
-            {requirements.map(req => {
-              const remaining = remainingOpenForRequirement(req)
-              const urgency = URGENCY_BADGE[req.urgency]
-              const isSelected = selectedNeed?.id === req.id
+            {requirements.length === 0 ? (
+              <Card variant="outlined">
+                <CardBody className="text-[14px] text-[var(--ink-secondary)]">
+                  {isClosedShelter
+                    ? 'Direct requirements are paused while this shelter is temporarily closed.'
+                    : 'No open individual requirements are currently listed for direct contribution.'}
+                </CardBody>
+              </Card>
+            ) : (
+              requirements.map(req => {
+                const remaining = remainingOpenForRequirement(req)
+                const urgency = URGENCY_BADGE[req.urgency]
+                const isSelected = selectedNeed?.id === req.id
+                const acceptsUsed = req.acceptsUsed ?? shelter.acceptsUsedItems
 
-              return (
-                <Card
-                  key={req.id}
-                  className={isSelected ? 'border-[var(--primary)] ring-2 ring-[var(--primary)]/15' : ''}
-                >
-                  <CardHeader>
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <StatusBadge tone={urgency.tone} showDot>
-                          {urgency.label}
-                        </StatusBadge>
-                        <StatusBadge tone="neutral">{req.category}</StatusBadge>
+                return (
+                  <Card
+                    key={req.id}
+                    className={isSelected ? 'border-[var(--primary)] ring-2 ring-[var(--primary)]/15' : ''}
+                  >
+                    <CardHeader>
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <StatusBadge tone={urgency.tone} showDot>
+                            {urgency.label}
+                          </StatusBadge>
+                          <StatusBadge tone="neutral">{req.category}</StatusBadge>
+                          <StatusBadge tone={acceptsUsed ? 'verified' : 'pending'}>
+                            {acceptsUsed ? 'Used items qualify if clean' : 'New / sealed only'}
+                          </StatusBadge>
+                        </div>
+                        <h3 className="mt-2 text-[18px] font-semibold text-[var(--ink-primary)]">{req.itemTitle}</h3>
                       </div>
-                      <h3 className="mt-2 text-[18px] font-semibold text-[var(--ink-primary)]">{req.itemTitle}</h3>
-                    </div>
 
-                    <div className="text-right">
-                      <span className="font-mono text-[13px] font-semibold text-[var(--primary)]">
-                        {remaining} still needed
+                      <div className="text-right">
+                        <span className="font-mono text-[13px] font-semibold text-[var(--primary)]">
+                          {remaining} open
+                        </span>
+                        <p className="text-[12px] text-[var(--ink-tertiary)]">of {req.requested} requested</p>
+                      </div>
+                    </CardHeader>
+
+                    <CardBody>
+                      <ProgressBar
+                        total={req.requested}
+                        confirmed={req.received}
+                        promised={req.promised + req.reserved + req.inTransit}
+                        showLegend
+                      />
+
+                      <div className="mt-4 grid gap-2 text-[13px] text-[var(--ink-secondary)] sm:grid-cols-2">
+                        <p className="inline-flex items-center gap-1.5">
+                          <PackageCheck className="h-4 w-4 shrink-0 text-[var(--ink-tertiary)]" />
+                          <span>
+                            <strong className="text-[var(--ink-primary)]">Condition rule:</strong> {req.conditionAccepted}
+                          </span>
+                        </p>
+                        <p className="inline-flex items-center gap-1.5">
+                          <CalendarClock className="h-4 w-4 shrink-0 text-[var(--ink-tertiary)]" />
+                          <span>
+                            <strong className="text-[var(--ink-primary)]">Deadline:</strong> {req.deadlineLabel}
+                          </span>
+                        </p>
+                      </div>
+                    </CardBody>
+
+                    <CardFooter>
+                      <span className="text-[12.5px] text-[var(--ink-tertiary)]">
+                        Receiving party: {receivingParty}
                       </span>
-                      <p className="text-[12px] text-[var(--ink-tertiary)]">of {req.requested} requested</p>
-                    </div>
-                  </CardHeader>
-
-                  <CardBody>
-                    <ProgressBar
-                      total={req.requested}
-                      confirmed={req.received}
-                      promised={req.promised + req.reserved + req.inTransit}
-                      showLegend
-                    />
-
-                    <div className="mt-4 grid gap-2 text-[13px] text-[var(--ink-secondary)] sm:grid-cols-2">
-                      <p className="inline-flex items-center gap-1.5">
-                        <PackageCheck className="h-4 w-4 shrink-0 text-[var(--ink-tertiary)]" />
-                        <span>
-                          <strong className="text-[var(--ink-primary)]">Condition:</strong> {req.conditionAccepted}
-                        </span>
-                      </p>
-                      <p className="inline-flex items-center gap-1.5">
-                        <CalendarClock className="h-4 w-4 shrink-0 text-[var(--ink-tertiary)]" />
-                        <span>
-                          <strong className="text-[var(--ink-primary)]">Deadline:</strong> {req.deadlineLabel}
-                        </span>
-                      </p>
-                    </div>
-                  </CardBody>
-
-                  <CardFooter>
-                    <span className="text-[12.5px] text-[var(--ink-tertiary)]">
-                      {shelter.directDeliveryAvailable ? 'Direct delivery or partner NGO' : 'Via partner NGO'}
-                    </span>
-                    <Button
-                      variant={isSelected ? 'primary' : 'secondary'}
-                      size="sm"
-                      onClick={() => {
-                        setSelectedNeedId(req.id)
-                        setHelpChooserOpen(true)
-                      }}
-                      rightIcon={<ArrowRight className="h-3.5 w-3.5" />}
-                    >
-                      I can help
-                    </Button>
-                  </CardFooter>
-                </Card>
-              )
-            })}
+                      <Button
+                        variant={isSelected ? 'primary' : 'secondary'}
+                        size="sm"
+                        disabled={isClosedShelter}
+                        onClick={() => {
+                          setSelectedNeedId(req.id)
+                          setHelpChooserOpen(true)
+                        }}
+                        rightIcon={<ArrowRight className="h-3.5 w-3.5" />}
+                      >
+                        {isClosedShelter ? 'Closed' : 'I can help'}
+                      </Button>
+                    </CardFooter>
+                  </Card>
+                )
+              })
+            )}
           </section>
 
           {/* Contribution Rules & Partner NGOs */}
@@ -280,7 +374,7 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
                   <p className="text-[13px] font-semibold text-[var(--ink-primary)]">Used items policy</p>
                   <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
                     {shelter.acceptsUsedItems
-                      ? 'Yes — gently used items are accepted when clean and intact.'
+                      ? 'Yes — gently used items (such as clean washed blankets) qualify when intact and free of stains.'
                       : 'No — this shelter currently accepts new or factory-sealed items only.'}
                   </p>
                 </div>
@@ -291,19 +385,21 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
                 <div>
                   <p className="text-[13px] font-semibold text-[var(--ink-primary)]">Direct delivery</p>
                   <p className="mt-1 text-[14px] text-[var(--ink-secondary)]">
-                    {shelter.directDeliveryAvailable
-                      ? `Available during receiving hours (${shelter.directDeliveryHours}).`
-                      : 'Not available directly — please drop off at an authorised NGO.'}
+                    {isClosedShelter
+                      ? 'Temporarily closed — donate through a partner NGO below.'
+                      : shelter.directDeliveryAvailable
+                        ? `Permitted during receiving hours (${shelter.directDeliveryHours}).`
+                        : 'Not available directly — please drop off at an authorised NGO.'}
                   </p>
                 </div>
                 <div>
                   <p className="text-[13px] font-semibold text-[var(--ink-primary)]">
-                    NGOs receiving on {shelter.name}&apos;s behalf
+                    Eligible NGOs receiving on {shelter.name}&apos;s behalf
                   </p>
                   <ul className="mt-1 space-y-1 list-none p-0 m-0 text-[14px] text-[var(--ink-secondary)]">
                     {shelter.partnerNgos.map(ngo => (
                       <li key={ngo.id}>
-                        <Link to={`${ROUTES.ngos}?q=${encodeURIComponent(ngo.name)}`} className="editorial-link">
+                        <Link to={`/ngos/${encodeURIComponent(ngo.id)}`} className="editorial-link">
                           {ngo.name}
                         </Link>{' '}
                         <span className="text-[12.5px] text-[var(--ink-tertiary)]">· {ngo.area}</span>
@@ -358,13 +454,13 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
                 className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--ink-tertiary)] hover:text-[var(--error-ink)] cursor-pointer"
               >
                 <Flag className="h-3.5 w-3.5" />
-                Report a concern about this organisation
+                Report a concern without exposing private contacts
               </button>
             )}
           </section>
         </div>
 
-        {/* Right Column: Sticky Contribution Panel */}
+        {/* Right Column: Sticky Action Panel on Desktop, Clean Stacked Section on Mobile */}
         <aside className="lg:sticky lg:top-24">
           <Card variant="elevated" padding="lg">
             <p className="type-eyebrow text-[var(--ink-tertiary)]">Contribution panel</p>
@@ -393,18 +489,20 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
               <div className="flex items-start gap-2.5">
                 <Clock className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
                 <div>
-                  <dt className="font-semibold text-[var(--ink-primary)]">Donation timings</dt>
-                  <dd className="text-[var(--ink-secondary)]">{shelter.directDeliveryHours}</dd>
+                  <dt className="font-semibold text-[var(--ink-primary)]">Permitted donation hours</dt>
+                  <dd className="text-[var(--ink-secondary)]">
+                    {isClosedShelter ? 'Closed temporarily' : shelter.directDeliveryHours}
+                  </dd>
                 </div>
               </div>
 
               <div className="flex items-start gap-2.5">
                 <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-mint)]" />
                 <div>
-                  <dt className="font-semibold text-[var(--ink-primary)]">Accepted items</dt>
+                  <dt className="font-semibold text-[var(--ink-primary)]">Used-item eligibility</dt>
                   <dd className="text-[var(--ink-secondary)]">
                     {shelter.acceptedCategories.join(', ')} ·{' '}
-                    {shelter.acceptsUsedItems ? 'Clean used items accepted' : 'New/sealed items only'}
+                    {shelter.acceptsUsedItems ? 'Clean, gently used items qualify' : 'New or sealed items only'}
                   </dd>
                 </div>
               </div>
@@ -412,13 +510,8 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
               <div className="flex items-start gap-2.5">
                 <Building2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
                 <div>
-                  <dt className="font-semibold text-[var(--ink-primary)]">Delivery methods</dt>
-                  <dd className="text-[var(--ink-secondary)]">
-                    {shelter.directDeliveryAvailable ? 'Direct shelter drop-off' : 'Partner NGO only'}
-                    {shelter.partnerNgos.length > 0
-                      ? ` · Drop off at ${shelter.partnerNgos.map(n => n.name).join(' or ')}`
-                      : ''}
-                  </dd>
+                  <dt className="font-semibold text-[var(--ink-primary)]">Receiving party &amp; delivery</dt>
+                  <dd className="text-[var(--ink-secondary)]">{receivingParty}</dd>
                 </div>
               </div>
             </dl>
@@ -428,18 +521,19 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
                 variant="primary"
                 size="lg"
                 fullWidth
+                disabled={isClosedShelter || !selectedNeed}
                 onClick={() => setHelpChooserOpen(open => !open)}
                 leftIcon={<HandHeart className="h-4.5 w-4.5" />}
                 rightIcon={<ArrowRight className="h-4 w-4" />}
               >
-                I can help
+                {isClosedShelter ? 'Direct drop-offs closed' : 'I can help'}
               </Button>
             </div>
 
-            {helpChooserOpen && selectedNeed && (
+            {!isClosedShelter && helpChooserOpen && selectedNeed && (
               <div className="mt-4 space-y-2.5 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4">
                 <p className="text-[13px] font-semibold text-[var(--ink-primary)]">
-                  How would you like to help with {selectedNeed.itemTitle}?
+                  Proceed with {selectedNeed.itemTitle}:
                 </p>
                 <Button
                   to={donateSuppliesUrl}
@@ -460,7 +554,7 @@ export function ShelterProfilePage({ shelterId }: { shelterId: string }) {
                   Help with delivery
                 </Button>
                 <p className="text-[11.5px] leading-snug text-[var(--ink-tertiary)]">
-                  Choose quantity, delivery method, and time slot in 4 quick steps.
+                  Retains {shelter.name} and {selectedNeed.itemTitle} across all 4 steps.
                 </p>
               </div>
             )}

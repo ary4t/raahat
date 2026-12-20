@@ -1,5 +1,6 @@
 import {
   APPOINTMENT_SLOTS,
+  assessClosedShelterRecovery,
   computeDemandAccounting,
   computeDonorAppointmentDeadline,
   computeVolunteerPickupDeadline,
@@ -7,6 +8,7 @@ import {
   slotIdFromLabel,
   slotKey,
   validateSelectedSlot,
+  type ClosedShelterRecoveryPlan,
   type DestinationScheduleConfig,
 } from '@raahat/workflow'
 import type { Identity } from './dispatch-ledger.ts'
@@ -132,8 +134,12 @@ export interface StoredInventoryBatch {
   deliveredQuantity: number
   disputedQuantity?: number
   disputeNote?: string
+  returnUsableQuantity?: number
+  returnDamagedQuantity?: number
+  returnNote?: string
+  custodyOwner?: string
   pickupDeadlineIso?: string
-  status: 'allocated' | 'in_transit' | 'delivered' | 'disputed' | 'closed'
+  status: 'allocated' | 'in_transit' | 'delivered' | 'disputed' | 'return_pending' | 'returned' | 'closed'
   version: number
   createdAt: string
   updatedAt: string
@@ -1236,4 +1242,274 @@ export function validateAndBuildContributionUpdate(
     newSlotExpectedVersion: existingNew?.version ?? null,
     fingerprint: `${cmt.id}|reschedule|${args.expectedVersion}|${slotCheck.dateIso}|${nextTime}`,
   }
+}
+
+export interface StoredPhoneReport {
+  pk: string
+  gsi1pk: string
+  gsi1sk: string
+  id: string
+  orgId: string
+  targetName: string
+  referenceId?: string
+  summary: string
+  reportedBy: string
+  status: 'unverified_phone_report' | 'confirmed' | 'dismissed'
+  version: number
+  createdAt: string
+  updatedAt: string
+}
+
+export const PHONE_REPORT_GSI_PK = 'PHR#PENDING'
+
+export function phoneReportPk(id: string): string {
+  return `PHR#${id}`
+}
+
+export function validateAndBuildBatchRecovery(
+  caller: Identity | null,
+  membership: SafeMembershipSummary | null,
+  args: {
+    operationId: string
+    action: string
+    batchId: string
+    expectedVersion: number
+    reason?: string | null
+    usableQuantity?: number | null
+    damagedQuantity?: number | null
+    reopensAtIso?: string | null
+    departureCutoffIso?: string | null
+  },
+  batch: StoredInventoryBatch | undefined,
+  req: StoredApprovedRequirement | undefined,
+  cmt: StoredContribution | undefined,
+  candidateRequirements: StoredApprovedRequirement[],
+  nowIso: string,
+):
+  | {
+      ok: true
+      updatedBatch: StoredInventoryBatch
+      updatedReq: StoredApprovedRequirement | null
+      updatedContribution: StoredContribution | null
+      recoveryPlan: ClosedShelterRecoveryPlan | null
+      fingerprint: string
+    }
+  | { ok: false; code: 'FORBIDDEN' | 'INVALID_INPUT' | 'CONFLICT'; message: string } {
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.' }
+  }
+  if (!/^[a-zA-Z0-9-]{16,64}$/.test(args.operationId)) {
+    return { ok: false, code: 'INVALID_INPUT', message: 'Valid operationId (16–64 chars) is required.' }
+  }
+  if (!batch || !req) {
+    return { ok: false, code: 'INVALID_INPUT', message: 'Delivery batch or target requirement not found.' }
+  }
+  if (batch.version !== args.expectedVersion) {
+    return { ok: false, code: 'CONFLICT', message: 'Batch state changed concurrently. Refresh and retry.' }
+  }
+
+  if (args.action === 'closed_shelter' || args.action === 'failed_delivery') {
+    if (!caller.groups.includes('Volunteer') && !canAcceptNgoIntake(caller, membership).ok) {
+      return { ok: false, code: 'FORBIDDEN', message: 'Only the assigned volunteer or coordinator can log a handoff exception.' }
+    }
+    if (batch.status !== 'in_transit') {
+      return { ok: false, code: 'CONFLICT', message: `Failed handoff requires an in_transit batch (currently ${batch.status}).` }
+    }
+    const reason = (args.reason ?? '').trim() || 'Shelter closed or unavailable at arrival'
+    const recoveryPlan = assessClosedShelterRecovery({
+      sourceRequirementId: req.id,
+      shelterName: req.shelterName,
+      category: req.category,
+      quantity: batch.quantity,
+      reopensAtIso: args.reopensAtIso,
+      departureCutoffIso: args.departureCutoffIso,
+      nowIso,
+      relayHubId: batch.orgId,
+      relayHubName: APPROVED_NGO_HUBS[batch.orgId]?.name ?? 'Saanjh Relief Hub',
+      candidates: candidateRequirements.map(c => ({
+        requirementId: c.id,
+        shelterId: c.shelterId,
+        shelterName: c.shelterName,
+        area: c.area,
+        category: c.category,
+        status: c.status,
+        verified: c.verified,
+        requested: c.requested,
+        received: c.received,
+        promised: c.promised,
+        reserved: c.reserved,
+        inTransit: c.inTransit,
+        disputed: c.disputed,
+      })),
+    })
+
+    const updatedBatch: StoredInventoryBatch = {
+      ...batch,
+      status: 'return_pending',
+      custodyOwner: recoveryPlan.custodyOwner,
+      returnNote: reason,
+      version: batch.version + 1,
+      updatedAt: nowIso,
+    }
+    const updatedReq: StoredApprovedRequirement = {
+      ...req,
+      inTransit: Math.max(0, req.inTransit - batch.quantity),
+      version: req.version + 1,
+      updatedAt: nowIso,
+    }
+    const updatedContribution: StoredContribution | null = cmt
+      ? {
+          ...cmt,
+          timeline: [
+            ...cmt.timeline,
+            {
+              label: `Handoff paused (${reason}) · Return pending`,
+              actor: caller.sub,
+              at: nowIso,
+              note: recoveryPlan.plainSummary,
+            },
+          ],
+          version: cmt.version + 1,
+          updatedAt: nowIso,
+        }
+      : null
+    return {
+      ok: true,
+      updatedBatch,
+      updatedReq,
+      updatedContribution,
+      recoveryPlan,
+      fingerprint: `${batch.id}|${args.action}|${args.expectedVersion}|${reason}`,
+    }
+  }
+
+  if (args.action === 'verify_supervised_return') {
+    const ngoAuth = canAcceptNgoIntake(caller, membership)
+    if (!ngoAuth.ok) {
+      return { ok: false, code: 'FORBIDDEN', message: 'Coordinator verification is required before returning stock.' }
+    }
+    if (batch.status !== 'return_pending') {
+      return { ok: false, code: 'CONFLICT', message: `Batch ${batch.id} is ${batch.status}; supervised return requires return_pending.` }
+    }
+    const usable = args.usableQuantity ?? 0
+    const damaged = args.damagedQuantity ?? 0
+    if (
+      !Number.isSafeInteger(usable) ||
+      !Number.isSafeInteger(damaged) ||
+      usable < 0 ||
+      damaged < 0 ||
+      usable + damaged !== batch.quantity
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        message: `Inspected usable (${usable}) + damaged (${damaged}) must equal ${batch.quantity} units in transit.`,
+      }
+    }
+    const updatedBatch: StoredInventoryBatch = {
+      ...batch,
+      status: 'returned',
+      returnUsableQuantity: usable,
+      returnDamagedQuantity: damaged,
+      custodyOwner: `Verified at ${batch.orgId} (${usable} usable, ${damaged} damaged)`,
+      returnNote: (args.reason ?? '').trim() || `Supervised return verified (${usable} usable, ${damaged} damaged)`,
+      version: batch.version + 1,
+      updatedAt: nowIso,
+    }
+    const updatedContribution: StoredContribution | null = cmt
+      ? {
+          ...cmt,
+          timeline: [
+            ...cmt.timeline,
+            {
+              label: `Supervised return inspected (${usable} usable restored, ${damaged} damaged isolated)`,
+              actor: batch.orgId,
+              at: nowIso,
+            },
+          ],
+          version: cmt.version + 1,
+          updatedAt: nowIso,
+        }
+      : null
+    return {
+      ok: true,
+      updatedBatch,
+      updatedReq: null,
+      updatedContribution,
+      recoveryPlan: null,
+      fingerprint: `${batch.id}|verify_supervised_return|${args.expectedVersion}|${usable}|${damaged}`,
+    }
+  }
+
+  return { ok: false, code: 'INVALID_INPUT', message: 'Unsupported batch recovery action.' }
+}
+
+export function validateAndBuildPhoneReport(
+  caller: Identity | null,
+  membership: SafeMembershipSummary | null,
+  args: {
+    operationId: string
+    action: 'record_phone_report' | 'confirm_phone_report' | 'dismiss_phone_report'
+    reportId?: string | null
+    expectedVersion?: number | null
+    orgId?: string | null
+    targetName?: string | null
+    referenceId?: string | null
+    summary?: string | null
+  },
+  existing: StoredPhoneReport | undefined,
+  nowIso: string,
+):
+  | { ok: true; report: StoredPhoneReport; fingerprint: string }
+  | { ok: false; code: 'FORBIDDEN' | 'INVALID_INPUT' | 'CONFLICT'; message: string } {
+  const ngoAuth = canAcceptNgoIntake(caller, membership)
+  if (!caller || !ngoAuth.ok) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Authorised coordinator permissions required.' }
+  }
+  if (!/^[a-zA-Z0-9-]{16,64}$/.test(args.operationId)) {
+    return { ok: false, code: 'INVALID_INPUT', message: 'Valid operationId (16–64 chars) is required.' }
+  }
+
+  if (args.action === 'record_phone_report') {
+    const targetName = (args.targetName ?? '').trim()
+    const summary = (args.summary ?? '').trim()
+    if (targetName.length < 2 || summary.length < 3) {
+      return { ok: false, code: 'INVALID_INPUT', message: 'Target name and phone report details are required.' }
+    }
+    const id = `phr-${args.operationId.toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 28)}`
+    const report: StoredPhoneReport = {
+      pk: phoneReportPk(id),
+      gsi1pk: PHONE_REPORT_GSI_PK,
+      gsi1sk: `${nowIso}#${id}`,
+      id,
+      orgId: args.orgId?.trim() || membership?.orgId || 'ngo-saanjh',
+      targetName,
+      ...(args.referenceId?.trim() ? { referenceId: args.referenceId.trim() } : {}),
+      summary,
+      reportedBy: caller.sub,
+      status: 'unverified_phone_report',
+      version: 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    return { ok: true, report, fingerprint: `${id}|record|${targetName}|${summary}` }
+  }
+
+  if (!existing) {
+    return { ok: false, code: 'INVALID_INPUT', message: 'Phone report record not found.' }
+  }
+  if (args.expectedVersion != null && existing.version !== args.expectedVersion) {
+    return { ok: false, code: 'CONFLICT', message: 'Phone report updated concurrently. Refresh and retry.' }
+  }
+  if (existing.status !== 'unverified_phone_report') {
+    return { ok: false, code: 'CONFLICT', message: `Phone report is already ${existing.status}.` }
+  }
+  const nextStatus = args.action === 'confirm_phone_report' ? 'confirmed' : 'dismissed'
+  const report: StoredPhoneReport = {
+    ...existing,
+    status: nextStatus,
+    version: existing.version + 1,
+    updatedAt: nowIso,
+  }
+  return { ok: true, report, fingerprint: `${existing.id}|${nextStatus}|${existing.version}` }
 }

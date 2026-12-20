@@ -2,6 +2,7 @@ import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { ArrowLeft } from 'lucide-react'
 import { applyAction, initialState, type Action, type DemoState, type Item, type Urgency } from '@raahat/workflow'
 import { cloud, type CloudCommand, type CloudIntent, type DispatchRoute, type Snapshot, type SplitPlan } from '../cloud.ts'
+import { ACTION_TOAST, dispatchDemoReducer as reducer } from '../features/dispatch/dispatch-meta.ts'
 import { useAuth } from '../lib/auth.tsx'
 import {
   ACTIVE_RUN_ID,
@@ -24,64 +25,6 @@ import { FeatureBento } from '../components/sections/FeatureBento.tsx'
 import { ScrollStory } from '../components/sections/ScrollStory.tsx'
 import { InteractiveSandbox } from '../components/sections/InteractiveSandbox.tsx'
 import { Footer } from '../components/sections/Footer.tsx'
-
-type DemoAction = { action: Action; at: string } | { reset: true } | { error: string }
-
-function reducer(model: { state: DemoState; error: string }, input: DemoAction) {
-  if ('reset' in input) return { state: initialState, error: '' }
-  if ('error' in input) return { ...model, error: input.error }
-  const result = applyAction(model.state, input.action, input.at)
-  return result.ok ? { state: result.state, error: '' } : { ...model, error: result.message }
-}
-
-const ACTION_TOAST: Record<CloudCommand['action'], string> = {
-  register: 'Checked stock registered at collection point',
-  request: 'Night shelter request opened',
-  claim: 'Bundle pickup claimed',
-  release: 'Claim released back to available stock',
-  pickup: 'Pickup confirmed · Bundle is now in transit',
-  receive: 'Shelter receipt confirmed',
-  reviseRequest: 'Shelter request updated',
-  acceptSplit: 'Split accepted · Both deliveries are in transit',
-  requestRelay: 'Relay storage requested at original shelter',
-  confirmRelay: 'Shelter confirmed delivery and relay storage',
-  refuseRelay: 'Temporary storage declined · Stock stays in volunteer custody',
-  reportFailedHandoff: 'Failed handoff reported · Return pending at yard',
-  verifyReturn: 'Physical return verified at collection yard',
-  addPoint: 'New collection hub added to network',
-  addShelter: 'Night shelter authorized and added to network',
-  overridePriority: 'Coordinator pinned manual priority destination',
-  routeToBuffer: 'Supervised return assigned · Count physical stock at collection point',
-  repackBundle: 'Yard bundle split for smaller shelter requests',
-  expireReservation: 'Expired hold released back to available stock',
-  escalateLateTransit: 'Late transit escalated to coordinator · Stock stays in volunteer custody',
-  updateShelterStatus: 'Shelter open/closed status updated',
-  updatePointInstructions: 'Pickup hours and gate instructions saved',
-  requestDetourConfirm: 'Asked destination shelter to confirm capacity',
-  confirmDetour: 'Detour capacity confirmed by destination shelter',
-  declineDetour: 'Detour declined by destination shelter',
-  acknowledgePartialRemaining: 'Remaining units acknowledged in volunteer custody',
-  resolveDiscrepancy: 'Discrepancy resolved with linked ledger event',
-  acknowledgeException: 'Exception acknowledged',
-  declineException: 'Exception declined and flagged for coordinator',
-  escalateException: 'Exception escalated to coordinator',
-  registerLot: 'New stock lot registered at collection yard',
-  inviteMember: 'Partner member invited with scoped permissions',
-  revokeMember: 'Member access revoked cleanly',
-  closeShift: 'Shift closed with verified physical count',
-  openNextShift: 'Next night shift opened with carried-forward stock and unmet needs',
-  setPilotMode: 'Shift pilot supply boundary updated',
-  acceptCombinedPlan: '2-stop combined claim reserved across both shelters',
-  acquireDockLease: 'Dock slot leased for 10 minutes',
-  renewDockLease: 'Dock slot lease renewed',
-  releaseDockLease: 'Dock slot lease released',
-  pledgeDonation: 'Server-linked donor promise recorded awaiting yard intake',
-  acceptPledgeIntake: 'Donor drop-off checked into yard stock and unused commitment closed',
-  expirePledge: 'Expired no-show pledge released back to open shelter demand',
-  acceptShiftHandover: 'Incoming coordinator accepted shift carry-forward responsibility',
-  escalateShiftHandover: 'Unanswered shift handover escalated once to supervisor',
-  recordUnverifiedPhoneReport: 'Unverified phone report logged without moving physical inventory',
-}
 
 interface DispatchWorkspaceProps {
   theme: Theme

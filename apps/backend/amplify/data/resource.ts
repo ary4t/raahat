@@ -85,6 +85,7 @@ const schema = a.schema({
     code: a.string().required(),
     message: a.string().required(),
     itemsJson: a.string().required(),
+    nextToken: a.string(),
   }),
   PublishRequirementResult: a.customType({
     ok: a.boolean().required(),
@@ -209,6 +210,46 @@ const schema = a.schema({
     message: a.string().required(),
     summaryJson: a.string(),
   }),
+  PrivateNotificationItem: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    id: a.string(),
+    eventId: a.string(),
+    recipientSub: a.string(),
+    kind: a.string(),
+    category: a.string(),
+    referenceNumber: a.string(),
+    title: a.string(),
+    body: a.string(),
+    createdAtIso: a.string(),
+    read: a.boolean(),
+    readAtIso: a.string(),
+    destinationPath: a.string(),
+    version: a.integer(),
+  }),
+  PrivateNotificationListResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    itemsJson: a.string().required(),
+    unreadCount: a.integer().required(),
+  }),
+  PrivateNotificationBulkResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    updatedCount: a.integer().required(),
+  }),
+  OperationalRecoveryResult: a.customType({
+    ok: a.boolean().required(),
+    code: a.string().required(),
+    message: a.string().required(),
+    batchJson: a.string(),
+    requirementJson: a.string(),
+    recoveryPlanJson: a.string(),
+    reportJson: a.string(),
+  }),
   getPublicDiscovery: a.query()
     .returns(a.ref('PublicDiscoveryResult'))
     .authorization(allow => [allow.guest(), allow.authenticated('identityPool'), allow.authenticated()])
@@ -217,6 +258,7 @@ const schema = a.schema({
     .arguments({
       category: a.string(),
       limit: a.integer(),
+      nextToken: a.string(),
       originLat: a.float(),
       originLng: a.float(),
       originQuery: a.string(),
@@ -529,6 +571,63 @@ const schema = a.schema({
     })
     .returns(a.ref('LiveContributionResult'))
     .authorization(allow => [allow.groups(['Coordinator'])])
+    .handler(a.handler.function(dispatch)),
+  listMyNotifications: a.query()
+    .arguments({
+      limit: a.integer(),
+    })
+    .returns(a.ref('PrivateNotificationListResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  markNotificationRead: a.mutation()
+    .arguments({
+      notificationId: a.string().required(),
+    })
+    .returns(a.ref('PrivateNotificationItem'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  markAllNotificationsRead: a.mutation()
+    .returns(a.ref('PrivateNotificationBulkResult'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  publishPrivateNotification: a.mutation()
+    .arguments({
+      eventId: a.string().required(),
+      recipientSub: a.string().required(),
+      kind: a.string().required(),
+      referenceNumber: a.string().required(),
+      title: a.string().required(),
+      body: a.string().required(),
+      destinationPath: a.string().required(),
+    })
+    .returns(a.ref('PrivateNotificationItem'))
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.function(dispatch)),
+  onPrivateNotification: a.subscription()
+    .for(a.ref('publishPrivateNotification'))
+    .arguments({
+      recipientSub: a.string().required(),
+    })
+    .authorization(allow => [allow.authenticated()])
+    .handler(a.handler.custom({ entry: './notificationSubscription.js' })),
+  reportOperationalRecovery: a.mutation()
+    .arguments({
+      operationId: a.string().required(),
+      action: a.string().required(),
+      batchId: a.string(),
+      expectedVersion: a.integer(),
+      reason: a.string(),
+      usableQuantity: a.integer(),
+      damagedQuantity: a.integer(),
+      reopensAtIso: a.string(),
+      departureCutoffIso: a.string(),
+      reportId: a.string(),
+      orgId: a.string(),
+      targetName: a.string(),
+      referenceId: a.string(),
+    })
+    .returns(a.ref('OperationalRecoveryResult'))
+    .authorization(allow => [allow.authenticated()])
     .handler(a.handler.function(dispatch)),
   getSlotAvailability: a.query()
     .arguments({

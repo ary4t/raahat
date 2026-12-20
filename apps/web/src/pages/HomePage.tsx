@@ -260,6 +260,11 @@ export function HomePage() {
               <img
                 src="/images/hero-community-relief.jpg"
                 alt="Volunteers in a sunlit Indian community centre folding warm woollen blankets and packing care boxes together"
+                width={1080}
+                height={608}
+                sizes="(max-width: 1024px) 100vw, 50vw"
+                decoding="async"
+                fetchPriority="high"
                 className="aspect-[16/11] w-full object-cover object-center"
                 loading="eager"
               />
@@ -624,7 +629,7 @@ export function HomePage() {
                     </div>
                     <p className="mt-1 inline-flex items-center gap-1.5 text-[13.5px] text-[var(--ink-secondary)]">
                       <MapPin className="h-3.5 w-3.5 text-[var(--ink-tertiary)]" />
-                      {centre.area} · ~{centre.distanceKm} km
+                      {centre.area}{typeof centre.distanceKm === 'number' ? ` · ~${centre.distanceKm.toFixed(1)} km` : ''}
                     </p>
                   </div>
 

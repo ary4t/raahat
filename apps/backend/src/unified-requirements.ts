@@ -113,6 +113,7 @@ export interface StoredApprovedRequirement {
   version: number
   createdBySub: string
   updatedAt: string
+  expiresAtIso?: string
   addressPrivacy?: 'public' | 'protected'
   publicCoordinates?: GeoCoordinates | null
   geohash?: string
@@ -356,7 +357,6 @@ export function toSafeShelterRequirement(item: Partial<StoredApprovedRequirement
     inTransit,
     disputed,
   })
-  return {
   const shelterMeta = KNOWN_SHELTERS[item.shelterId]
   const addressPrivacy: 'public' | 'protected' =
     item.addressPrivacy === 'protected' || shelterMeta?.addressPrivacy === 'protected' ? 'protected' : 'public'
@@ -401,10 +401,20 @@ export function toSafeShelterRequirement(item: Partial<StoredApprovedRequirement
   }
 }
 
-export function toSafePublicRequirement(item: Partial<StoredApprovedRequirement>): SafePublicRequirement | null {
+export function toSafePublicRequirement(
+  item: Partial<StoredApprovedRequirement>,
+  nowIso: string = new Date().toISOString(),
+): SafePublicRequirement | null {
   const safe = toSafeShelterRequirement(item)
-  if (!safe || safe.status !== 'active') {
+  if (!safe || safe.status !== 'active' || !safe.verified) {
     return null
+  }
+  if (item.expiresAtIso) {
+    const expMs = Date.parse(item.expiresAtIso)
+    const nowMs = Date.parse(nowIso)
+    if (Number.isFinite(expMs) && Number.isFinite(nowMs) && expMs <= nowMs) {
+      return null
+    }
   }
   return { ...safe, status: 'active' }
 }
@@ -608,6 +618,7 @@ export function validateAndBuildExternalDonation(
       ok: true
       donation: StoredExternalDonation
       updatedReq: StoredApprovedRequirement
+      surplusUnits: number
       fingerprint: string
     }
   | { ok: false; code: 'FORBIDDEN' | 'INVALID_INPUT' | 'CONFLICT'; message: string } {
@@ -658,6 +669,14 @@ export function validateAndBuildExternalDonation(
     version: req.version + 1,
     updatedAt: nowIso,
   }
+  const acct = computeDemandAccounting({
+    requested: updatedReq.requested,
+    received: updatedReq.received,
+    promised: updatedReq.promised,
+    reserved: updatedReq.reserved,
+    inTransit: updatedReq.inTransit,
+    disputed: updatedReq.disputed,
+  })
   const fingerprint = `${req.id}|${args.expectedVersion}|${sourceLabel}|${args.quantity}`
-  return { ok: true, donation, updatedReq, fingerprint }
+  return { ok: true, donation, updatedReq, surplusUnits: acct.surplusCoverage, fingerprint }
 }

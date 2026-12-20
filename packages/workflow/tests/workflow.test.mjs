@@ -2,19 +2,29 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   RESERVATION_TTL_MS,
+  VOLUNTEER_PROBLEM_OPTIONS,
   applyAction,
+  assessClosedShelterRecovery,
   buildCoordinatorAllocationPlan,
   buildMidRouteReplanPreview,
+  buildProblemsRequiringAttention,
   computeClaimExpiry,
   computeDemandAccounting,
   computeDonorAppointmentDeadline,
+  computeOriginDistance,
   computeVolunteerPickupDeadline,
   counts,
+  encodeGeohash,
   evaluateDestinationSchedule,
+  formatDistanceLabel,
+  haversineKm,
   initialState,
   isDeadlineExpired,
   isReservationExpired,
+  neighborGeohashes,
+  resolveManualOrigin,
   validateSelectedSlot,
+  validateShiftCarryForwardConsistency,
 } from '../src/workflow.ts'
 
 const at = '2026-12-17T14:30:00Z'
@@ -397,4 +407,130 @@ test('M33 rules-based supply matching excludes incompatible candidates, leaves r
   assert.equal(infeasible.feasible, false)
   assert.equal(infeasible.unabsorbedUnits, 15)
   assert.match(infeasible.declineOutcome, /20 units/)
+})
+
+test('M22 geohash neighbors preserve boundary points, labels straight-line vs unknown distances, and protects shelters', () => {
+  const hamirpur = resolveManualOrigin('177001')
+  const delhi = resolveManualOrigin('Kashmere Gate')
+  const unknown = resolveManualOrigin('Nonexistent Village 999999')
+  assert.ok(hamirpur && delhi)
+  assert.equal(unknown, null)
+
+  // Boundary check across precision-4 longitude seam near 77.34375 deg (North Delhi / Ghaziabad border)
+  const westOfSeam = { lat: 28.65, lng: 77.342 }
+  const eastOfSeam = { lat: 28.65, lng: 77.345 }
+  const westHash4 = encodeGeohash(westOfSeam.lat, westOfSeam.lng, 4)
+  const eastHash4 = encodeGeohash(eastOfSeam.lat, eastOfSeam.lng, 4)
+  assert.notEqual(westHash4, eastHash4, 'Boundary seam points should sit in distinct geohash4 cells')
+  assert.ok(neighborGeohashes(westHash4).includes(eastHash4), 'Adjacent cell list must include boundary neighbor')
+  assert.ok(haversineKm(westOfSeam, eastOfSeam) < 1)
+
+  const straight = computeOriginDistance(hamirpur.coords, delhi.coords, 'public')
+  assert.equal(straight.distanceKind, 'straight_line_estimate')
+  assert.ok(typeof straight.distanceKm === 'number' && straight.distanceKm > 250)
+  assert.match(formatDistanceLabel(straight.distanceKm, straight.distanceKind), /straight-line/)
+
+  const protectedDist = computeOriginDistance(hamirpur.coords, delhi.coords, 'protected')
+  assert.equal(protectedDist.distanceKm, null)
+  assert.equal(protectedDist.distanceKind, 'protected_area')
+  assert.match(formatDistanceLabel(protectedDist.distanceKm, protectedDist.distanceKind), /address protected/)
+})
+
+test('M32 recovery rules evaluate closed-shelter cutoffs, urgency-ordered problems, unverified phone reports, and carry-forward consistency', () => {
+  const beforePickupChoices = VOLUNTEER_PROBLEM_OPTIONS.filter(o => o.allowedStatuses.includes('accepted')).map(o => o.choice)
+  const afterPickupChoices = VOLUNTEER_PROBLEM_OPTIONS.filter(o => o.allowedStatuses.includes('picked_up')).map(o => o.choice)
+  assert.ok(beforePickupChoices.includes('cancel_before_pickup'))
+  assert.ok(!afterPickupChoices.includes('cancel_before_pickup'))
+  assert.ok(afterPickupChoices.includes('closed_shelter'))
+  assert.ok(afterPickupChoices.includes('damaged_or_wrong'))
+
+  // Reopens after departure cutoff -> offers authorised alternative shelter or supervised hub return
+  const closedMissedCutoff = assessClosedShelterRecovery({
+    sourceRequirementId: 'req-a',
+    shelterName: 'Basera Night Shelter',
+    category: 'Blankets',
+    quantity: 10,
+    reopensAtIso: '2026-12-20T22:00:00.000Z',
+    departureCutoffIso: '2026-12-20T20:00:00.000Z',
+    nowIso: '2026-12-20T18:00:00.000Z',
+    candidates: [
+      {
+        requirementId: 'req-b',
+        shelterId: 'shelter-umeed',
+        shelterName: 'Umeed Family Transit Home',
+        area: 'Anand Vihar',
+        category: 'Blankets',
+        status: 'active',
+        verified: true,
+        requested: 25,
+        received: 10,
+        promised: 0,
+        reserved: 0,
+        inTransit: 0,
+      },
+    ],
+  })
+  assert.equal(closedMissedCutoff.canWaitForReopen, false)
+  assert.equal(closedMissedCutoff.recommendedAction, 'reroute_alternative')
+  assert.equal(closedMissedCutoff.safeAlternatives[0].absorbableUnits, 10)
+  assert.match(closedMissedCutoff.custodyOwner, /responsibility preserved/i)
+
+  const problems = buildProblemsRequiringAttention({
+    returnPendingDeliveries: [
+      {
+        id: 'del-9',
+        itemTitle: 'Blankets',
+        quantity: 6,
+        shelterName: 'Basera Night Shelter',
+        ngoName: 'Saanjh Relief Hub',
+        assignedVolunteerName: 'Vikram',
+        issueNote: 'Shelter closed at gate',
+        updatedAt: 'Now',
+      },
+    ],
+    openIssues: [
+      {
+        id: 'iss-1',
+        category: 'missing_items',
+        targetName: 'Saanjh Relief Hub',
+        description: 'Minor tag issue',
+        reportedBy: 'Donor',
+        createdAt: 'Now',
+      },
+    ],
+    disputedBatches: [],
+    excessRequirements: [
+      {
+        id: 'req-a',
+        itemTitle: 'Blankets',
+        shelterName: 'Basera Night Shelter',
+        surplusUnits: 4,
+        deadlineLabel: 'Tonight',
+      },
+    ],
+    phoneReports: [
+      {
+        id: 'phr-1',
+        targetName: 'Umeed Shelter',
+        reportedBy: 'Phone caller',
+        summary: 'Reports water pipe leak near store',
+        createdAt: 'Now',
+        status: 'unverified_phone_report',
+      },
+    ],
+  })
+  assert.equal(problems.length, 4)
+  assert.equal(problems[0].urgency, 'critical')
+  assert.equal(problems[0].kind, 'closed_shelter')
+  assert.ok(problems[0].safeAlternatives.length >= 2)
+
+  const carryForward = validateShiftCarryForwardConsistency({
+    deliveries: [{ status: 'return_pending' }, { status: 'picked_up' }],
+    problems,
+  })
+  assert.equal(carryForward.returnPendingCount, 1)
+  assert.equal(carryForward.activeInTransitCount, 1)
+  assert.equal(carryForward.unverifiedPhoneCount, 1)
+  assert.equal(carryForward.excessCount, 1)
+  assert.equal(carryForward.requiresExplicitAcceptance, true)
 })

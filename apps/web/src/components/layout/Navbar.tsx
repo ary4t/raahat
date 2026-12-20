@@ -210,19 +210,19 @@ export function Navbar({ theme, onToggleTheme }: NavbarProps) {
                   </p>
                 )}
                 <Button to={ROUTES.dashboard} variant="primary" fullWidth>
-                  Open Dashboard
+                  {t('nav.dashboard')}
                 </Button>
                 <Button variant="secondary" fullWidth onClick={() => void handleSignOut()}>
-                  Sign out
+                  {t('nav.signOut')}
                 </Button>
               </>
             ) : (
               <>
                 <Button to={registerUrl} variant="primary" fullWidth>
-                  Get Involved
+                  {t('nav.getInvolved')}
                 </Button>
                 <Button to={loginUrl} variant="secondary" fullWidth>
-                  Sign In
+                  {t('nav.signIn')}
                 </Button>
               </>
             )}

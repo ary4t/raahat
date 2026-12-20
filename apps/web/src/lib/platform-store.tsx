@@ -2,803 +2,81 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { cloud, type PublicDiscoverySnapshot } from '../cloud.ts'
 import {
   PRESET_ORIGINS,
+  buildProblemsRequiringAttention,
+  computeDemandAccounting,
   computeOriginDistance,
   resolveManualOrigin,
+  validateShiftCarryForwardConsistency,
   type CoordinatorAllocationPlan,
   type DestinationAvailabilityResult,
-  type DistanceKind,
-  type GeoCoordinates,
-  type MidRouteReplanPreview,
   type OriginSelection,
+  type UnverifiedPhoneReportItem,
 } from '@raahat/workflow'
 import {
   createAwsPlatformService,
   type AllocationLegInput,
-  type AssignHubStockPayload,
-  type AwsServiceResult,
-  type CommitVerifiedHandoverPayload,
-  type DeliverBatchPayload,
   type ExplainSupplyMatchingPayload,
-  type HandoverInspectionDTO,
-  type IssuedHandoverCredentialDTO,
   type LiveContributionDTO,
-  type LiveExternalDonationDTO,
-  type LiveInventoryBatchDTO,
   type LiveRequirementDTO,
-  type OpsReliabilitySummaryDTO,
-  type PublishRequirementPayload,
-  type RecordExternalDonationPayload,
-  type RecordIntakePayload,
-  type RerouteBatchPayload,
-  type ResolveDisputePayload,
-  type ReviseDemandPayload,
-  type SubmitLiveContributionPayload,
-  type UpdateLiveContributionPayload,
 } from '../services/aws-platform.ts'
-import type { ContributionMethod, ItemCondition } from './contributions.ts'
 import { computeRemainingOpen } from './platform-invariants.ts'
 import {
+  COMMITMENT_TTL_MS,
+  STORAGE_KEY,
+  generateOtp,
+  loadPlatformState,
+  makeNotice,
+  mapDtoToPlatformNotification,
+  mapLiveDtoToPlatformRequirement,
+  nowLabel,
+  seedPlatformState,
+} from './platform-seed.ts'
+import {
   loadDatedPublicNeedsCache,
+  loadPrivateNotificationsCache,
+  mergeDeduplicatedNotifications,
   saveDatedPublicNeedsCache,
+  savePrivateNotificationsCache,
   type DatedPublicNeedsCache,
 } from './workspace-storage.ts'
+import { useAuth } from './auth.tsx'
 import {
   NEARBY_COLLECTION_CENTRES,
-  SHELTER_REQUIREMENTS,
   SHELTER_SUMMARIES,
   type NeedCategory,
   type NeedUrgency,
-  type VerificationState,
 } from './public-data.ts'
+import type {
+  LiveRequirementsState,
+  PlatformCommitment,
+  PlatformContextValue,
+  PlatformDataMode,
+  PlatformDelivery,
+  PlatformHistoryRecord,
+  PlatformIssue,
+  PlatformNotification,
+  PlatformRequirement,
+  PlatformState,
+} from '../types/platform.ts'
 
-export type RequirementStatus = 'active' | 'paused' | 'closed'
-
-export interface TimelineEvent {
-  id: string
-  label: string
-  actorOrg: string
-  at: string
-  note?: string
-}
-
-export interface PlatformRequirement {
-  id: string
-  version: number
-  shelterId: string
-  shelterName: string
-  area: string
-  distanceKm: number | null
-  distanceKind?: DistanceKind
-  addressPrivacy?: 'public' | 'protected'
-  publicCoordinates?: GeoCoordinates | null
-  verified: boolean
-  verificationStatus: VerificationState
-  category: NeedCategory
-  itemTitle: string
-  conditionAccepted: string
-  requested: number
-  promised: number
-  reserved: number
-  inTransit: number
-  received: number
-  disputed?: number
-  surplus?: number
-  deadlineLabel: string
-  deadlineHours: number
-  urgency: NeedUrgency
-  addedDaysAgo: number
-  imageUrl: string
-  imageAlt: string
-  mapPosition: { x: number; y: number }
-  description?: string
-  unit?: string
-  directDeliveryAllowed?: boolean
-  instructions?: string
-  status: RequirementStatus
-}
-
-export type CommitmentStage =
-  | 'promised'
-  | 'dropped_off_ngo'
-  | 'received_by_ngo'
-  | 'in_transit'
-  | 'received'
-  | 'expired'
-  | 'cancelled'
-
-export interface PlatformCommitment {
-  id: string
-  referenceNumber: string
-  handoffOtp: string
-  otpConsumed: boolean
-  userId: string
-  donorName: string
-  needId: string
-  shelterId: string
-  shelterName: string
-  isGeneralNgoDonation?: boolean
-  category: NeedCategory
-  itemTitle: string
-  quantity: number
-  condition: ItemCondition
-  method: ContributionMethod
-  destinationId: string
-  destinationName: string
-  destinationArea: string
-  directions: string
-  slotDate: string
-  slotTime: string
-  status: CommitmentStage
-  finalAcknowledgement?: string
-  timeline: TimelineEvent[]
-  expiresAt: string
-  createdAt: string
-  updatedAt: string
-}
-
-export interface PlatformInventoryEntry {
-  category: NeedCategory
-  itemLabel: string
-  available: number
-  reserved: number
-  inTransit: number
-  distributed: number
-  damaged: number
-}
-
-export type PlatformDeliveryStatus =
-  | 'pending_assignment'
-  | 'accepted'
-  | 'picked_up'
-  | 'delivered'
-  | 'return_pending'
-  | 'returned'
-  | 'issue_reported'
-
-export type DeliveryMode = 'ngo_direct' | 'volunteer_assist'
-
-export interface PlatformDelivery {
-  id: string
-  handoffOtp: string
-  otpConsumed: boolean
-  needId: string
-  ngoId: string
-  ngoName: string
-  pickupLocation: string
-  pickupInstructions: string
-  shelterId: string
-  shelterName: string
-  shelterArea: string
-  distanceKm: number
-  category: NeedCategory
-  itemTitle: string
-  quantity: number
-  mode: DeliveryMode
-  vehicleRequirement: string
-  noVehicleFriendly: boolean
-  expectedWindow: string
-  reimbursementInfo: string
-  handoverInstructions: string
-  status: PlatformDeliveryStatus
-  assignedVolunteerId?: string
-  assignedVolunteerName?: string
-  delayNote?: string
-  issueNote?: string
-  actualReceived?: number
-  damagedQuantity?: number
-  timeline: TimelineEvent[]
-  updatedAt: string
-}
-
-export interface PlatformHistoryRecord {
-  id: string
-  shelterId: string
-  sourceLabel: string
-  sourceType: 'raahat' | 'outside_raahat' | 'delivery'
-  itemTitle: string
-  usableQuantity: number
-  damagedQuantity: number
-  recordedAt: string
-  note?: string
-  actorUserId?: string
-}
-
-export type NotificationKind =
-  | 'contribution_confirmed'
-  | 'upcoming_dropoff'
-  | 'delivery_accepted'
-  | 'pickup_confirmed'
-  | 'receipt_confirmed'
-  | 'cancelled'
-  | 'requirement_changed'
-  | 'issue_reported'
-
-export interface PlatformNotification {
-  id: string
-  kind: NotificationKind
-  title: string
-  body: string
-  createdAt: string
-  read: boolean
-  linkTo?: string
-}
-
-export type IssueCategory =
-  | 'missing_items'
-  | 'damaged_donations'
-  | 'unavailable_recipient'
-  | 'suspicious_organisation'
-  | 'failed_delivery'
-
-export interface PlatformIssue {
-  id: string
-  category: IssueCategory
-  targetName: string
-  referenceId?: string
-  description: string
-  reportedBy: string
-  createdAt: string
-  status: 'open' | 'resolved'
-}
-
-export interface PlatformState {
-  version: number
-  requirements: PlatformRequirement[]
-  commitments: PlatformCommitment[]
-  inventory: PlatformInventoryEntry[]
-  deliveries: PlatformDelivery[]
-  history: PlatformHistoryRecord[]
-  notifications: PlatformNotification[]
-  issues: PlatformIssue[]
-}
-
-export type MutationResult<T = void> =
-  | { ok: true; data: T }
-  | { ok: false; code: 'CONFLICT' | 'INVALID_INPUT' | 'EXPIRED'; message: string }
-
-const STORAGE_KEY = 'raahat-unified-platform-v2'
-const COMMITMENT_TTL_MS = 45 * 60 * 1000
-
-function generateOtp(): string {
-  return String(Math.floor(100000 + Math.random() * 900000))
-}
-
-function nowLabel(): string {
-  return new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })
-}
-
-function makeNotice(
-  kind: NotificationKind,
-  title: string,
-  body: string,
-  linkTo?: string,
-): PlatformNotification {
-  return {
-    id: `ntf-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-    kind,
-    title,
-    body,
-    createdAt: nowLabel(),
-    read: false,
-    linkTo,
-  }
-}
-
-function seedPlatformState(): PlatformState {
-  const requirements: PlatformRequirement[] = SHELTER_REQUIREMENTS.map(req => ({
-    ...req,
-    verificationStatus: req.verificationStatus ?? (req.verified ? 'verified' : 'pending_verification'),
-    version: 1,
-    reserved: req.id === 'need-basera-jackets' ? 6 : req.id === 'need-basera-blankets' ? 6 : 0,
-    inTransit: req.id === 'need-basera-blankets' ? 4 : 0,
-    status: 'active',
-  }))
-
-  const inventory: PlatformInventoryEntry[] = [
-    { category: 'Blankets', itemLabel: 'Heavy woollen blankets', available: 15, reserved: 6, inTransit: 4, distributed: 12, damaged: 0 },
-    { category: 'Clothing', itemLabel: 'Winter jackets & sweaters', available: 14, reserved: 6, inTransit: 0, distributed: 14, damaged: 0 },
-    { category: 'Food', itemLabel: 'Dry winter ration kits (5 kg)', available: 12, reserved: 0, inTransit: 0, distributed: 18, damaged: 0 },
-    { category: 'Medicines', itemLabel: 'First-aid & ORS kits', available: 10, reserved: 0, inTransit: 0, distributed: 5, damaged: 0 },
-    { category: 'Hygiene Products', itemLabel: 'Sanitary & winter soap kits', available: 20, reserved: 0, inTransit: 0, distributed: 20, damaged: 0 },
-    { category: 'Other Essentials', itemLabel: 'Insulated mats & torches', available: 6, reserved: 0, inTransit: 0, distributed: 4, damaged: 0 },
-  ]
-
-  const now = Date.now()
-  const commitments: PlatformCommitment[] = [
-    {
-      id: 'cmt-seed-1',
-      referenceNumber: 'RHT-510294',
-      handoffOtp: '482913',
-      otpConsumed: false,
-      userId: 'seed-donor-1',
-      donorName: 'Rohan Mehta',
-      needId: 'need-basera-blankets',
-      shelterId: 'shelter-basera',
-      shelterName: 'Basera Night Shelter',
-      category: 'Blankets',
-      itemTitle: 'Heavy woollen blankets',
-      quantity: 4,
-      condition: 'gently_used_clean',
-      method: 'ngo',
-      destinationId: 'ngo-saanjh',
-      destinationName: 'Saanjh Relief Hub',
-      destinationArea: 'Connaught Place, Central Delhi',
-      directions: 'Gate 2 Courtyard, Radial Road 4, Connaught Place',
-      slotDate: 'Today',
-      slotTime: 'Afternoon · 2:00 PM – 5:00 PM',
-      status: 'promised',
-      timeline: [
-        {
-          id: 'tl-seed-1',
-          label: 'Contribution confirmed (4 × Heavy woollen blankets)',
-          actorOrg: 'Raahat · Donor Rohan Mehta',
-          at: 'Today, 1:15 PM',
-        },
-      ],
-      expiresAt: new Date(now + 45 * 60 * 1000).toISOString(),
-      createdAt: new Date(now - 5 * 60 * 1000).toISOString(),
-      updatedAt: new Date(now - 5 * 60 * 1000).toISOString(),
-    },
-    {
-      id: 'cmt-seed-2',
-      referenceNumber: 'RHT-628311',
-      handoffOtp: '739204',
-      otpConsumed: false,
-      userId: 'seed-donor-2',
-      donorName: 'Meera Kapoor',
-      needId: 'need-basera-blankets',
-      shelterId: 'shelter-basera',
-      shelterName: 'Basera Night Shelter',
-      category: 'Blankets',
-      itemTitle: 'Heavy woollen blankets',
-      quantity: 2,
-      condition: 'new_sealed',
-      method: 'direct',
-      destinationId: 'shelter-basera',
-      destinationName: 'Basera Night Shelter',
-      destinationArea: 'Kashmere Gate, North Delhi',
-      directions: 'Kashmere Gate Metro Gate 3 reception desk',
-      slotDate: 'Tomorrow',
-      slotTime: 'Morning · 10:00 AM – 1:00 PM',
-      status: 'promised',
-      timeline: [
-        {
-          id: 'tl-seed-2',
-          label: 'Contribution confirmed (2 × Heavy woollen blankets)',
-          actorOrg: 'Raahat · Donor Meera Kapoor',
-          at: 'Today, 2:05 PM',
-        },
-      ],
-      expiresAt: new Date(now + 45 * 60 * 1000).toISOString(),
-      createdAt: new Date(now - 2 * 60 * 1000).toISOString(),
-      updatedAt: new Date(now - 2 * 60 * 1000).toISOString(),
-    },
-  ]
-
-  const deliveries: PlatformDelivery[] = [
-    {
-      id: 'del-seed-1',
-      handoffOtp: '519382',
-      otpConsumed: false,
-      needId: 'need-basera-blankets',
-      ngoId: 'ngo-saanjh',
-      ngoName: 'Saanjh Relief Hub',
-      pickupLocation: 'Gate 2 Courtyard, Connaught Place',
-      pickupInstructions: 'Collect sealed 4-blanket bundle from Desk A.',
-      shelterId: 'shelter-basera',
-      shelterName: 'Basera Night Shelter',
-      shelterArea: 'Kashmere Gate, North Delhi',
-      distanceKm: 2.1,
-      category: 'Blankets',
-      itemTitle: 'Heavy woollen blankets',
-      quantity: 4,
-      mode: 'volunteer_assist',
-      vehicleRequirement: 'Two-wheeler or Car',
-      noVehicleFriendly: false,
-      expectedWindow: 'Today · 5:30 PM – 7:00 PM',
-      reimbursementInfo: 'Fuel reimbursement up to ₹140 available',
-      handoverInstructions: 'Share OTP 519382 at Gate 3 reception desk for physical count.',
-      status: 'picked_up',
-      assignedVolunteerId: 'seed-volunteer',
-      assignedVolunteerName: 'Volunteer Arya',
-      timeline: [
-        {
-          id: 'dtl-1',
-          label: 'Bundle allocated & opened for transport (4 blankets)',
-          actorOrg: 'Saanjh Relief Hub',
-          at: 'Today, 4:40 PM',
-        },
-        {
-          id: 'dtl-2',
-          label: 'Picked up from Gate 2 Courtyard · In transit',
-          actorOrg: 'Volunteer Arya',
-          at: 'Today, 5:10 PM',
-        },
-      ],
-      updatedAt: 'In transit (20m ago)',
-    },
-    {
-      id: 'del-seed-2',
-      handoffOtp: '604218',
-      otpConsumed: false,
-      needId: 'need-basera-blankets',
-      ngoId: 'ngo-saanjh',
-      ngoName: 'Saanjh Relief Hub',
-      pickupLocation: 'Gate 2 Courtyard, Connaught Place',
-      pickupInstructions: 'Ask for Hub Coordinator at Desk A; bundle is pre-labelled.',
-      shelterId: 'shelter-basera',
-      shelterName: 'Basera Night Shelter',
-      shelterArea: 'Kashmere Gate, North Delhi',
-      distanceKm: 2.1,
-      category: 'Blankets',
-      itemTitle: 'Heavy woollen blankets',
-      quantity: 6,
-      mode: 'volunteer_assist',
-      vehicleRequirement: 'Two-wheeler with carrier or hatchback car',
-      noVehicleFriendly: false,
-      expectedWindow: 'Today · 6:00 PM – 8:00 PM',
-      reimbursementInfo: 'Fuel reimbursement up to ₹150 with receipt',
-      handoverInstructions: 'Present OTP 604218 at Basera Gate 3 reception for confirmation.',
-      status: 'pending_assignment',
-      timeline: [
-        {
-          id: 'dtl-3',
-          label: '6 blankets reserved and ready for volunteer pickup',
-          actorOrg: 'Saanjh Relief Hub',
-          at: 'Today, 5:00 PM',
-        },
-      ],
-      updatedAt: 'Open for pickup',
-    },
-    {
-      id: 'del-seed-3',
-      handoffOtp: '831495',
-      otpConsumed: false,
-      needId: 'need-basera-jackets',
-      ngoId: 'ngo-saanjh',
-      ngoName: 'Saanjh Relief Hub',
-      pickupLocation: 'Gate 2 Courtyard, Connaught Place',
-      pickupInstructions: 'Collect 1 compact carton of sorted jackets from Reception Shelf B.',
-      shelterId: 'shelter-basera',
-      shelterName: 'Basera Night Shelter',
-      shelterArea: 'Kashmere Gate, North Delhi',
-      distanceKm: 2.1,
-      category: 'Clothing',
-      itemTitle: 'Adult winter jackets (M/L)',
-      quantity: 6,
-      mode: 'volunteer_assist',
-      vehicleRequirement: 'No vehicle needed (Metro / backpack)',
-      noVehicleFriendly: true,
-      expectedWindow: 'Tomorrow · 10:00 AM – 1:00 PM',
-      reimbursementInfo: 'Metro fare reimbursed up to ₹80',
-      handoverInstructions: 'Confirm physical unit count with OTP 831495 at Basera reception.',
-      status: 'pending_assignment',
-      timeline: [
-        {
-          id: 'dtl-4',
-          label: '6 jackets packed for transit',
-          actorOrg: 'Saanjh Relief Hub',
-          at: 'Today, 5:15 PM',
-        },
-      ],
-      updatedAt: 'Open for pickup',
-    },
-  ]
-
-  const history: PlatformHistoryRecord[] = [
-    {
-      id: 'hist-seed-1',
-      shelterId: 'shelter-basera',
-      sourceLabel: 'Saanjh Relief Hub',
-      sourceType: 'raahat',
-      itemTitle: 'Heavy woollen blankets',
-      usableQuantity: 12,
-      damagedQuantity: 0,
-      recordedAt: 'Yesterday, 6:15 PM',
-      note: 'Physical receipt confirmed.',
-    },
-  ]
-
-  const notifications: PlatformNotification[] = [
-    {
-      id: 'ntf-seed-1',
-      kind: 'upcoming_dropoff',
-      title: 'Upcoming drop-off today',
-      body: 'Rohan Mehta scheduled 4 × Heavy woollen blankets at Saanjh Relief Hub (2:00 PM – 5:00 PM).',
-      createdAt: 'Today, 1:15 PM',
-      read: false,
-      linkTo: '/dashboard/coordinator',
-    },
-    {
-      id: 'ntf-seed-2',
-      kind: 'pickup_confirmed',
-      title: 'Pickup confirmed · In transit',
-      body: 'Volunteer Arya collected 4 × Heavy woollen blankets for Basera Night Shelter.',
-      createdAt: 'Today, 5:10 PM',
-      read: false,
-      linkTo: '/dashboard/shelter',
-    },
-  ]
-
-  return {
-    version: 2,
-    requirements,
-    commitments,
-    inventory,
-    deliveries,
-    history,
-    notifications,
-    issues: [],
-  }
-}
-
-function loadPlatformState(): PlatformState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return seedPlatformState()
-    const parsed = JSON.parse(raw) as Partial<PlatformState> | null
-    if (
-      !parsed ||
-      !Array.isArray(parsed.requirements) ||
-      !Array.isArray(parsed.inventory) ||
-      !Array.isArray(parsed.notifications) ||
-      !Array.isArray(parsed.issues)
-    ) {
-      return seedPlatformState()
-    }
-    return parsed as PlatformState
-  } catch {
-    return seedPlatformState()
-  }
-}
+export * from '../types/platform.ts'
 
 export const remainingOpenForRequirement = computeRemainingOpen
-
-export type PlatformDataMode = 'live' | 'practice'
-
-export interface LiveRequirementsState {
-  status: 'idle' | 'loading' | 'ready' | 'unavailable'
-  items: PlatformRequirement[]
-  error: string
-}
-
-function mapLiveDtoToPlatformRequirement(dto: LiveRequirementDTO): PlatformRequirement {
-  const knownShelter = SHELTER_SUMMARIES[dto.shelterId]
-  const addressPrivacy = dto.addressPrivacy ?? knownShelter?.addressPrivacy ?? 'public'
-  const publicCoordinates =
-    addressPrivacy === 'protected'
-      ? null
-      : (dto.publicCoordinates ?? knownShelter?.publicCoordinates ?? null)
-
-  return {
-    id: dto.id,
-    version: dto.version,
-    shelterId: dto.shelterId,
-    shelterName: dto.shelterName,
-    area: dto.area,
-    distanceKm: dto.distanceKm ?? null,
-    distanceKind: dto.distanceKind ?? (addressPrivacy === 'protected' ? 'protected_area' : 'unknown'),
-    addressPrivacy,
-    publicCoordinates,
-    verified: dto.verified,
-    verificationStatus: dto.verificationStatus,
-    category: dto.category,
-    itemTitle: dto.itemTitle,
-    conditionAccepted: dto.conditionAccepted,
-    requested: dto.requested,
-    promised: dto.promised,
-    reserved: dto.reserved,
-    inTransit: dto.inTransit,
-    received: dto.received,
-    disputed: dto.disputed ?? 0,
-    surplus: dto.surplus ?? 0,
-    deadlineLabel: dto.deadlineLabel,
-    deadlineHours: dto.urgency === 'critical' ? 24 : dto.urgency === 'urgent' ? 72 : 120,
-    urgency: dto.urgency,
-    addedDaysAgo: 0,
-    imageUrl: knownShelter?.coverImageUrl ?? '/images/shelter-blankets-warmth.jpg',
-    imageAlt: `${dto.itemTitle} requested by ${dto.shelterName}`,
-    mapPosition: { x: 48, y: 34 },
-    description: dto.description,
-    unit: dto.unit ?? 'units',
-    directDeliveryAllowed: dto.directDeliveryAllowed ?? true,
-    instructions: dto.instructions,
-    status: dto.status,
-  }
-}
-
-interface PlatformContextValue {
-  state: PlatformState
-  cloudConfigured: boolean
-  dataMode: PlatformDataMode
-  setDataMode: (mode: PlatformDataMode) => void
-  simulateOutage: boolean
-  setSimulateOutage: (enabled: boolean) => void
-  liveRequirementsState: LiveRequirementsState
-  refreshLiveRequirements: () => Promise<void>
-  publishLiveRequirement: (payload: PublishRequirementPayload) => Promise<AwsServiceResult<PlatformRequirement>>
-  myLiveContributions: LiveContributionDTO[]
-  refreshMyLiveContributions: () => Promise<void>
-  submitLiveContribution: (
-    payload: SubmitLiveContributionPayload,
-  ) => Promise<AwsServiceResult<{ contribution: LiveContributionDTO; requirement: PlatformRequirement }>>
-  listIncomingLiveContributions: (destinationId: string) => Promise<AwsServiceResult<LiveContributionDTO[]>>
-  recordLiveContributionIntake: (
-    payload: RecordIntakePayload,
-  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO | null; requirement: PlatformRequirement; contribution: LiveContributionDTO }>>
-  listLiveOrgBatches: (orgId: string) => Promise<AwsServiceResult<LiveInventoryBatchDTO[]>>
-  deliverLiveBatch: (
-    payload: DeliverBatchPayload,
-  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO; requirement: PlatformRequirement; contribution: LiveContributionDTO | null }>>
-  getLiveSlotAvailability: (destinationId: string, dayCount?: number) => Promise<AwsServiceResult<DestinationAvailabilityResult>>
-  updateLiveContribution: (
-    payload: UpdateLiveContributionPayload,
-  ) => Promise<AwsServiceResult<{ contribution: LiveContributionDTO; requirement: PlatformRequirement | null }>>
-  assignLiveHubStock: (
-    payload: AssignHubStockPayload,
-  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO; requirement: PlatformRequirement }>>
-  resolveLiveBatchDispute: (
-    payload: ResolveDisputePayload,
-  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO; requirement: PlatformRequirement; contribution: LiveContributionDTO | null }>>
-  reviseLiveRequirementDemand: (payload: ReviseDemandPayload) => Promise<AwsServiceResult<PlatformRequirement>>
-  rerouteLiveBatch: (
-    payload: RerouteBatchPayload,
-  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO; requirement: PlatformRequirement }>>
-  listLiveShelterRequirements: (shelterId: string) => Promise<AwsServiceResult<PlatformRequirement[]>>
-  recordLiveExternalDonation: (
-    payload: RecordExternalDonationPayload,
-  ) => Promise<AwsServiceResult<{ donation: LiveExternalDonationDTO; requirement: PlatformRequirement }>>
-  listLiveExternalDonations: (shelterId: string) => Promise<AwsServiceResult<LiveExternalDonationDTO[]>>
-  issueLiveHandoverCredential: (payload: {
-    operationId?: string
-    targetKind: 'contribution' | 'batch'
-    targetId: string
-    ttlSeconds?: number
-  }) => Promise<AwsServiceResult<IssuedHandoverCredentialDTO>>
-  inspectLiveHandoverCredential: (
-    code: string,
-    expectedRecipientId?: string,
-  ) => Promise<AwsServiceResult<HandoverInspectionDTO>>
-  commitLiveVerifiedHandover: (
-    payload: CommitVerifiedHandoverPayload,
-  ) => Promise<AwsServiceResult<{ batch: LiveInventoryBatchDTO | null; requirement: PlatformRequirement; contribution: LiveContributionDTO | null; audit: Record<string, unknown> | null }>>
-  getLiveContributionTracking: (
-    contributionId: string,
-  ) => Promise<AwsServiceResult<{ contribution: LiveContributionDTO; requirement: PlatformRequirement | null }>>
-  explainLiveSupplyMatching: (payload: ExplainSupplyMatchingPayload) => Promise<AwsServiceResult<CoordinatorAllocationPlan>>
-  commitLiveExplainableAllocation: (payload: {
-    operationId?: string
-    orgId: string
-    allocations: AllocationLegInput[]
-  }) => Promise<AwsServiceResult<{ batches: LiveInventoryBatchDTO[]; requirements: PlatformRequirement[] }>>
-  previewLiveMidRouteReplan: (input: {
-    batchId: string
-    condition?: 'new_sealed' | 'gently_used_clean'
-    itemSize?: string
-    transportMode?: 'vehicle' | 'foot_only'
-  }) => Promise<AwsServiceResult<MidRouteReplanPreview>>
-  commitLiveMidRouteReplan: (payload: {
-    operationId?: string
-    batchId: string
-    expectedBatchVersion: number
-    sourceRequirementId: string
-    expectedSourceVersion: number
-    allocations: AllocationLegInput[]
-  }) => Promise<AwsServiceResult<{ batches: LiveInventoryBatchDTO[]; requirements: PlatformRequirement[]; contribution: LiveContributionDTO | null }>>
-  datedCachedPublicNeeds: DatedPublicNeedsCache<PlatformRequirement> | null
-  getLiveOpsReliabilitySummary: (orgId?: string) => Promise<AwsServiceResult<OpsReliabilitySummaryDTO>>
-  cloudDiscovery: PublicDiscoverySnapshot | null
-  publicRequirements: PlatformRequirement[]
-  origin: OriginSelection | null
-  originLookupError: string
-  originLoadingGps: boolean
-  applyManualOrigin: (query: string) => boolean
-  selectPresetOrigin: (id: string) => void
-  requestGpsOrigin: () => Promise<void>
-  clearOrigin: () => void
-  unreadNotificationCount: number
-  markNotificationRead: (id: string) => void
-  markAllNotificationsRead: () => void
-  createCommitment: (input: {
-    userId: string
-    donorName: string
-    needId: string
-    expectedVersion?: number
-    isGeneralNgoDonation?: boolean
-    category: NeedCategory
-    itemTitle: string
-    quantity: number
-    condition: ItemCondition
-    method: ContributionMethod
-    destinationId: string
-    slotDate: string
-    slotTime: string
-  }) => MutationResult<PlatformCommitment>
-  modifyCommitmentQuantity: (id: string, userId: string, newQuantity: number) => MutationResult<void>
-  cancelUserCommitment: (id: string, userId: string) => MutationResult<void>
-  expireCommitment: (id: string) => MutationResult<void>
-  publishRequirement: (input: {
-    shelterId: string
-    category: NeedCategory
-    itemTitle: string
-    quantity: number
-    conditionAccepted: string
-    urgency: NeedUrgency
-    deadlineLabel: string
-    description?: string
-    unit?: string
-    directDeliveryAllowed?: boolean
-    instructions?: string
-  }) => MutationResult<PlatformRequirement>
-  reviseRequirement: (
-    needId: string,
-    patch: {
-      category?: NeedCategory
-      itemTitle?: string
-      requested?: number
-      conditionAccepted?: string
-      urgency?: NeedUrgency
-      deadlineLabel?: string
-      description?: string
-      unit?: string
-      directDeliveryAllowed?: boolean
-      instructions?: string
-      status?: RequirementStatus
-    },
-  ) => MutationResult<void>
-  recordOffPlatformDonation: (shelterId: string, needId: string, sourceLabel: string, quantity: number) => MutationResult<void>
-  confirmDirectCommitmentReceipt: (
-    commitmentId: string,
-    usable: number,
-    damaged: number,
-    note?: string,
-    enteredOtp?: string,
-  ) => MutationResult<void>
-  acceptNgoDropOff: (
-    commitmentId: string,
-    acceptedUsable: number,
-    rejectedDamaged: number,
-    note?: string,
-    enteredOtp?: string,
-  ) => MutationResult<void>
-  registerHubStock: (category: NeedCategory, quantity: number) => void
-  allocateHubStockToShelter: (input: {
-    needId: string
-    ngoId: string
-    quantity: number
-    mode: DeliveryMode
-  }) => MutationResult<PlatformDelivery>
-  acceptDeliveryOpportunity: (deliveryId: string, volunteerId: string, volunteerName: string) => MutationResult<void>
-  confirmDeliveryPickup: (deliveryId: string, volunteerId: string) => MutationResult<void>
-  confirmShelterDeliveryReceipt: (
-    deliveryId: string,
-    usable: number,
-    damaged: number,
-    note?: string,
-    enteredOtp?: string,
-  ) => MutationResult<void>
-  reportDeliveryFailure: (deliveryId: string, reason: string) => MutationResult<void>
-  reportDeliveryDelay: (deliveryId: string, delayNote: string) => void
-  cancelVolunteerTrip: (deliveryId: string, volunteerId: string) => MutationResult<void>
-  verifyHubReturn: (deliveryId: string, usable: number, damaged: number) => MutationResult<void>
-  rerouteDeliveryToShelter: (deliveryId: string, destinationNeedId: string) => MutationResult<void>
-  reportPlatformIssue: (input: {
-    category: IssueCategory
-    targetName: string
-    referenceId?: string
-    description: string
-    reportedBy: string
-    deliveryId?: string
-  }) => PlatformIssue
-  resolvePlatformIssue: (issueId: string) => void
-  resetPlatformDemo: () => void
-}
 
 const PlatformContext = createContext<PlatformContextValue | null>(null)
 
 export function PlatformProvider({ children }: { children: ReactNode }) {
+  const { status: authStatus, user: authUser } = useAuth()
+  const activeUserId = authStatus === 'authenticated' && authUser?.userId ? authUser.userId : null
+  const activeUserIdRef = useRef<string | null>(activeUserId)
+  activeUserIdRef.current = activeUserId
+
   const cloudConfigured = Boolean(cloud)
   const [state, setState] = useState<PlatformState>(() => loadPlatformState())
+  const [userNotifications, setUserNotifications] = useState<PlatformNotification[]>(() =>
+    activeUserId ? loadPrivateNotificationsCache<PlatformNotification>(activeUserId) : [],
+  )
+  const [notificationsSyncStatus, setNotificationsSyncStatus] = useState<'idle' | 'loading' | 'ready' | 'offline'>('idle')
   const [dataMode, setDataMode] = useState<PlatformDataMode>(() => (cloud ? 'live' : 'practice'))
   const [simulateOutage, setSimulateOutageState] = useState(false)
   const outageRef = useRef(false)
@@ -1264,14 +542,100 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
   const commitState = useCallback((updater: (prev: PlatformState) => PlatformState) => {
     setState(prev => {
       const next = updater(prev)
+      if (next.notifications.length > 0 && activeUserIdRef.current) {
+        const uid = activeUserIdRef.current
+        const stamped = next.notifications.map(item => ({
+          ...item,
+          recipientSub: item.recipientSub ?? uid,
+          createdAtIso: item.createdAtIso ?? new Date().toISOString(),
+        }))
+        setUserNotifications(curr => {
+          const merged = mergeDeduplicatedNotifications(curr, stamped)
+          savePrivateNotificationsCache(uid, merged)
+          return merged
+        })
+      }
+      const sanitizedNext: PlatformState = { ...next, notifications: [] }
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedNext))
       } catch {
         // Ignore storage errors.
       }
-      return next
+      return sanitizedNext
     })
   }, [])
+
+  const refreshLiveNotifications = useCallback(async () => {
+    const uid = activeUserIdRef.current
+    if (!uid) {
+      setUserNotifications([])
+      setNotificationsSyncStatus('idle')
+      return
+    }
+    if (!cloudConfigured || dataMode !== 'live') {
+      setUserNotifications(loadPrivateNotificationsCache<PlatformNotification>(uid))
+      setNotificationsSyncStatus('ready')
+      return
+    }
+    setNotificationsSyncStatus('loading')
+    const res = await awsService.listMyNotifications(40)
+    if (activeUserIdRef.current !== uid) return
+    if (res.ok) {
+      const incoming = res.data.items.map(mapDtoToPlatformNotification)
+      setUserNotifications(prev => {
+        const merged = mergeDeduplicatedNotifications(
+          prev.filter(item => !item.recipientSub || item.recipientSub === uid || item.recipientSub.startsWith('ORG_')),
+          incoming,
+        )
+        savePrivateNotificationsCache(uid, merged)
+        return merged
+      })
+      setNotificationsSyncStatus('ready')
+    } else {
+      setNotificationsSyncStatus('offline')
+    }
+  }, [cloudConfigured, dataMode, awsService])
+
+  // Clear private notifications immediately on sign-out and isolate state on account switch.
+  useEffect(() => {
+    if (!activeUserId) {
+      setUserNotifications([])
+      setMyLiveContributions([])
+      setNotificationsSyncStatus('idle')
+      return
+    }
+    setUserNotifications(loadPrivateNotificationsCache<PlatformNotification>(activeUserId))
+    void refreshLiveNotifications()
+
+    if (!cloudConfigured || dataMode !== 'live') return
+
+    const sub = awsService.subscribePrivateNotifications(activeUserId, dto => {
+      const mapped = mapDtoToPlatformNotification(dto)
+      if (activeUserIdRef.current !== activeUserId) return
+      setUserNotifications(prev => {
+        const merged = mergeDeduplicatedNotifications(prev, [mapped])
+        savePrivateNotificationsCache(activeUserId, merged)
+        return merged
+      })
+    })
+
+    const handleReconnect = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      void refreshLiveNotifications()
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleReconnect)
+      window.addEventListener('focus', handleReconnect)
+    }
+
+    return () => {
+      sub.unsubscribe()
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleReconnect)
+        window.removeEventListener('focus', handleReconnect)
+      }
+    }
+  }, [activeUserId, cloudConfigured, dataMode, awsService, refreshLiveNotifications])
 
   useEffect(() => {
     if (!cloudConfigured || dataMode !== 'live') return
@@ -1336,8 +700,12 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
   const publicRequirements = useMemo(() => {
     const active =
       dataMode === 'live'
-        ? liveRequirementsState.items.filter(r => r.status === 'active')
-        : state.requirements.filter(r => r.status === 'active')
+        ? liveRequirementsState.items.filter(
+            r => r.status === 'active' && r.verified && r.verificationStatus === 'verified',
+          )
+        : state.requirements.filter(
+            r => r.status === 'active' && r.verified && (r.verificationStatus ?? 'verified') === 'verified' && r.deadlineHours > 0,
+          )
 
     return active.map(req => {
       const shelter = SHELTER_SUMMARIES[req.shelterId]
@@ -1347,37 +715,66 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
           ? null
           : (req.publicCoordinates ?? shelter?.publicCoordinates ?? null)
       const { distanceKm, distanceKind } = computeOriginDistance(origin?.coords, coords, addressPrivacy)
+      const acceptsUsed =
+        req.acceptsUsed ??
+        shelter?.acceptsUsedItems ??
+        !/sealed only|commercially sealed|new only/i.test(req.conditionAccepted)
       return {
         ...req,
         addressPrivacy,
         publicCoordinates: coords,
         distanceKm,
         distanceKind,
+        acceptsUsed,
       }
     })
   }, [dataMode, liveRequirementsState.items, state.requirements, origin])
 
+  const exposedNotifications = useMemo(
+    () => (activeUserId ? userNotifications : []),
+    [activeUserId, userNotifications],
+  )
+
+  const exposedState = useMemo<PlatformState>(
+    () => ({ ...state, notifications: exposedNotifications }),
+    [state, exposedNotifications],
+  )
+
   const unreadNotificationCount = useMemo(
-    () => state.notifications.filter(n => !n.read).length,
-    [state.notifications],
+    () => exposedNotifications.filter(n => !n.read).length,
+    [exposedNotifications],
   )
 
   const markNotificationRead = useCallback(
     (id: string) => {
-      commitState(prev => ({
-        ...prev,
-        notifications: prev.notifications.map(n => (n.id === id ? { ...n, read: true } : n)),
-      }))
+      const uid = activeUserIdRef.current
+      if (!uid) return
+      const nowIso = new Date().toISOString()
+      setUserNotifications(prev => {
+        const next = prev.map(n => (n.id === id ? { ...n, read: true, readAtIso: n.readAtIso ?? nowIso } : n))
+        savePrivateNotificationsCache(uid, next)
+        return next
+      })
+      if (cloudConfigured && dataMode === 'live') {
+        void awsService.markNotificationRead(id)
+      }
     },
-    [commitState],
+    [cloudConfigured, dataMode, awsService],
   )
 
   const markAllNotificationsRead = useCallback(() => {
-    commitState(prev => ({
-      ...prev,
-      notifications: prev.notifications.map(n => ({ ...n, read: true })),
-    }))
-  }, [commitState])
+    const uid = activeUserIdRef.current
+    if (!uid) return
+    const nowIso = new Date().toISOString()
+    setUserNotifications(prev => {
+      const next = prev.map(n => (n.read ? n : { ...n, read: true, readAtIso: nowIso }))
+      savePrivateNotificationsCache(uid, next)
+      return next
+    })
+    if (cloudConfigured && dataMode === 'live') {
+      void awsService.markAllNotificationsRead()
+    }
+  }, [cloudConfigured, dataMode, awsService])
 
   const createCommitment: PlatformContextValue['createCommitment'] = useCallback(
     input => {
@@ -1700,6 +1097,16 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       const req = state.requirements.find(r => r.id === needId && r.shelterId === shelterId)
       if (!req) return { ok: false, code: 'INVALID_INPUT', message: 'Requirement not found.' }
 
+      const updatedReceived = req.received + quantity
+      const acct = computeDemandAccounting({
+        requested: req.requested,
+        received: updatedReceived,
+        promised: req.promised,
+        reserved: req.reserved,
+        inTransit: req.inTransit,
+        disputed: req.disputed,
+      })
+
       const entry: PlatformHistoryRecord = {
         id: `hist-${Date.now()}`,
         shelterId,
@@ -1709,15 +1116,32 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
         usableQuantity: quantity,
         damagedQuantity: 0,
         recordedAt: 'Just now',
-        note: 'Logged by shelter staff (outside Raahat).',
+        note:
+          acct.surplusCoverage > 0
+            ? `Logged by shelter staff (outside Raahat). Reassess ${acct.surplusCoverage} surplus covered units.`
+            : 'Logged by shelter staff (outside Raahat).',
       }
+      const excessNotice =
+        acct.surplusCoverage > 0
+          ? [
+              makeNotice(
+                'issue_reported',
+                `Reassess ${acct.surplusCoverage} surplus units · ${req.shelterName}`,
+                `External donation from ${entry.sourceLabel} left ${acct.surplusCoverage} excess covered units on ${req.itemTitle}.`,
+                '/dashboard/coordinator',
+              ),
+            ]
+          : []
       commitState(prev => ({
         ...prev,
         version: prev.version + 1,
         requirements: prev.requirements.map(r =>
-          r.id === needId ? { ...r, received: r.received + quantity, version: r.version + 1 } : r,
+          r.id === needId
+            ? { ...r, received: updatedReceived, surplus: acct.surplusCoverage, version: r.version + 1 }
+            : r,
         ),
         history: [entry, ...prev.history],
+        notifications: excessNotice,
       }))
       return { ok: true, data: undefined }
     },
@@ -1848,6 +1272,11 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
                 ...inv,
                 available: inv.available + acceptedUsable,
                 damaged: inv.damaged + rejectedDamaged,
+                sourceReferences: Array.from(new Set([...(inv.sourceReferences ?? []), cmt.referenceNumber])),
+                history: [
+                  `+${acceptedUsable} accepted from ${cmt.referenceNumber}${rejectedDamaged > 0 ? ` (${rejectedDamaged} rejected/damaged)` : ''} · ${nowLabel()}`,
+                  ...(inv.history ?? []),
+                ].slice(0, 12),
               }
             : inv,
         ),
@@ -1919,10 +1348,14 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
         vehicleRequirement: quantity <= 8 ? 'Two-wheeler or Car' : 'Hatchback / Van recommended',
         noVehicleFriendly: quantity <= 6 && (req.distanceKm ?? 5) <= 3.5,
         expectedWindow: 'Today · Next available window',
-        reimbursementInfo: 'Fuel / local transit reimbursement available with receipt',
+        reimbursementInfo: 'Unpaid community transport · fuel reimbursement available with receipt',
+        durationEstimate: `Approx. ${Math.max(15, Math.round((req.distanceKm ?? 3.5) * 6))} min`,
+        volumeEstimate: `${Math.max(1, Math.ceil(quantity / 5))} standard bundle${Math.ceil(quantity / 5) === 1 ? '' : 's'}`,
+        isUnpaidOpportunity: true,
         handoverInstructions: `${shelter?.directionsText ?? 'Deliver to reception.'} Use single-use OTP ${otp} on handover.`,
         status: isDirectNgo ? 'picked_up' : 'pending_assignment',
         assignedVolunteerName: isDirectNgo ? `${ngo.name} Van` : undefined,
+        sourceReferences: [...(inv.sourceReferences ?? [])],
         timeline: [
           {
             id: `dtl-${Date.now()}`,
@@ -1946,6 +1379,10 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
                 available: item.available - quantity,
                 reserved: isDirectNgo ? item.reserved : item.reserved + quantity,
                 inTransit: isDirectNgo ? item.inTransit + quantity : item.inTransit,
+                history: [
+                  `-${quantity} allocated to ${req.shelterName} (${created.id})${inv.sourceReferences?.length ? ` · refs ${inv.sourceReferences.join(', ')}` : ''} · ${nowLabel()}`,
+                  ...(item.history ?? []),
+                ].slice(0, 12),
               }
             : item,
         ),
@@ -1993,6 +1430,7 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
                 status: 'accepted',
                 assignedVolunteerId: volunteerId,
                 assignedVolunteerName: volunteerName,
+                reservationExpiresAt: new Date(Date.now() + COMMITMENT_TTL_MS).toISOString(),
                 timeline: [
                   ...d.timeline,
                   {
@@ -2018,6 +1456,12 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       const target = state.deliveries.find(d => d.id === deliveryId)
       if (!target || (target.status !== 'accepted' && target.status !== 'pending_assignment')) {
         return { ok: false, code: 'CONFLICT', message: 'Pickup cannot be confirmed for this trip.' }
+      }
+      if (target.assignedVolunteerId && target.assignedVolunteerId !== volunteerId && volunteerId !== 'coord-dispatch') {
+        return { ok: false, code: 'CONFLICT', message: 'This trip is reserved by a different volunteer.' }
+      }
+      if (target.reservationExpiresAt && Date.parse(target.reservationExpiresAt) <= Date.now()) {
+        return { ok: false, code: 'EXPIRED', message: 'Trip reservation hold expired before pickup. Please reserve again.' }
       }
       const notice = makeNotice(
         'pickup_confirmed',
@@ -2204,6 +1648,19 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
               }
             : d,
         ),
+        inventory: prev.inventory.map(item =>
+          item.category === target.category
+            ? {
+                ...item,
+                inTransit: Math.max(0, item.inTransit - target.quantity),
+                returnedPending: (item.returnedPending ?? 0) + target.quantity,
+                history: [
+                  `${target.quantity} returned pending inspection (${cleanReason}) · ${nowLabel()}`,
+                  ...(item.history ?? []),
+                ].slice(0, 12),
+              }
+            : item,
+        ),
         requirements: prev.requirements.map(r =>
           r.id === target.needId
             ? {
@@ -2301,9 +1758,16 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
           item.category === target.category
             ? {
                 ...item,
-                inTransit: Math.max(0, item.inTransit - target.quantity),
+                inTransit: wasInTransit ? Math.max(0, item.inTransit - target.quantity) : item.inTransit,
+                returnedPending: !wasInTransit
+                  ? Math.max(0, (item.returnedPending ?? 0) - target.quantity)
+                  : item.returnedPending ?? 0,
                 available: item.available + usable,
                 damaged: item.damaged + damaged,
+                history: [
+                  `Return checked: +${usable} usable, ${damaged} damaged · ${nowLabel()}`,
+                  ...(item.history ?? []),
+                ].slice(0, 12),
               }
             : item,
         ),
@@ -2411,6 +1875,86 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
     [commitState],
   )
 
+  const recordUnverifiedPhoneReport: PlatformContextValue['recordUnverifiedPhoneReport'] = useCallback(
+    input => {
+      const report: UnverifiedPhoneReportItem = {
+        id: `phr-${Date.now()}`,
+        targetName: input.targetName.trim() || 'Field call',
+        ...(input.referenceId?.trim() ? { referenceId: input.referenceId.trim() } : {}),
+        reportedBy: input.reportedBy.trim() || 'Caller',
+        summary: input.summary.trim(),
+        createdAt: nowLabel(),
+        status: 'unverified_phone_report',
+      }
+      const notice = makeNotice(
+        'issue_reported',
+        `Unverified phone report · ${report.targetName}`,
+        `${report.summary} (Stock and counts remain unchanged until verified.)`,
+        '/dashboard/coordinator',
+      )
+      commitState(prev => ({
+        ...prev,
+        phoneReports: [report, ...(prev.phoneReports ?? [])],
+        notifications: [notice],
+      }))
+      return report
+    },
+    [commitState],
+  )
+
+  const confirmPhoneReport = useCallback(
+    (reportId: string) => {
+      commitState(prev => ({
+        ...prev,
+        phoneReports: (prev.phoneReports ?? []).map(p =>
+          p.id === reportId ? { ...p, status: 'confirmed' } : p,
+        ),
+      }))
+    },
+    [commitState],
+  )
+
+  const dismissPhoneReport = useCallback(
+    (reportId: string) => {
+      commitState(prev => ({
+        ...prev,
+        phoneReports: (prev.phoneReports ?? []).map(p =>
+          p.id === reportId ? { ...p, status: 'dismissed' } : p,
+        ),
+      }))
+    },
+    [commitState],
+  )
+
+  const problemsRequiringAttention = useMemo(
+    () =>
+      buildProblemsRequiringAttention({
+        returnPendingDeliveries: state.deliveries.filter(d => d.status === 'return_pending'),
+        openIssues: state.issues.filter(i => i.status === 'open'),
+        disputedBatches: [],
+        excessRequirements: state.requirements
+          .filter(r => (r.surplus ?? 0) > 0)
+          .map(r => ({
+            id: r.id,
+            itemTitle: r.itemTitle,
+            shelterName: r.shelterName,
+            surplusUnits: r.surplus ?? 0,
+            deadlineLabel: r.deadlineLabel,
+          })),
+        phoneReports: state.phoneReports ?? [],
+      }),
+    [state.deliveries, state.issues, state.requirements, state.phoneReports],
+  )
+
+  const shiftCarryForwardSummary = useMemo(
+    () =>
+      validateShiftCarryForwardConsistency({
+        deliveries: state.deliveries,
+        problems: problemsRequiringAttention,
+      }),
+    [state.deliveries, problemsRequiringAttention],
+  )
+
   const resetPlatformDemo = useCallback(() => {
     const fresh = seedPlatformState()
     try {
@@ -2421,9 +1965,59 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
     setState(fresh)
   }, [])
 
+  const publishShiftHandover: PlatformContextValue['publishShiftHandover'] = useCallback(
+    coordinatorName => {
+      const remainingAvailable = state.inventory.reduce((sum, e) => sum + e.available, 0)
+      const unresolvedIssuesCount = problemsRequiringAttention.length
+      const activeDeliveryRefs = state.deliveries
+        .filter(d => d.status === 'pending_assignment' || d.status === 'accepted' || d.status === 'picked_up' || d.status === 'return_pending')
+        .map(d => `${d.id} (${d.quantity} × ${d.itemTitle})`)
+
+      commitState(prev => ({
+        ...prev,
+        version: prev.version + 1,
+        shiftHandover: {
+          id: `sh-${Date.now()}`,
+          fromCoordinator: coordinatorName || 'Outgoing coordinator',
+          createdAt: nowLabel(),
+          remainingAvailable,
+          unresolvedIssuesCount,
+          activeDeliveryRefs,
+          status: 'pending_acceptance',
+        },
+      }))
+    },
+    [state.inventory, problemsRequiringAttention.length, state.deliveries, commitState],
+  )
+
+  const acceptShiftHandover: PlatformContextValue['acceptShiftHandover'] = useCallback(
+    incomingCoordinatorName => {
+      if (!state.shiftHandover || state.shiftHandover.status === 'accepted') {
+        return { ok: false, code: 'CONFLICT', message: 'No pending shift handover to accept.' }
+      }
+      commitState(prev => ({
+        ...prev,
+        version: prev.version + 1,
+        shiftHandover: prev.shiftHandover
+          ? {
+              ...prev.shiftHandover,
+              status: 'accepted',
+              acceptedBy: incomingCoordinatorName || 'Incoming coordinator',
+              acceptedAt: nowLabel(),
+            }
+          : null,
+      }))
+      return { ok: true, data: undefined }
+    },
+    [state.shiftHandover, commitState],
+  )
+
   const value = useMemo<PlatformContextValue>(
     () => ({
-      state,
+      state: exposedState,
+      notifications: exposedNotifications,
+      notificationsSyncStatus,
+      refreshLiveNotifications,
       cloudConfigured,
       dataMode,
       setDataMode,
@@ -2491,10 +2085,20 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       rerouteDeliveryToShelter,
       reportPlatformIssue,
       resolvePlatformIssue,
+      problemsRequiringAttention,
+      shiftCarryForwardSummary,
+      recordUnverifiedPhoneReport,
+      confirmPhoneReport,
+      dismissPhoneReport,
+      publishShiftHandover,
+      acceptShiftHandover,
       resetPlatformDemo,
     }),
     [
-      state,
+      exposedState,
+      exposedNotifications,
+      notificationsSyncStatus,
+      refreshLiveNotifications,
       cloudConfigured,
       dataMode,
       simulateOutage,
@@ -2561,6 +2165,13 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       rerouteDeliveryToShelter,
       reportPlatformIssue,
       resolvePlatformIssue,
+      problemsRequiringAttention,
+      shiftCarryForwardSummary,
+      recordUnverifiedPhoneReport,
+      confirmPhoneReport,
+      dismissPhoneReport,
+      publishShiftHandover,
+      acceptShiftHandover,
       resetPlatformDemo,
     ],
   )

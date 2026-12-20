@@ -1,5 +1,5 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb'
-import { DynamoDBDocumentClient, GetCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import type { Schema } from './resource'
 import { evaluateDestinationSchedule, slotIdFromLabel, slotKey } from '@raahat/workflow'
 import {
@@ -44,11 +44,13 @@ import {
   EXPIRY_QUEUE_GSI_PK,
   expiryPk,
   orgBatchGsiPk,
+  phoneReportPk,
   slotDestGsiPk,
   slotPk,
   toSafeContribution,
   userContributionGsiPk,
   validateAndBuildBatchDelivery,
+  validateAndBuildBatchRecovery,
   validateAndBuildBatchReroute,
   validateAndBuildContribution,
   validateAndBuildContributionExpiry,
@@ -56,11 +58,13 @@ import {
   validateAndBuildDisputeResolution,
   validateAndBuildGeneralStockAssign,
   validateAndBuildIntake,
+  validateAndBuildPhoneReport,
   type ExpiryQueueEntry,
   type SafeLiveContribution,
   type StoredAppointmentSlot,
   type StoredContribution,
   type StoredInventoryBatch,
+  type StoredPhoneReport,
   type UserContributionPointer,
 } from '../../src/contributions.ts'
 import {
@@ -78,6 +82,24 @@ import {
   type AllocationApprovalLeg,
 } from '../../src/matching.ts'
 import { emitStructuredOperationLog } from '../../src/observability.ts'
+import {
+  buildBatchDeliveryNotifications,
+  buildBatchReturnPendingNotifications,
+  buildContributionSubmittedNotifications,
+  buildContributionUpdatedNotifications,
+  buildDeterministicNotificationRecord,
+  buildExternalExcessNotification,
+  buildIntakeRecordedNotifications,
+  buildOverdueContributionNotification,
+  buildOverdueSweepSummaryNotification,
+  notificationUserGsiPk,
+  resolveNotificationRecipientKeys,
+  toSafePrivateNotification,
+  validateMarkNotificationRead,
+  type PrivateNotificationKind,
+  type SafePrivateNotification,
+  type StoredPrivateNotification,
+} from '../../src/notifications.ts'
 
 type Receipt = {
   fingerprint: string
@@ -123,6 +145,11 @@ type CommitExplainableAllocationHandler = Schema['commitExplainableAllocation'][
 type PreviewMidRouteReplanHandler = Schema['previewMidRouteReplan']['functionHandler']
 type CommitMidRouteReplanHandler = Schema['commitMidRouteReplan']['functionHandler']
 type GetOpsReliabilitySummaryHandler = Schema['getOpsReliabilitySummary']['functionHandler']
+type ListMyNotificationsHandler = Schema['listMyNotifications']['functionHandler']
+type MarkNotificationReadHandler = Schema['markNotificationRead']['functionHandler']
+type MarkAllNotificationsReadHandler = Schema['markAllNotificationsRead']['functionHandler']
+type PublishPrivateNotificationHandler = Schema['publishPrivateNotification']['functionHandler']
+type ReportOperationalRecoveryHandler = Schema['reportOperationalRecovery']['functionHandler']
 type ExportHandler = Schema['exportShift']['functionHandler']
 type RestoreHandler = Schema['restoreShift']['functionHandler']
 type CommandHandler = Schema['runCommand']['functionHandler']
@@ -163,6 +190,11 @@ type CommitExplainableAllocationEvent = Parameters<CommitExplainableAllocationHa
 type PreviewMidRouteReplanEvent = Parameters<PreviewMidRouteReplanHandler>[0]
 type CommitMidRouteReplanEvent = Parameters<CommitMidRouteReplanHandler>[0]
 type GetOpsReliabilitySummaryEvent = Parameters<GetOpsReliabilitySummaryHandler>[0]
+type ListMyNotificationsEvent = Parameters<ListMyNotificationsHandler>[0]
+type MarkNotificationReadEvent = Parameters<MarkNotificationReadHandler>[0]
+type MarkAllNotificationsReadEvent = Parameters<MarkAllNotificationsReadHandler>[0]
+type PublishPrivateNotificationEvent = Parameters<PublishPrivateNotificationHandler>[0]
+type ReportOperationalRecoveryEvent = Parameters<ReportOperationalRecoveryHandler>[0]
 type ExportEvent = Parameters<ExportHandler>[0]
 type RestoreEvent = Parameters<RestoreHandler>[0]
 type CommandEvent = Parameters<CommandHandler>[0]
@@ -191,6 +223,20 @@ function identityOf(value: unknown): Identity | null {
 async function read<T>(pk: string): Promise<T | undefined> {
   const result = await db.send(new GetCommand({ TableName: table, Key: { pk }, ConsistentRead: true }))
   return result.Item as T | undefined
+}
+
+async function persistPrivateNotifications(items: StoredPrivateNotification[]): Promise<void> {
+  for (const item of items) {
+    try {
+      await db.send(new PutCommand({
+        TableName: table,
+        Item: item,
+        ConditionExpression: 'attribute_not_exists(pk)',
+      }))
+    } catch {
+      // Idempotent deduplication: duplicate eventId/recipientSub is safely skipped.
+    }
+  }
 }
 
 async function readLedger(orgId?: string | null, shiftId?: string | null) {
@@ -250,6 +296,18 @@ export const listApprovedRequirements = (async (event: ListRequirementsEvent) =>
   const limit = typeof rawLimit === 'number' && Number.isSafeInteger(rawLimit) && rawLimit > 0
     ? Math.min(100, rawLimit)
     : 50
+  const rawToken = event.arguments?.nextToken
+  let exclusiveStartKey: Record<string, unknown> | undefined
+  if (typeof rawToken === 'string' && rawToken.trim()) {
+    try {
+      const decoded = JSON.parse(Buffer.from(rawToken, 'base64url').toString('utf8')) as unknown
+      if (decoded && typeof decoded === 'object' && !Array.isArray(decoded)) {
+        exclusiveStartKey = decoded as Record<string, unknown>
+      }
+    } catch {
+      exclusiveStartKey = undefined
+    }
+  }
   try {
     const queryResult = await db.send(new QueryCommand({
       TableName: table,
@@ -258,11 +316,13 @@ export const listApprovedRequirements = (async (event: ListRequirementsEvent) =>
       ExpressionAttributeValues: { ':pk': APPROVED_REQ_GSI_PK },
       ScanIndexForward: true,
       Limit: limit,
+      ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
     }))
+    const nowIso = new Date().toISOString()
     const rawItems = (queryResult.Items ?? []) as Partial<StoredApprovedRequirement>[]
     const items: SafePublicRequirement[] = []
     for (const raw of rawItems) {
-      const safe = toSafePublicRequirement(raw)
+      const safe = toSafePublicRequirement(raw, nowIso)
       if (!safe) continue
       if (categoryFilter && categoryFilter !== 'All' && safe.category !== categoryFilter) continue
       items.push(safe)
@@ -273,11 +333,15 @@ export const listApprovedRequirements = (async (event: ListRequirementsEvent) =>
       originQuery: event.arguments?.originQuery,
       radiusKm: event.arguments?.radiusKm,
     })
+    const nextToken = queryResult.LastEvaluatedKey
+      ? Buffer.from(JSON.stringify(queryResult.LastEvaluatedKey), 'utf8').toString('base64url')
+      : null
     return {
       ok: true,
       code: 'OK',
       message: '',
       itemsJson: JSON.stringify(geoFiltered),
+      nextToken,
     }
   } catch (error) {
     console.error(JSON.stringify({
@@ -855,6 +919,9 @@ export const submitLiveContribution = (async (event: SubmitContributionEvent) =>
         },
       ],
     }))
+    await persistPrivateNotifications(
+      buildContributionSubmittedNotifications(built.contribution, req, nowIso),
+    )
     return {
       ok: true,
       code: 'OK',
@@ -1042,6 +1109,9 @@ export const recordContributionIntake = (async (event: RecordIntakeEvent) => {
         },
       ],
     }))
+    await persistPrivateNotifications(
+      buildIntakeRecordedNotifications(built.updatedContribution, built.updatedReq, built.createdBatch, nowIso),
+    )
     return {
       ok: true,
       code: 'OK',
@@ -1207,6 +1277,15 @@ export const deliverAllocatedBatch = (async (event: DeliverBatchEvent) => {
         },
       ],
     }))
+    await persistPrivateNotifications(
+      buildBatchDeliveryNotifications(
+        built.updatedBatch,
+        built.updatedReq,
+        built.updatedContribution ?? cmt,
+        event.arguments.action === 'confirm_delivery' ? 'confirm_delivery' : 'start_transit',
+        nowIso,
+      ),
+    )
     return {
       ok: true,
       code: 'OK',
@@ -1396,6 +1475,16 @@ export const updateLiveContribution = (async (event: UpdateContributionEvent) =>
         },
       ],
     }))
+    if (event.arguments.action === 'cancel' || event.arguments.action === 'reschedule') {
+      await persistPrivateNotifications(
+        buildContributionUpdatedNotifications(
+          built.updatedContribution,
+          built.updatedReq ?? req,
+          event.arguments.action,
+          nowIso,
+        ),
+      )
+    }
     return {
       ok: true,
       code: 'OK',
@@ -1797,10 +1886,18 @@ export const recordExternalDonation = (async (event: RecordExternalDonationEvent
         },
       ],
     }))
+    if (built.surplusUnits > 0) {
+      await persistPrivateNotifications([
+        buildExternalExcessNotification(built.updatedReq, safeDonation.sourceLabel, built.surplusUnits, nowIso),
+      ])
+    }
     return {
       ok: true,
       code: 'OK',
-      message: `Recorded ${safeDonation.quantity} off-platform units from ${safeDonation.sourceLabel}.`,
+      message:
+        built.surplusUnits > 0
+          ? `Recorded ${safeDonation.quantity} off-platform units. Reassess ${built.surplusUnits} covered surplus units.`
+          : `Recorded ${safeDonation.quantity} off-platform units from ${safeDonation.sourceLabel}.`,
       donationJson: JSON.stringify(safeDonation),
       requirementJson: JSON.stringify(safeReq),
     }
@@ -2152,6 +2249,24 @@ export const commitVerifiedHandover = (async (event: CommitVerifiedHandoverEvent
         },
       ],
     }))
+    if (
+      event.arguments.targetKind === 'contribution' &&
+      built.updatedContribution
+    ) {
+      await persistPrivateNotifications(
+        buildIntakeRecordedNotifications(built.updatedContribution, built.updatedReq, built.createdBatch, nowIso),
+      )
+    } else if (built.updatedBatch) {
+      await persistPrivateNotifications(
+        buildBatchDeliveryNotifications(
+          built.updatedBatch,
+          built.updatedReq,
+          built.updatedContribution ?? linkedCmt,
+          built.updatedBatch.status === 'in_transit' ? 'start_transit' : 'confirm_delivery',
+          nowIso,
+        ),
+      )
+    }
     return {
       ok: true,
       code: 'OK',
@@ -2342,6 +2457,9 @@ async function expireSingleContributionById(contributionId: string, nowIso: stri
         },
       ],
     }))
+    await persistPrivateNotifications(
+      buildOverdueContributionNotification(built.updatedContribution, built.updatedReq, nowIso),
+    )
     return {
       ok: true as const,
       contribution: toSafeContribution(built.updatedContribution)!,
@@ -2745,6 +2863,10 @@ export async function runExpirySweep(nowIsoOverride?: string) {
       if (outcome.ok) expiredCount += 1
       else skippedCount += 1
     }
+  }
+  const overdueSweepNotice = buildOverdueSweepSummaryNotification('ngo-saanjh', entries, nowIso)
+  if (overdueSweepNotice) {
+    await persistPrivateNotifications([overdueSweepNotice])
   }
   return { ok: true, code: 'OK', expiredCount, skippedCount, ranAt: nowIso }
 }
@@ -3156,6 +3278,357 @@ export const getOpsReliabilitySummary = (async (event: GetOpsReliabilitySummaryE
   }
 }) satisfies GetOpsReliabilitySummaryHandler
 
+export const listMyNotifications = (async (event: ListMyNotificationsEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required to view notifications.', itemsJson: '[]', unreadCount: 0 }
+  }
+  const storedMembership = await read<StoredOrganisationMembership>(orgMembershipKey(caller.sub))
+  const membership = resolveEffectiveMembership(caller, storedMembership)
+  const recipientKeys = resolveNotificationRecipientKeys(caller, membership)
+  const rawLimit = event.arguments?.limit
+  const limit = typeof rawLimit === 'number' && Number.isSafeInteger(rawLimit) && rawLimit > 0 ? Math.min(100, rawLimit) : 40
+  try {
+    const queryResults = await Promise.all(
+      recipientKeys.map(key =>
+        db.send(new QueryCommand({
+          TableName: table,
+          IndexName: 'gsi1',
+          KeyConditionExpression: 'gsi1pk = :pk',
+          ExpressionAttributeValues: { ':pk': notificationUserGsiPk(key) },
+          ScanIndexForward: false,
+          Limit: limit,
+        })),
+      ),
+    )
+    const deduped = new Map<string, SafePrivateNotification>()
+    for (const res of queryResults) {
+      for (const rawItem of res.Items ?? []) {
+        const safe = toSafePrivateNotification(rawItem as Partial<StoredPrivateNotification>)
+        if (safe && !deduped.has(safe.id)) {
+          deduped.set(safe.id, safe)
+        }
+      }
+    }
+    const items = Array.from(deduped.values())
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso))
+      .slice(0, limit)
+    const unreadCount = items.filter(item => !item.read).length
+    return {
+      ok: true,
+      code: 'OK',
+      message: '',
+      itemsJson: JSON.stringify(items),
+      unreadCount,
+    }
+  } catch {
+    return { ok: false, code: 'UNAVAILABLE', message: 'Could not load private notifications.', itemsJson: '[]', unreadCount: 0 }
+  }
+}) satisfies ListMyNotificationsHandler
+
+export const markNotificationRead = (async (event: MarkNotificationReadEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.' }
+  }
+  const notificationId = event.arguments.notificationId.trim()
+  const existing = notificationId ? await read<StoredPrivateNotification>(notificationId) : undefined
+  const storedMembership = await read<StoredOrganisationMembership>(orgMembershipKey(caller.sub))
+  const membership = resolveEffectiveMembership(caller, storedMembership)
+  const nowIso = new Date().toISOString()
+  const validated = validateMarkNotificationRead(caller, membership, existing, nowIso)
+  if (!validated.ok) {
+    return { ok: false, code: validated.code, message: validated.message }
+  }
+  try {
+    if (!existing?.read) {
+      await db.send(new PutCommand({
+        TableName: table,
+        Item: validated.updated,
+        ConditionExpression: '#version = :expectedVersion',
+        ExpressionAttributeNames: { '#version': 'version' },
+        ExpressionAttributeValues: { ':expectedVersion': existing!.version },
+      }))
+    }
+    const safe = toSafePrivateNotification(validated.updated)!
+    return {
+      ok: true,
+      code: 'OK',
+      message: 'Notification marked read.',
+      ...safe,
+    }
+  } catch {
+    return { ok: false, code: 'CONFLICT', message: 'Notification updated concurrently. Refresh and retry.' }
+  }
+}) satisfies MarkNotificationReadHandler
+
+export const markAllNotificationsRead = (async (event: MarkAllNotificationsReadEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.', updatedCount: 0 }
+  }
+  const storedMembership = await read<StoredOrganisationMembership>(orgMembershipKey(caller.sub))
+  const membership = resolveEffectiveMembership(caller, storedMembership)
+  const recipientKeys = resolveNotificationRecipientKeys(caller, membership)
+  const nowIso = new Date().toISOString()
+  try {
+    let updatedCount = 0
+    for (const key of recipientKeys) {
+      const res = await db.send(new QueryCommand({
+        TableName: table,
+        IndexName: 'gsi1',
+        KeyConditionExpression: 'gsi1pk = :pk',
+        ExpressionAttributeValues: { ':pk': notificationUserGsiPk(key) },
+        ScanIndexForward: false,
+        Limit: 50,
+      }))
+      for (const item of (res.Items ?? []) as StoredPrivateNotification[]) {
+        if (item.read) continue
+        const validated = validateMarkNotificationRead(caller, membership, item, nowIso)
+        if (!validated.ok) continue
+        try {
+          await db.send(new PutCommand({
+            TableName: table,
+            Item: validated.updated,
+            ConditionExpression: '#version = :expectedVersion',
+            ExpressionAttributeNames: { '#version': 'version' },
+            ExpressionAttributeValues: { ':expectedVersion': item.version },
+          }))
+          updatedCount += 1
+        } catch {
+          // Ignore concurrent read toggle.
+        }
+      }
+    }
+    return { ok: true, code: 'OK', message: 'All notifications marked read.', updatedCount }
+  } catch {
+    return { ok: false, code: 'UNAVAILABLE', message: 'Could not update notifications.', updatedCount: 0 }
+  }
+}) satisfies MarkAllNotificationsReadHandler
+
+export const publishPrivateNotification = (async (event: PublishPrivateNotificationEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.' }
+  }
+  const storedMembership = await read<StoredOrganisationMembership>(orgMembershipKey(caller.sub))
+  const membership = resolveEffectiveMembership(caller, storedMembership)
+  const allowedKeys = resolveNotificationRecipientKeys(caller, membership)
+  if (!allowedKeys.includes(event.arguments.recipientSub.trim())) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Cannot publish notifications for another account.' }
+  }
+  const nowIso = new Date().toISOString()
+  const record = buildDeterministicNotificationRecord({
+    recipientSub: event.arguments.recipientSub,
+    eventId: event.arguments.eventId,
+    kind: event.arguments.kind as PrivateNotificationKind,
+    referenceNumber: event.arguments.referenceNumber,
+    title: event.arguments.title,
+    body: event.arguments.body,
+    createdAtIso: nowIso,
+    destinationPath: event.arguments.destinationPath,
+  })
+  await persistPrivateNotifications([record])
+  const safe = toSafePrivateNotification(record)!
+  return { ok: true, code: 'OK', message: 'Notification stored.', ...safe }
+}) satisfies PublishPrivateNotificationHandler
+
+export const reportOperationalRecovery = (async (event: ReportOperationalRecoveryEvent) => {
+  const caller = identityOf(event.identity)
+  if (!caller) {
+    return { ok: false, code: 'FORBIDDEN', message: 'Sign in required.', batchJson: null, requirementJson: null, recoveryPlanJson: null, reportJson: null }
+  }
+  const storedMembership = await read<StoredOrganisationMembership>(orgMembershipKey(caller.sub))
+  const membership = resolveEffectiveMembership(caller, storedMembership)
+  const nowIso = new Date().toISOString()
+  const action = event.arguments.action.trim()
+
+  if (action === 'record_phone_report' || action === 'confirm_phone_report' || action === 'dismiss_phone_report') {
+    const existing = event.arguments.reportId ? await read<StoredPhoneReport>(phoneReportPk(event.arguments.reportId.trim())) : undefined
+    const built = validateAndBuildPhoneReport(
+      caller,
+      membership,
+      {
+        operationId: event.arguments.operationId,
+        action,
+        reportId: event.arguments.reportId,
+        expectedVersion: event.arguments.expectedVersion,
+        orgId: event.arguments.orgId,
+        targetName: event.arguments.targetName,
+        referenceId: event.arguments.referenceId,
+        summary: event.arguments.reason,
+      },
+      existing,
+      nowIso,
+    )
+    if (!built.ok) {
+      return { ok: false, code: built.code, message: built.message, batchJson: null, requirementJson: null, recoveryPlanJson: null, reportJson: null }
+    }
+    try {
+      await db.send(new PutCommand({
+        TableName: table,
+        Item: built.report,
+        ...(existing
+          ? {
+              ConditionExpression: '#version = :expectedVersion',
+              ExpressionAttributeNames: { '#version': 'version' },
+              ExpressionAttributeValues: { ':expectedVersion': existing.version },
+            }
+          : { ConditionExpression: 'attribute_not_exists(pk)' }),
+      }))
+      return {
+        ok: true,
+        code: 'OK',
+        message:
+          built.report.status === 'unverified_phone_report'
+            ? 'Unverified phone report logged without changing stock or requirement counts.'
+            : `Phone report marked ${built.report.status}.`,
+        batchJson: null,
+        requirementJson: null,
+        recoveryPlanJson: null,
+        reportJson: JSON.stringify(built.report),
+      }
+    } catch {
+      return { ok: false, code: 'CONFLICT', message: 'Phone report updated concurrently. Refresh and retry.', batchJson: null, requirementJson: null, recoveryPlanJson: null, reportJson: null }
+    }
+  }
+
+  const batchId = event.arguments.batchId?.trim() || ''
+  const batch = batchId ? await read<StoredInventoryBatch>(batchPk(batchId)) : undefined
+  const req = batch ? await read<StoredApprovedRequirement>(`REQ#${batch.requirementId}`) : undefined
+  const cmt = batch?.contributionId ? await read<StoredContribution>(contributionPk(batch.contributionId)) : undefined
+
+  const candidatesRes = await db.send(new QueryCommand({
+    TableName: table,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :pk',
+    ExpressionAttributeValues: { ':pk': APPROVED_REQ_GSI_PK },
+    ScanIndexForward: true,
+    Limit: 60,
+  }))
+  const candidates = (candidatesRes.Items ?? []) as StoredApprovedRequirement[]
+
+  const built = validateAndBuildBatchRecovery(
+    caller,
+    membership,
+    {
+      operationId: event.arguments.operationId,
+      action,
+      batchId,
+      expectedVersion: event.arguments.expectedVersion ?? 0,
+      reason: event.arguments.reason,
+      usableQuantity: event.arguments.usableQuantity,
+      damagedQuantity: event.arguments.damagedQuantity,
+      reopensAtIso: event.arguments.reopensAtIso,
+      departureCutoffIso: event.arguments.departureCutoffIso,
+    },
+    batch,
+    req,
+    cmt,
+    candidates,
+    nowIso,
+  )
+  if (!built.ok) {
+    return { ok: false, code: built.code, message: built.message, batchJson: null, requirementJson: null, recoveryPlanJson: null, reportJson: null }
+  }
+
+  const receiptKey = `OP#RCV#${caller.sub}#${event.arguments.operationId}`
+  const existingReceipt = await read<{
+    batch?: StoredInventoryBatch | null
+    requirement?: SafePublicRequirement | null
+    recoveryPlan?: unknown
+  }>(receiptKey)
+  if (existingReceipt) {
+    return {
+      ok: true,
+      code: 'OK',
+      message: 'Recovery action already recorded.',
+      batchJson: existingReceipt.batch ? JSON.stringify(existingReceipt.batch) : null,
+      requirementJson: existingReceipt.requirement ? JSON.stringify(existingReceipt.requirement) : null,
+      recoveryPlanJson: existingReceipt.recoveryPlan ? JSON.stringify(existingReceipt.recoveryPlan) : null,
+      reportJson: null,
+    }
+  }
+
+  const safeReq = built.updatedReq ? toSafePublicRequirement(built.updatedReq) : toSafePublicRequirement(req!)
+  const expiresAt = Math.floor(Date.now() / 1000) + RECEIPT_TTL_SECONDS
+  try {
+    await db.send(new TransactWriteCommand({
+      TransactItems: [
+        {
+          Put: {
+            TableName: table,
+            Item: built.updatedBatch,
+            ConditionExpression: '#version = :expectedBatch',
+            ExpressionAttributeNames: { '#version': 'version' },
+            ExpressionAttributeValues: { ':expectedBatch': batch!.version },
+          },
+        },
+        ...(built.updatedReq
+          ? [{
+              Put: {
+                TableName: table,
+                Item: built.updatedReq,
+                ConditionExpression: '#version = :expectedReq',
+                ExpressionAttributeNames: { '#version': 'version' },
+                ExpressionAttributeValues: { ':expectedReq': req!.version },
+              },
+            }]
+          : []),
+        ...(built.updatedContribution
+          ? [{
+              Put: {
+                TableName: table,
+                Item: built.updatedContribution,
+                ConditionExpression: '#version = :expectedCmt',
+                ExpressionAttributeNames: { '#version': 'version' },
+                ExpressionAttributeValues: { ':expectedCmt': cmt!.version },
+              },
+            }]
+          : []),
+        {
+          Put: {
+            TableName: table,
+            Item: {
+              pk: receiptKey,
+              fingerprint: built.fingerprint,
+              batch: built.updatedBatch,
+              requirement: safeReq,
+              recoveryPlan: built.recoveryPlan,
+              expiresAt,
+            },
+            ConditionExpression: 'attribute_not_exists(pk)',
+          },
+        },
+      ],
+    }))
+
+    if (built.recoveryPlan) {
+      await persistPrivateNotifications(
+        buildBatchReturnPendingNotifications(
+          built.updatedBatch,
+          built.updatedReq ?? req,
+          event.arguments.reason ?? 'Shelter closed or unavailable',
+          built.recoveryPlan.plainSummary,
+          nowIso,
+        ),
+      )
+    }
+
+    return {
+      ok: true,
+      code: 'OK',
+      message: built.recoveryPlan?.plainSummary ?? 'Supervised return verified and recorded.',
+      batchJson: JSON.stringify(built.updatedBatch),
+      requirementJson: safeReq ? JSON.stringify(safeReq) : null,
+      recoveryPlanJson: built.recoveryPlan ? JSON.stringify(built.recoveryPlan) : null,
+      reportJson: null,
+    }
+  } catch {
+    return { ok: false, code: 'CONFLICT', message: 'Recovery update conflicted concurrently. Refresh and retry.', batchJson: null, requirementJson: null, recoveryPlanJson: null, reportJson: null }
+  }
+}) satisfies ReportOperationalRecoveryHandler
+
 async function dispatchByField(fieldName: string | undefined, event: DispatchEvent) {
   switch (fieldName) {
     case 'getPublicDiscovery': return getPublicDiscovery()
@@ -3173,6 +3646,11 @@ async function dispatchByField(fieldName: string | undefined, event: DispatchEve
     case 'previewMidRouteReplan': return previewMidRouteReplan(event as PreviewMidRouteReplanEvent)
     case 'commitMidRouteReplan': return commitMidRouteReplan(event as CommitMidRouteReplanEvent)
     case 'getOpsReliabilitySummary': return getOpsReliabilitySummary(event as GetOpsReliabilitySummaryEvent)
+    case 'listMyNotifications': return listMyNotifications(event as ListMyNotificationsEvent)
+    case 'markNotificationRead': return markNotificationRead(event as MarkNotificationReadEvent)
+    case 'markAllNotificationsRead': return markAllNotificationsRead(event as MarkAllNotificationsReadEvent)
+    case 'publishPrivateNotification': return publishPrivateNotification(event as PublishPrivateNotificationEvent)
+    case 'reportOperationalRecovery': return reportOperationalRecovery(event as ReportOperationalRecoveryEvent)
     case 'getMyMembershipStatus': return getMyMembershipStatus(event as GetMyMembershipEvent)
     case 'submitOrganisationApplication': return submitOrganisationApplication(event as SubmitOrgAppEvent)
     case 'listOrganisationApplications': return listOrganisationApplications(event as ListOrgAppsEvent)

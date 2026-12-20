@@ -1,22 +1,57 @@
-import { useCallback, useEffect, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react'
 import { MotionConfig } from 'motion/react'
 import { AuthProvider } from './lib/auth.tsx'
-import { I18nProvider } from './lib/i18n.tsx'
+import { I18nProvider, useI18n } from './lib/i18n.tsx'
 import { PlatformProvider } from './lib/platform-store.tsx'
 import { RouterProvider, ROUTES, useRouter } from './lib/router.tsx'
 import { PublicLayout } from './components/layout/PublicLayout.tsx'
+import { SkeletonCard } from './components/ui/Skeleton.tsx'
 import type { Theme } from './components/sections/StickyHeader.tsx'
 import { HomePage } from './pages/HomePage.tsx'
-import { ExploreNeedsPage } from './pages/ExploreNeedsPage.tsx'
-import { FindNgosPage } from './pages/FindNgosPage.tsx'
-import { HowItWorksPage } from './pages/HowItWorksPage.tsx'
-import { AuthPage } from './pages/AuthPages.tsx'
-import { DashboardPage } from './pages/DashboardPage.tsx'
-import { DispatchWorkspacePage } from './pages/DispatchWorkspacePage.tsx'
-import { DonatePage } from './pages/DonatePage.tsx'
-import { NgoProfilePage } from './pages/NgoProfilePage.tsx'
-import { ShelterProfilePage } from './pages/ShelterProfilePage.tsx'
-import { NotFoundPage } from './pages/NotFoundPage.tsx'
+
+const ExploreNeedsPage = lazy(() =>
+  import('./pages/ExploreNeedsPage.tsx').then(m => ({ default: m.ExploreNeedsPage })),
+)
+const FindNgosPage = lazy(() =>
+  import('./pages/FindNgosPage.tsx').then(m => ({ default: m.FindNgosPage })),
+)
+const HowItWorksPage = lazy(() =>
+  import('./pages/HowItWorksPage.tsx').then(m => ({ default: m.HowItWorksPage })),
+)
+const AuthPage = lazy(() =>
+  import('./pages/AuthPages.tsx').then(m => ({ default: m.AuthPage })),
+)
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage.tsx').then(m => ({ default: m.DashboardPage })),
+)
+const DispatchWorkspacePage = lazy(() =>
+  import('./pages/DispatchWorkspacePage.tsx').then(m => ({ default: m.DispatchWorkspacePage })),
+)
+const DonatePage = lazy(() =>
+  import('./pages/DonatePage.tsx').then(m => ({ default: m.DonatePage })),
+)
+const NgoProfilePage = lazy(() =>
+  import('./pages/NgoProfilePage.tsx').then(m => ({ default: m.NgoProfilePage })),
+)
+const ShelterProfilePage = lazy(() =>
+  import('./pages/ShelterProfilePage.tsx').then(m => ({ default: m.ShelterProfilePage })),
+)
+const NotFoundPage = lazy(() =>
+  import('./pages/NotFoundPage.tsx').then(m => ({ default: m.NotFoundPage })),
+)
+
+function RouteFallback() {
+  const { t } = useI18n()
+  return (
+    <div className="container-grid py-12" role="status" aria-busy="true" aria-label={t('route.loading')}>
+      <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3">
+        <SkeletonCard />
+        <SkeletonCard />
+        <SkeletonCard />
+      </div>
+    </div>
+  )
+}
 
 function useTheme(): [Theme, () => void] {
   const [theme, setTheme] = useState<Theme>(() => {
@@ -77,7 +112,11 @@ function AppRoutes({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: () =
   }, [pathname])
 
   if (pathname === ROUTES.dispatch) {
-    return <DispatchWorkspacePage theme={theme} onToggleTheme={onToggleTheme} />
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <DispatchWorkspacePage theme={theme} onToggleTheme={onToggleTheme} />
+      </Suspense>
+    )
   }
 
   let page = <NotFoundPage />
@@ -102,7 +141,7 @@ function AppRoutes({ theme, onToggleTheme }: { theme: Theme; onToggleTheme: () =
 
   return (
     <PublicLayout theme={theme} onToggleTheme={onToggleTheme}>
-      {page}
+      <Suspense fallback={<RouteFallback />}>{page}</Suspense>
     </PublicLayout>
   )
 }

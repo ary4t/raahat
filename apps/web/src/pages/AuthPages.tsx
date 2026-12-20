@@ -27,6 +27,7 @@ import {
   type OnboardingProfile,
 } from '../lib/auth.tsx'
 import { Link, ROUTES, sanitizeRedirect, useRouter } from '../lib/router.tsx'
+import { translateAuthErrorCode, useI18nOptional, type AppLanguage } from '../lib/i18n.tsx'
 import { OrganizationOnboardingForm, PendingVerificationCard } from '../components/auth/OrganizationOnboarding.tsx'
 import { Button } from '../components/ui/Button.tsx'
 import { Card, CardBody, CardHeader } from '../components/ui/Card.tsx'
@@ -77,70 +78,18 @@ function describeRedirect(path: string): string {
   return 'Continue to your Dashboard'
 }
 
-function mapCognitoError(error: unknown): { code: string; message: string } {
+function mapCognitoError(error: unknown, lang: AppLanguage = 'en'): { code: string; message: string } {
   const errObj = error as { name?: string; message?: string } | null
   const name = errObj?.name ?? ''
   const raw = errObj?.message ?? 'Authentication could not be completed.'
-
-  if (name === 'UserNotConfirmedException') {
-    return {
-      code: name,
-      message: 'Your email is not verified yet. Enter the verification code sent to your inbox.',
-    }
+  return {
+    code: /SignUp is not permitted/i.test(raw) ? 'SIGNUP_DISABLED' : name || 'AUTH_ERROR',
+    message: translateAuthErrorCode(name, raw, lang),
   }
-  if (name === 'NotAuthorizedException') {
-    return {
-      code: name,
-      message: 'Incorrect email or password. Double-check your details or reset your password below.',
-    }
-  }
-  if (name === 'UserNotFoundException') {
-    return {
-      code: name,
-      message: 'No account found with that email. Use Create account to register first.',
-    }
-  }
-  if (name === 'UsernameExistsException') {
-    return {
-      code: name,
-      message: 'An account already exists with this email. Sign in below instead.',
-    }
-  }
-  if (name === 'InvalidPasswordException') {
-    return {
-      code: name,
-      message: 'Password must be at least 8 characters and include uppercase, lowercase, a number, and a symbol.',
-    }
-  }
-  if (name === 'CodeMismatchException') {
-    return {
-      code: name,
-      message: 'That verification code does not match. Check the latest email or request a new code.',
-    }
-  }
-  if (name === 'ExpiredCodeException') {
-    return {
-      code: name,
-      message: 'That verification code has expired. Request a fresh code below.',
-    }
-  }
-  if (name === 'LimitExceededException') {
-    return {
-      code: name,
-      message: 'Too many attempts. Wait a minute before requesting another verification code.',
-    }
-  }
-  if (/SignUp is not permitted/i.test(raw)) {
-    return {
-      code: 'SIGNUP_DISABLED',
-      message:
-        'Self-registration is currently restricted by the deployed account directory. Sign in with an approved account or try again later.',
-    }
-  }
-  return { code: name || 'AUTH_ERROR', message: raw }
 }
 
 export function AuthPage({ mode }: AuthPageProps) {
+  const { lang } = useI18nOptional()
   const {
     cloudMode,
     status,
@@ -346,7 +295,7 @@ export function AuthPage({ mode }: AuthPageProps) {
         setAuthError(`Additional sign-in verification required: ${res.nextStep.signInStep}`)
       }
     } catch (error) {
-      const mapped = mapCognitoError(error)
+      const mapped = mapCognitoError(error, lang)
       setAuthError(mapped.message)
       if (mapped.code === 'UserNotConfirmedException') {
         setCognitoStep('verify_email')
@@ -383,7 +332,7 @@ export function AuthPage({ mode }: AuthPageProps) {
         setAuthInfo(`Verification code sent to ${email.trim()}. Enter it below to verify your email.`)
       }
     } catch (error) {
-      setAuthError(mapCognitoError(error).message)
+      setAuthError(mapCognitoError(error, lang).message)
     } finally {
       setAuthBusy(false)
     }
@@ -413,7 +362,7 @@ export function AuthPage({ mode }: AuthPageProps) {
       setCognitoStep('signin')
       setAuthInfo('Email verified. Sign in with your password to continue.')
     } catch (error) {
-      setAuthError(mapCognitoError(error).message)
+      setAuthError(mapCognitoError(error, lang).message)
     } finally {
       setAuthBusy(false)
     }
@@ -431,7 +380,7 @@ export function AuthPage({ mode }: AuthPageProps) {
       await resendSignUpCode({ username: email.trim() })
       setAuthInfo(`A fresh verification code was sent to ${email.trim()}.`)
     } catch (error) {
-      setAuthError(mapCognitoError(error).message)
+      setAuthError(mapCognitoError(error, lang).message)
     } finally {
       setAuthBusy(false)
     }
@@ -451,7 +400,7 @@ export function AuthPage({ mode }: AuthPageProps) {
       setCognitoStep('forgot_confirm')
       setAuthInfo(`Password reset code sent to ${email.trim()}.`)
     } catch (error) {
-      setAuthError(mapCognitoError(error).message)
+      setAuthError(mapCognitoError(error, lang).message)
     } finally {
       setAuthBusy(false)
     }
@@ -478,7 +427,7 @@ export function AuthPage({ mode }: AuthPageProps) {
       setCognitoStep('signin')
       setAuthInfo('Password updated. Sign in with your new password.')
     } catch (error) {
-      setAuthError(mapCognitoError(error).message)
+      setAuthError(mapCognitoError(error, lang).message)
     } finally {
       setAuthBusy(false)
     }

@@ -4,12 +4,14 @@ export const SNAPSHOT_CACHE_KEY = 'raahat-last-snapshot-v1'
 export const PENDING_CMD_KEY = 'raahat-pending-command-v1'
 export const CACHED_PUBLIC_NEEDS_KEY = 'raahat-cached-public-needs-v1'
 export const PENDING_PLATFORM_OPS_KEY = 'raahat-pending-platform-ops-v1'
+export const PRIVATE_NOTIFICATIONS_KEY = 'raahat-private-notifications-v1'
 export const ACTIVE_RUN_ID = 'RUN#BR-001'
 
 const WORKSPACE_STORAGE_PREFIXES = [
   'raahat-last-snapshot',
   'raahat-pending-command',
   'raahat-pending-platform-ops',
+  'raahat-private-notifications',
   'raahat-draft',
   'raahat-onboarding-profile',
   'raahat-donation-draft',
@@ -298,4 +300,76 @@ export function loadDatedPublicNeedsCache<T>(storage?: StorageLike): DatedPublic
     return null
   }
   return null
+}
+
+export interface StoredNotificationEnvelope {
+  id: string
+  eventId?: string
+  recipientSub?: string
+  createdAtIso?: string
+  read: boolean
+  readAtIso?: string
+}
+
+export function mergeDeduplicatedNotifications<T extends StoredNotificationEnvelope>(
+  existing: T[],
+  incoming: T[],
+  maxItems = 60,
+): T[] {
+  const byKey = new Map<string, T>()
+  const addItem = (item: T) => {
+    const key = item.eventId ? `${item.recipientSub ?? ''}:${item.eventId}` : item.id
+    const prev = byKey.get(key)
+    if (!prev) {
+      byKey.set(key, item)
+      return
+    }
+    byKey.set(key, {
+      ...prev,
+      ...item,
+      read: prev.read || item.read,
+      readAtIso: item.readAtIso ?? prev.readAtIso,
+    })
+  }
+  for (const item of existing) addItem(item)
+  for (const item of incoming) addItem(item)
+  return Array.from(byKey.values())
+    .sort((a, b) => (b.createdAtIso ?? '').localeCompare(a.createdAtIso ?? ''))
+    .slice(0, maxItems)
+}
+
+export function loadPrivateNotificationsCache<T extends StoredNotificationEnvelope>(
+  userId: string | null | undefined,
+  storage?: StorageLike,
+): T[] {
+  if (!userId) return []
+  const store = defaultStorage(storage)
+  if (!store) return []
+  try {
+    const raw = store.getItem(`${PRIVATE_NOTIFICATIONS_KEY}:${userId}`)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as { userId?: string; items?: unknown } | null
+    if (parsed?.userId !== userId || !Array.isArray(parsed.items)) return []
+    return parsed.items as T[]
+  } catch {
+    return []
+  }
+}
+
+export function savePrivateNotificationsCache<T extends StoredNotificationEnvelope>(
+  userId: string | null | undefined,
+  items: T[],
+  storage?: StorageLike,
+): void {
+  if (!userId) return
+  const store = defaultStorage(storage)
+  if (!store) return
+  try {
+    store.setItem(
+      `${PRIVATE_NOTIFICATIONS_KEY}:${userId}`,
+      JSON.stringify({ userId, items: items.slice(0, 60) }),
+    )
+  } catch {
+    // Ignore storage errors.
+  }
 }

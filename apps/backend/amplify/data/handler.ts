@@ -204,7 +204,9 @@ type InspectCodeEvent = Parameters<InspectCodeHandler>[0]
 type PledgeStatusEvent = Parameters<PledgeStatusHandler>[0]
 
 const table = process.env.RUN_TABLE!
-const db = DynamoDBDocumentClient.from(new DynamoDBClient({}))
+const db = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
+  marshallOptions: { removeUndefinedValues: true },
+})
 const RECEIPT_TTL_SECONDS = 30 * 24 * 60 * 60
 
 function resolveScope(orgId?: string | null, shiftId?: string | null) {

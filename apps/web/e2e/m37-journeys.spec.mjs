@@ -145,4 +145,175 @@ test.describe('M37 independent multi-context browser verification', () => {
 
     await ctx.close()
   })
+
+  test('M22 compares Hamirpur vs Delhi origins, rejects unknown distance fabrication, and protects shelter coordinates', async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const page = await ctx.newPage()
+
+    await page.goto('/explore')
+    await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
+
+    // Wait for directory banner; if live AWS is unavailable or currently has 0 approved needs synced, switch explicitly to practice data to verify UI geo discovery
+    await expect(page.getByText(/Live shelter needs|Live shelter needs unavailable/i).first()).toBeVisible()
+    const practiceBtn = page.getByRole('button', { name: /Practice mode/i })
+    const noAreaMatches = await page.getByText('Area only · address protected').isVisible().catch(() => false)
+    if (!noAreaMatches && (await practiceBtn.isVisible().catch(() => false))) {
+      await practiceBtn.click()
+    }
+
+    // Protected shelter must clearly disclose protected area status instead of fake distance
+    await expect(page.getByText('Area only · address protected').first()).toBeVisible()
+
+    // Open Filters and restrict to 25 km
+    await page.getByRole('button', { name: /Filters/i }).click()
+    await page.getByLabel(/Distance \(straight-line\)/i).selectOption('25')
+
+    // Select Hamirpur origin -> Hamirpur shelter visible, Basera Night Shelter (Delhi) filtered out
+    await page.getByRole('button', { name: 'Hamirpur, Himachal Pradesh' }).click()
+    await expect(page.getByText('Shakti Night Shelter Hamirpur').first()).toBeVisible()
+    await expect(page.getByText('Basera Night Shelter')).toHaveCount(0)
+
+    // Switch to Kashmere Gate, Delhi origin -> Basera visible, Hamirpur shelter filtered out
+    await page.getByRole('button', { name: 'Kashmere Gate, Delhi' }).click()
+    await expect(page.getByText('Basera Night Shelter').first()).toBeVisible()
+    await expect(page.getByText('Shakti Night Shelter Hamirpur')).toHaveCount(0)
+
+    // Unknown manual address shows warning instead of inventing distances
+    await page.getByLabel('Distance (straight-line)').selectOption('all')
+    await page.getByLabel('Origin city, neighbourhood, or PIN code').fill('Nonexistent Village 999')
+    await page.getByRole('button', { name: 'Set location' }).click()
+    await expect(page.getByText(/distances stay hidden instead of guessing/i)).toBeVisible()
+
+    await ctx.close()
+  })
+
+  test('M23 comparable cards show 12 of 30 received / 16 promised / 2 open, support shelter grouping, and preserve filters after visiting a shelter profile', async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const page = await ctx.newPage()
+
+    await page.goto('/explore')
+    await expect(page.getByText(/Live shelter needs|Live shelter needs unavailable/i).first()).toBeVisible()
+    const practiceBtn = page.getByRole('button', { name: /Practice mode/i })
+    if (!(await page.getByText('12 of 30 received').isVisible().catch(() => false)) && (await practiceBtn.isVisible().catch(() => false))) {
+      await practiceBtn.click()
+    }
+
+    // Verify canonical 30 / 12 / 16 segmented progress bar copy & physically outstanding explanation
+    await expect(page.getByText('12 of 30 received').first()).toBeVisible()
+    await expect(page.getByText('16 promised').first()).toBeVisible()
+    await expect(page.getByText('2 open for donation').first()).toBeVisible()
+    await expect(page.getByText('40% arrived · 18 physically outstanding').first()).toBeVisible()
+
+    // Unapproved pending shelter (Nirmal Winter Camp) must be excluded from approved Explore Needs
+    await expect(page.getByText('Nirmal Winter Camp')).toHaveCount(0)
+
+    // Filter by Blankets and switch to Grouped by shelter mode
+    await page.getByRole('button', { name: /^Blankets/i }).click()
+    await page.getByRole('button', { name: 'Grouped by shelter' }).click()
+    await expect(page.getByText(/Basera Night Shelter/i).first()).toBeVisible()
+
+    // Visit shelter profile and come back -> filters & grouped view must still be preserved
+    await page.getByRole('link', { name: 'Open shelter profile' }).first().click()
+    await page.waitForURL(/\/shelters\//)
+    await page.getByRole('link', { name: 'Back to Explore Needs' }).click()
+    await page.waitForURL(/\/explore/)
+    await expect(page.getByRole('button', { name: 'Grouped by shelter' })).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.getByRole('button', { name: /^Blankets/i })).toHaveAttribute('aria-pressed', 'true')
+
+    await ctx.close()
+  })
+
+  test('M24 shelter & NGO profiles verify used-item rules, receiving party, destination carry-over, plus closed, full, and protected cases', async ({ browser }) => {
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const page = await ctx.newPage()
+
+    // 1. Open verified shelter (Basera): switch to practice data if live backend currently has 0 active items
+    await page.goto('/shelters/shelter-basera')
+    await expect(page.locator('h1').first()).toBeVisible()
+    const practiceBtn = page.getByRole('button', { name: /Practice mode/i })
+    if (!(await page.getByText('Heavy woollen blankets').isVisible().catch(() => false)) && (await practiceBtn.isVisible().catch(() => false))) {
+      await practiceBtn.click()
+    }
+    await expect(page.getByText(/Used items qualify if clean/i).first()).toBeVisible()
+    await expect(page.getByText(/Basera Night Shelter intake desk/i).first()).toBeVisible()
+    await expect(page.getByText(/8:00 AM – 8:30 PM/i).first()).toBeVisible()
+    await page.getByRole('button', { name: 'I can help' }).first().click()
+    await page.getByRole('link', { name: 'Donate supplies' }).click()
+    await page.waitForURL(/\/donate\?/)
+    expect(page.url()).toContain('shelter=shelter-basera')
+    expect(page.url()).toContain('need=need-basera-blankets')
+
+    // 2. Protected shelter address (Umeed)
+    await page.goto('/shelters/shelter-umeed')
+    await expect(page.getByText('Protected shelter address')).toBeVisible()
+    await expect(page.getByText('Protected address').first()).toBeVisible()
+
+    // 3. Closed shelter (Nirmal)
+    await page.goto('/shelters/shelter-nirmal')
+    await expect(page.getByText('Shelter currently closed for direct drop-offs')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Direct drop-offs closed' })).toBeDisabled()
+
+    // 4. Full collection centre (Karol Bagh Overflow)
+    await page.goto('/ngos/ngo-karol-full')
+    await expect(page.getByText('Collection centre currently at full capacity')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Centre full — intake paused' })).toBeDisabled()
+
+    await ctx.close()
+  })
+
+  test('M35 verifies responsive accessibility across 320-1440px, keyboard navigation, and bilingual EN/HI discovery & donation flow', async ({ browser }) => {
+    const viewports = [
+      { width: 320, height: 640 },
+      { width: 360, height: 740 },
+      { width: 390, height: 844 },
+      { width: 768, height: 1024 },
+      { width: 1024, height: 768 },
+      { width: 1440, height: 900 },
+    ]
+    const ctx = await browser.newContext()
+    const page = await ctx.newPage()
+
+    for (const vp of viewports) {
+      await page.setViewportSize(vp)
+      for (const route of ['/', '/explore', '/ngos', '/how-it-works']) {
+        await page.goto(route)
+        await expect(page.locator('h1').first()).toBeVisible()
+        const overflow = await page.evaluate(() => ({
+          scrollW: document.documentElement.scrollWidth,
+          clientW: document.documentElement.clientWidth,
+        }))
+        expect(overflow.scrollW, `${route} at ${vp.width}px horizontal overflow`).toBeLessThanOrEqual(overflow.clientW + 1)
+      }
+    }
+
+    // Keyboard Skip-to-main-content check on desktop
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.goto('/')
+    await page.keyboard.press('Tab')
+    const focusedText = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? '')
+    expect(focusedText).toMatch(/Skip to main content/i)
+
+    // Bilingual walk-through: switch to Hindi, verify nav + hero + Explore Blankets + Donate receipt
+    await page.getByRole('button', { name: 'Switch language to Hindi' }).click()
+    await expect(page.locator('html')).toHaveAttribute('lang', 'hi')
+    await expect(page.getByText('आपकी मदद की ज़रूरत है।')).toBeVisible()
+    await page.getByRole('button', { name: 'ज़रूरतें खोजें' }).click()
+    await page.waitForURL(/\/explore/)
+    await expect(page.getByText('मेरे पास देने के लिए सामान है। किसे ज़रूरत है?')).toBeVisible()
+
+    // Switch practice mode if live empty so Hindi NeedCard & Donate receipt render cleanly
+    const practiceBtn = page.getByRole('button', { name: /Practice mode/i })
+    if (!(await page.getByText('Heavy woollen blankets').isVisible().catch(() => false)) && (await practiceBtn.isVisible().catch(() => false))) {
+      await practiceBtn.click()
+    }
+    await expect(page.getByRole('link', { name: /मैं मदद कर सकता हूँ/i }).first()).toBeVisible()
+    await page.getByRole('link', { name: /मैं मदद कर सकता हूँ/i }).first().click()
+    await page.waitForURL(/\/donate/)
+
+    // Switch back to English cleanly and verify lang attribute updates
+    await page.getByRole('button', { name: 'Switch language to English' }).click()
+    await expect(page.locator('html')).toHaveAttribute('lang', 'en')
+
+    await ctx.close()
+  })
 })

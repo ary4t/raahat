@@ -13,9 +13,16 @@ import {
   Package,
   Plus,
   QrCode,
+  Route,
   Truck,
   XCircle,
 } from 'lucide-react'
+import {
+  assessClosedShelterRecovery,
+  getVolunteerProblemOption,
+  VOLUNTEER_PROBLEM_OPTIONS,
+  type VolunteerProblemChoice,
+} from '@raahat/workflow'
 import { useAuth } from '../../lib/auth.tsx'
 import {
   remainingOpenForRequirement,
@@ -32,7 +39,7 @@ import { IssueReportForm } from '../ui/IssueReportForm.tsx'
 import { StatusBadge } from '../ui/StatusBadge.tsx'
 import { DashboardShell, type DashboardNavItem } from './DashboardShell.tsx'
 
-type VolunteerTab = 'overview' | 'donations' | 'opportunities' | 'history'
+type VolunteerTab = 'overview' | 'donations' | 'my_deliveries' | 'opportunities' | 'history'
 
 function DonationTimeline({ commitment }: { commitment: PlatformCommitment }) {
   if (commitment.status === 'cancelled' || commitment.status === 'expired') {
@@ -45,7 +52,10 @@ function DonationTimeline({ commitment }: { commitment: PlatformCommitment }) {
     )
   }
 
-  const ngoAccepted = commitment.status === 'received_by_ngo' || commitment.status === 'in_transit' || commitment.status === 'received'
+  const ngoAccepted =
+    commitment.status === 'received_by_ngo' ||
+    commitment.status === 'in_transit' ||
+    commitment.status === 'received'
   const inTransit = commitment.status === 'in_transit' || commitment.status === 'received'
   const received = commitment.status === 'received'
 
@@ -53,19 +63,23 @@ function DonationTimeline({ commitment }: { commitment: PlatformCommitment }) {
     commitment.method === 'ngo'
       ? [
           { label: 'Contribution Confirmed', done: true },
-          { label: 'Dropped Off', done: ngoAccepted },
-          { label: 'Received by NGO', done: ngoAccepted },
-          { label: 'In Transit', done: inTransit },
+          { label: 'Dropped Off at NGO', done: ngoAccepted },
+          { label: 'Accepted by NGO Hub', done: ngoAccepted },
+          { label: 'In Transit to Shelter', done: inTransit },
           { label: 'Received by Shelter', done: received },
         ]
       : [
           { label: 'Contribution Confirmed', done: true },
-          { label: 'Direct Drop-off Scheduled', done: true },
+          { label: 'Direct Shelter Drop-off Scheduled', done: true },
           { label: 'Received by Shelter', done: received },
         ]
 
   return (
-    <ol className="mt-4 grid gap-2 list-none p-0 m-0 sm:grid-cols-5">
+    <ol
+      className={`mt-4 grid gap-2 list-none p-0 m-0 ${
+        commitment.method === 'ngo' ? 'sm:grid-cols-5' : 'sm:grid-cols-3'
+      }`}
+    >
       {steps.map((step, index) => (
         <li
           key={step.label}
@@ -112,10 +126,16 @@ export function VolunteerDashboard() {
   const [actionError, setActionError] = useState('')
   const [noVehicleOnly, setNoVehicleOnly] = useState(false)
   const [reviewingOppId, setReviewingOppId] = useState<string | null>(null)
+  const [trackedIds, setTrackedIds] = useState<Record<string, boolean>>({})
+  const [arrivedAtPickup, setArrivedAtPickup] = useState<Record<string, boolean>>({})
+  const [navigatingShelter, setNavigatingShelter] = useState<Record<string, boolean>>({})
   const [delayOppId, setDelayOppId] = useState<string | null>(null)
   const [delayText, setDelayText] = useState('')
   const [issueOppId, setIssueOppId] = useState<string | null>(null)
   const [issueText, setIssueText] = useState('')
+  const [problemOppId, setProblemOppId] = useState<string | null>(null)
+  const [problemChoice, setProblemChoice] = useState<VolunteerProblemChoice>('delay')
+  const [problemNote, setProblemNote] = useState('')
   const [issuedPasses, setIssuedPasses] = useState<Record<string, IssuedHandoverCredentialDTO>>({})
 
   const handleIssueHandoverPass = async (contributionId: string) => {
@@ -133,9 +153,12 @@ export function VolunteerDashboard() {
 
   const myCommitments = state.commitments.filter(c => c.userId === userId)
   const activeCommitments = myCommitments.filter(c => c.status === 'promised' || c.status === 'received_by_ngo')
+  const verifiedDonationsOnly = myCommitments.filter(c => c.status === 'received')
 
   const myActiveTrips = state.deliveries.filter(
-    d => d.assignedVolunteerId === userId && (d.status === 'accepted' || d.status === 'picked_up'),
+    d =>
+      d.assignedVolunteerId === userId &&
+      (d.status === 'accepted' || d.status === 'picked_up' || d.status === 'return_pending'),
   )
   const openOpportunities = state.deliveries.filter(
     d => d.status === 'pending_assignment' && (!noVehicleOnly || d.noVehicleFriendly),
@@ -148,8 +171,9 @@ export function VolunteerDashboard() {
   const navItems: ReadonlyArray<DashboardNavItem<VolunteerTab>> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'donations', label: 'My Donations', icon: HandHeart, badge: activeCommitments.length },
-    { id: 'opportunities', label: 'Delivery Opportunities', icon: Truck, badge: openOpportunities.length },
-    { id: 'history', label: 'Contribution History', icon: History },
+    { id: 'my_deliveries', label: 'My Deliveries', icon: Route, badge: myActiveTrips.length || undefined },
+    { id: 'opportunities', label: 'Find Deliveries', icon: Truck, badge: openOpportunities.length },
+    { id: 'history', label: 'Verified Impact', icon: History },
   ]
 
   const handleAccept = (oppId: string) => {
@@ -160,6 +184,7 @@ export function VolunteerDashboard() {
       return
     }
     setReviewingOppId(null)
+    setActiveTab('my_deliveries')
   }
 
   const handlePickup = (oppId: string) => {
@@ -192,9 +217,46 @@ export function VolunteerDashboard() {
     setIssueText('')
   }
 
+  const submitGuidedProblem = (trip: PlatformDelivery, event: FormEvent) => {
+    event.preventDefault()
+    setActionError('')
+    if (problemChoice === 'cancel_before_pickup') {
+      const res = cancelVolunteerTrip(trip.id, userId)
+      if (!res.ok) {
+        setActionError(res.message)
+        return
+      }
+      setProblemOppId(null)
+      setProblemNote('')
+      return
+    }
+    if (problemChoice === 'delay') {
+      if (!problemNote.trim()) {
+        setActionError('Add an updated ETA note.')
+        return
+      }
+      reportDeliveryDelay(trip.id, problemNote)
+      setProblemOppId(null)
+      setProblemNote('')
+      return
+    }
+    const prefix =
+      problemChoice === 'closed_shelter'
+        ? 'Shelter closed / unavailable: '
+        : 'Damaged / quantity mismatch: '
+    const detail = `${prefix}${problemNote.trim() || 'Recorded by volunteer at arrival'}`
+    const res = reportDeliveryFailure(trip.id, detail)
+    if (!res.ok) {
+      setActionError(res.message)
+      return
+    }
+    setProblemOppId(null)
+    setProblemNote('')
+  }
+
   return (
     <DashboardShell
-      workspaceLabel="Volunteer Dashboard"
+      workspaceLabel="Volunteer & Donor Dashboard"
       organisationName="Personal Account"
       navItems={navItems}
       activeTab={activeTab}
@@ -202,7 +264,7 @@ export function VolunteerDashboard() {
       greetingTitle={`Welcome back, ${greetingName}`}
       greetingSubtitle="Practice donor pledges and sample delivery trips on this device. Use Live Dispatch Workspace for shared live runs."
       headerActions={
-        <>
+        <div className="grid w-full grid-cols-1 gap-2 sm:w-auto sm:grid-cols-2">
           <Button to={ROUTES.explore} variant="primary" size="md" leftIcon={<Package className="h-4 w-4" />}>
             Donate supplies
           </Button>
@@ -212,9 +274,9 @@ export function VolunteerDashboard() {
             onClick={() => setActiveTab('opportunities')}
             leftIcon={<Truck className="h-4 w-4" />}
           >
-            Find delivery opportunities
+            Help with deliveries
           </Button>
-        </>
+        </div>
       }
     >
       {actionError && (
@@ -223,41 +285,21 @@ export function VolunteerDashboard() {
         </p>
       )}
 
-      {/* OVERVIEW */}
+      {/* OVERVIEW (Upcoming appointments & assigned tasks BEFORE verified impact) */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
-          <div className="grid gap-4 sm:grid-cols-3">
-            <Card variant="tinted" tint="sky">
-              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Active supply commitments</p>
-              <p className="mt-1 font-display text-[28px] font-bold tabular-nums">{activeCommitments.length}</p>
-              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Live status synced with recipients</p>
-            </Card>
-            <Card variant="tinted" tint="amber">
-              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Upcoming deliveries</p>
-              <p className="mt-1 font-display text-[28px] font-bold tabular-nums">{myActiveTrips.length}</p>
-              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Trips you accepted to transport</p>
-            </Card>
-            <Card variant="tinted" tint="mint">
-              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Verified contributions</p>
-              <p className="mt-1 font-display text-[28px] font-bold tabular-nums text-[var(--accent-mint)]">
-                {verifiedImpact.length}
-              </p>
-              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Completed donations &amp; deliveries</p>
-            </Card>
-          </div>
-
           <div className="grid gap-5 lg:grid-cols-2">
             <Card>
               <CardHeader>
-                <h2 className="type-h3 text-[var(--ink-primary)]">My active donations</h2>
+                <h2 className="type-h3 text-[var(--ink-primary)]">Upcoming supply appointments</h2>
                 <Button variant="ghost" size="sm" onClick={() => setActiveTab('donations')}>
-                  View timeline
+                  My Donations
                 </Button>
               </CardHeader>
               <CardBody>
                 {activeCommitments.length === 0 ? (
                   <p className="text-[14px] text-[var(--ink-secondary)]">
-                    No active supply commitments right now. Browse open shelter needs whenever you have items to share.
+                    No active supply appointments right now. You can donate supplies without signing up for delivery runs.
                   </p>
                 ) : (
                   <ul className="divide-y divide-[var(--border-subtle)] list-none p-0 m-0">
@@ -278,9 +320,13 @@ export function VolunteerDashboard() {
 
             <Card>
               <CardHeader>
-                <h2 className="type-h3 text-[var(--ink-primary)]">Upcoming deliveries &amp; open routes</h2>
-                <Button variant="ghost" size="sm" onClick={() => setActiveTab('opportunities')}>
-                  Browse routes
+                <h2 className="type-h3 text-[var(--ink-primary)]">Assigned delivery tasks</h2>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setActiveTab(myActiveTrips.length > 0 ? 'my_deliveries' : 'opportunities')}
+                >
+                  {myActiveTrips.length > 0 ? 'Open My Deliveries' : 'Find Deliveries'}
                 </Button>
               </CardHeader>
               <CardBody>
@@ -299,11 +345,30 @@ export function VolunteerDashboard() {
                   </ul>
                 ) : (
                   <p className="text-[14px] text-[var(--ink-secondary)]">
-                    No delivery trips accepted. Transporting NGO supplies is completely optional—browse open routes if
-                    and when you have time.
+                    No assigned transport runs. Volunteering to drive is optional—browse open routes if and when you have suitable transport.
                   </p>
                 )}
               </CardBody>
+            </Card>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Card variant="tinted" tint="sky">
+              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Active appointments</p>
+              <p className="mt-1 font-display text-[28px] font-bold tabular-nums">{activeCommitments.length}</p>
+              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Direct or NGO drop-offs</p>
+            </Card>
+            <Card variant="tinted" tint="amber">
+              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Assigned delivery trips</p>
+              <p className="mt-1 font-display text-[28px] font-bold tabular-nums">{myActiveTrips.length}</p>
+              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Kept separate from personal donations</p>
+            </Card>
+            <Card variant="tinted" tint="mint">
+              <p className="text-[13px] font-medium text-[var(--ink-secondary)]">Verified completed impact</p>
+              <p className="mt-1 font-display text-[28px] font-bold tabular-nums text-[var(--accent-mint)]">
+                {verifiedImpact.length + verifiedDonationsOnly.length}
+              </p>
+              <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">Confirmed receipts only (excludes pledges)</p>
             </Card>
           </div>
         </div>
@@ -317,7 +382,9 @@ export function VolunteerDashboard() {
               <p className="text-[13px] font-semibold uppercase tracking-wide text-[var(--ink-tertiary)]">
                 My live contributions
               </p>
-              {myLiveContributions.map((item: LiveContributionDTO) => (
+              {myLiveContributions.map((item: LiveContributionDTO) => {
+                const trackOpen = Boolean(trackedIds[item.id])
+                return (
                 <Card key={item.id}>
                   <CardHeader>
                     <div>
@@ -344,17 +411,27 @@ export function VolunteerDashboard() {
                         {item.promisedQuantity} × {item.itemTitle} → {item.shelterName}
                       </h2>
                       <p className="text-[13px] text-[var(--ink-secondary)]">
-                        {item.method === 'direct' ? 'Direct shelter delivery' : `Via ${item.intendedDestinationName}`} ·{' '}
+                        Recipient: {item.method === 'direct' ? item.shelterName : item.intendedDestinationName} ·{' '}
                         {item.slotDate} ({item.slotTime})
                         {item.acceptedQuantity > 0 ? ` · Accepted: ${item.acceptedQuantity}` : ''}
-                        {item.shortfallReleased > 0 ? ` · Shortfall released: ${item.shortfallReleased}` : ''}
                       </p>
                     </div>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setTrackedIds(prev => ({ ...prev, [item.id]: !prev[item.id] }))}
+                    >
+                      {trackOpen ? 'Hide tracking' : 'Track'}
+                    </Button>
                   </CardHeader>
                   <CardBody className="space-y-3">
-                    {item.method === 'ngo' && (
+                    {item.method === 'ngo' ? (
                       <p className="rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-2 text-[12.5px] text-[var(--ink-secondary)]">
-                        Pooled tracking: NGO physical intake creates usable stock earmarked toward {item.shelterName} by quantity without separate item serialization.
+                        NGO route: separates collection-centre acceptance at {item.intendedDestinationName} from final shelter receipt at {item.shelterName}.
+                      </p>
+                    ) : (
+                      <p className="rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-2 text-[12.5px] text-[var(--ink-secondary)]">
+                        Direct delivery route: goes straight to {item.shelterName} (skips NGO hub stages).
                       </p>
                     )}
 
@@ -386,15 +463,17 @@ export function VolunteerDashboard() {
                       </div>
                     )}
 
-                    <ol className="space-y-1.5 list-none p-0 m-0 text-[12.5px] text-[var(--ink-secondary)]">
-                      {item.timeline.map((step, idx) => (
-                        <li key={`${item.id}-tl-${idx}`}>
-                          <strong className="text-[var(--ink-primary)]">{step.label}</strong> · {step.actor}
-                          {step.at ? ` · ${new Date(step.at).toLocaleString()}` : ''}
-                          {step.note ? ` — ${step.note}` : ''}
-                        </li>
-                      ))}
-                    </ol>
+                    {trackOpen && (
+                      <ol className="space-y-1.5 list-none p-0 m-0 text-[12.5px] text-[var(--ink-secondary)]">
+                        {item.timeline.map((step, idx) => (
+                          <li key={`${item.id}-tl-${idx}`}>
+                            <strong className="text-[var(--ink-primary)]">{step.label}</strong> · {step.actor}
+                            {step.at ? ` · ${new Date(step.at).toLocaleString()}` : ''}
+                            {step.note ? ` — ${step.note}` : ''}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
                   </CardBody>
                   {item.status === 'promised' && (
                     <CardFooter>
@@ -425,7 +504,8 @@ export function VolunteerDashboard() {
                     </CardFooter>
                   )}
                 </Card>
-              ))}
+                )
+              })}
             </div>
           )}
           {myCommitments.length === 0 && (dataMode !== 'live' || myLiveContributions.length === 0) ? (
@@ -448,6 +528,7 @@ export function VolunteerDashboard() {
                   ? remainingOpenForRequirement(need)
                   : 0
               const canModify = item.status === 'promised'
+              const trackExpanded = trackedIds[item.id] ?? true
 
               return (
                 <Card key={item.id}>
@@ -481,76 +562,90 @@ export function VolunteerDashboard() {
                         {item.quantity} × {item.itemTitle} → {item.shelterName}
                       </h2>
                       <p className="text-[13px] text-[var(--ink-secondary)]">
-                        {item.method === 'ngo'
-                          ? `Via NGO (${item.destinationName})`
-                          : `Direct to ${item.destinationName}`}{' '}
-                        · {item.slotDate}, {item.slotTime}
+                        Recipient: {item.destinationName} ({item.method === 'ngo' ? 'NGO hub drop-off' : 'Direct shelter'}) ·{' '}
+                        {item.slotDate}, {item.slotTime}
+                      </p>
+                      <p className="mt-1 text-[12.5px] text-[var(--ink-tertiary)]">
+                        Instructions: {item.directions}
                       </p>
                     </div>
 
-                    {canModify && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <div className="inline-flex items-center rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)]">
-                          <button
-                            type="button"
-                            aria-label="Decrease quantity"
-                            disabled={item.quantity <= 1}
-                            onClick={() => modifyCommitmentQuantity(item.id, userId, item.quantity - 1)}
-                            className="inline-flex h-9 w-9 items-center justify-center disabled:opacity-40 cursor-pointer"
-                          >
-                            <Minus className="h-3.5 w-3.5" />
-                          </button>
-                          <span className="px-2.5 font-mono text-[13px] font-semibold">{item.quantity}</span>
-                          <button
-                            type="button"
-                            aria-label="Increase quantity"
-                            disabled={remainingOpen <= 0}
-                            onClick={() => modifyCommitmentQuantity(item.id, userId, item.quantity + 1)}
-                            className="inline-flex h-9 w-9 items-center justify-center disabled:opacity-40 cursor-pointer"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {canModify && (
+                        <>
+                          <div className="inline-flex items-center rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)]">
+                            <button
+                              type="button"
+                              aria-label="Decrease quantity"
+                              disabled={item.quantity <= 1}
+                              onClick={() => modifyCommitmentQuantity(item.id, userId, item.quantity - 1)}
+                              className="inline-flex h-9 w-9 items-center justify-center disabled:opacity-40 cursor-pointer"
+                            >
+                              <Minus className="h-3.5 w-3.5" />
+                            </button>
+                            <span className="px-2.5 font-mono text-[13px] font-semibold">{item.quantity}</span>
+                            <button
+                              type="button"
+                              aria-label="Increase quantity"
+                              disabled={remainingOpen <= 0}
+                              onClick={() => modifyCommitmentQuantity(item.id, userId, item.quantity + 1)}
+                              className="inline-flex h-9 w-9 items-center justify-center disabled:opacity-40 cursor-pointer"
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
 
-                        <Button
-                          variant="danger"
-                          size="sm"
-                          onClick={() => cancelUserCommitment(item.id, userId)}
-                          leftIcon={<XCircle className="h-3.5 w-3.5" />}
-                        >
-                          Cancel
-                        </Button>
-                      </div>
-                    )}
+                          <Button
+                            variant="danger"
+                            size="sm"
+                            onClick={() => cancelUserCommitment(item.id, userId)}
+                            leftIcon={<XCircle className="h-3.5 w-3.5" />}
+                          >
+                            Cancel
+                          </Button>
+                        </>
+                      )}
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setTrackedIds(prev => ({ ...prev, [item.id]: !trackExpanded }))}
+                      >
+                        {trackExpanded ? 'Hide Track' : 'Track'}
+                      </Button>
+                    </div>
                   </CardHeader>
 
-                  <DonationTimeline commitment={item} />
+                  {trackExpanded && (
+                    <>
+                      <DonationTimeline commitment={item} />
 
-                  {item.finalAcknowledgement && (
-                    <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--accent-mint)]/30 bg-[var(--tint-mint)] px-3.5 py-2.5 text-[13px] font-medium text-[var(--accent-mint)]">
-                      {item.finalAcknowledgement}
-                    </div>
+                      {item.finalAcknowledgement && (
+                        <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--accent-mint)]/30 bg-[var(--tint-mint)] px-3.5 py-2.5 text-[13px] font-medium text-[var(--accent-mint)]">
+                          {item.finalAcknowledgement}
+                        </div>
+                      )}
+
+                      <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="space-y-1 text-[12.5px] text-[var(--ink-secondary)]">
+                          <p className="font-semibold text-[var(--ink-primary)]">Event timeline</p>
+                          {item.timeline.map(ev => (
+                            <p key={ev.id}>
+                              <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">{ev.at}</span> ·{' '}
+                              <strong className="text-[var(--ink-primary)]">{ev.actorOrg}</strong> — {ev.label}
+                            </p>
+                          ))}
+                        </div>
+
+                        {item.status === 'promised' && (
+                          <HandoffQrBadge
+                            reference={item.referenceNumber}
+                            otp={item.handoffOtp}
+                            consumed={item.otpConsumed}
+                          />
+                        )}
+                      </div>
+                    </>
                   )}
-
-                  <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                    <div className="space-y-1 text-[12.5px] text-[var(--ink-secondary)]">
-                      <p className="font-semibold text-[var(--ink-primary)]">Event timeline</p>
-                      {item.timeline.map(ev => (
-                        <p key={ev.id}>
-                          <span className="font-mono text-[11px] text-[var(--ink-tertiary)]">{ev.at}</span> ·{' '}
-                          <strong className="text-[var(--ink-primary)]">{ev.actorOrg}</strong> — {ev.label}
-                        </p>
-                      ))}
-                    </div>
-
-                    {item.status === 'promised' && (
-                      <HandoffQrBadge
-                        reference={item.referenceNumber}
-                        otp={item.handoffOtp}
-                        consumed={item.otpConsumed}
-                      />
-                    )}
-                  </div>
                 </Card>
               )
             })
@@ -558,27 +653,81 @@ export function VolunteerDashboard() {
         </div>
       )}
 
-      {/* DELIVERY OPPORTUNITIES */}
-      {activeTab === 'opportunities' && (
-        <div className="space-y-6">
-          {myActiveTrips.length > 0 && (
-            <div className="space-y-4">
-              <h2 className="type-h3 text-[var(--ink-primary)]">Your active delivery trips</h2>
-              {myActiveTrips.map(trip => (
+      {/* MY DELIVERIES (One primary action per stage, separate from My Donations) */}
+      {activeTab === 'my_deliveries' && (
+        <div className="space-y-4">
+          {myActiveTrips.length === 0 ? (
+            <Card>
+              <CardBody>
+                <p className="text-[14.5px] text-[var(--ink-secondary)]">
+                  You have no active assigned delivery trips right now. Browse Find Deliveries if you have transport
+                  available.
+                </p>
+              </CardBody>
+              <CardFooter>
+                <Button variant="primary" size="sm" onClick={() => setActiveTab('opportunities')}>
+                  Browse open deliveries
+                </Button>
+              </CardFooter>
+            </Card>
+          ) : (
+            myActiveTrips.map(trip => {
+              const isAtPickup = Boolean(arrivedAtPickup[trip.id])
+              const isNavigating = Boolean(navigatingShelter[trip.id])
+              const holdTime = trip.reservationExpiresAt
+                ? new Date(trip.reservationExpiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                : null
+
+              let primaryLabel = 'Go to pickup'
+              let primaryAction = () => setArrivedAtPickup(prev => ({ ...prev, [trip.id]: true }))
+              if (trip.status === 'accepted' && isAtPickup) {
+                primaryLabel = 'Confirm collection'
+                primaryAction = () => handlePickup(trip.id)
+              } else if (trip.status === 'picked_up' && !isNavigating) {
+                primaryLabel = 'Navigate'
+                primaryAction = () => setNavigatingShelter(prev => ({ ...prev, [trip.id]: true }))
+              } else if (trip.status === 'picked_up' && isNavigating) {
+                primaryLabel = 'Complete handover'
+                primaryAction = () => handleCompleteHandover(trip)
+              }
+
+              return (
                 <Card key={trip.id} variant="elevated" className="border-[var(--primary)]/35">
                   <CardHeader>
                     <div>
-                      <StatusBadge tone={trip.status === 'picked_up' ? 'active' : 'pending'}>
-                        {trip.status === 'picked_up' ? 'In transit to shelter' : 'Accepted · Ready for pickup'}
-                      </StatusBadge>
-                      <h3 className="mt-2 text-[18px] font-semibold text-[var(--ink-primary)]">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusBadge tone={trip.status === 'return_pending' ? 'urgent' : trip.status === 'picked_up' ? 'active' : 'pending'}>
+                          {trip.status === 'return_pending'
+                            ? 'Custody retained · Supervised return to hub'
+                            : trip.status === 'picked_up'
+                              ? isNavigating
+                                ? 'Arriving at shelter'
+                                : 'Collected · In transit'
+                              : isAtPickup
+                                ? 'At pickup desk'
+                                : 'Reserved · Before pickup'}
+                        </StatusBadge>
+                        {holdTime && trip.status === 'accepted' && (
+                          <span className="font-mono text-[11.5px] text-[var(--ink-tertiary)]">
+                            Hold until {holdTime}
+                          </span>
+                        )}
+                      </div>
+                      <h2 className="mt-2 text-[18px] font-semibold text-[var(--ink-primary)]">
                         {trip.quantity} × {trip.itemTitle}
-                      </h3>
+                      </h2>
                       <p className="text-[13.5px] text-[var(--ink-secondary)]">
-                        {trip.ngoName} → {trip.shelterName} (~{trip.distanceKm} km) · {trip.expectedWindow}
+                        {trip.ngoName} → {trip.shelterName} (~{trip.distanceKm} km ·{' '}
+                        {trip.durationEstimate ?? `Approx. ${Math.max(15, Math.round(trip.distanceKm * 6))} min`}) ·{' '}
+                        {trip.expectedWindow}
                       </p>
                       {trip.delayNote && (
-                        <p className="mt-1.5 text-[13px] text-[var(--tertiary)]">Delay note sent: {trip.delayNote}</p>
+                        <p className="mt-1.5 text-[13px] text-[var(--tertiary)]">Delay reported: {trip.delayNote}</p>
+                      )}
+                      {trip.status === 'return_pending' && (
+                        <p className="mt-2 rounded-[var(--radius-sm)] border border-[var(--accent-coral)]/30 bg-[var(--tint-peach)] px-3 py-2 text-[13px] text-[var(--ink-primary)]">
+                          Responsibility preserved: keep {trip.quantity} × {trip.itemTitle} safely in your care and return to {trip.ngoName} for coordinator inspection or wait for an authorised reroute ({trip.issueNote || 'Recipient unavailable'}).
+                        </p>
                       )}
                     </div>
                   </CardHeader>
@@ -592,7 +741,7 @@ export function VolunteerDashboard() {
                             : 'border-[var(--primary)]/35 bg-[var(--tint-sky)]'
                         }`}
                       >
-                        <p className="font-mono text-[11px] font-semibold">STEP 1 · COLLECTION CENTRE</p>
+                        <p className="font-mono text-[11px] font-semibold">STEP 1 · PICKUP</p>
                         <p className="mt-1 text-[13.5px] font-semibold text-[var(--ink-primary)]">{trip.pickupLocation}</p>
                         <p className="mt-1 text-[12.5px] text-[var(--ink-secondary)]">{trip.pickupInstructions}</p>
                       </li>
@@ -612,6 +761,113 @@ export function VolunteerDashboard() {
                         <p className="mt-1 text-[12.5px] text-[var(--ink-secondary)]">{trip.handoverInstructions}</p>
                       </li>
                     </ol>
+
+                    {problemOppId === trip.id && (() => {
+                      const allowedChoices = VOLUNTEER_PROBLEM_OPTIONS.filter(opt =>
+                        trip.status === 'accepted'
+                          ? opt.allowedStatuses.includes('accepted')
+                          : opt.allowedStatuses.includes('picked_up'),
+                      )
+                      const selectedOpt = getVolunteerProblemOption(problemChoice)
+                      const closedPlan =
+                        problemChoice === 'closed_shelter'
+                          ? assessClosedShelterRecovery({
+                              sourceRequirementId: trip.needId,
+                              shelterName: trip.shelterName,
+                              category: trip.category,
+                              quantity: trip.quantity,
+                              nowIso: new Date().toISOString(),
+                              relayHubId: trip.ngoId,
+                              relayHubName: trip.ngoName,
+                              candidates: state.requirements.map(r => ({
+                                requirementId: r.id,
+                                shelterId: r.shelterId,
+                                shelterName: r.shelterName,
+                                area: r.area,
+                                category: r.category,
+                                status: r.status,
+                                verified: r.verified,
+                                requested: r.requested,
+                                received: r.received,
+                                promised: r.promised,
+                                reserved: r.reserved,
+                                inTransit: r.inTransit,
+                                disputed: r.disputed,
+                              })),
+                            })
+                          : null
+
+                      return (
+                        <form
+                          onSubmit={e => submitGuidedProblem(trip, e)}
+                          className="mt-4 space-y-3 rounded-[var(--radius-md)] border border-[var(--accent-coral)]/30 bg-[var(--tint-peach)]/60 p-4"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                              Report a problem &amp; see next step
+                            </p>
+                            <Button variant="ghost" size="sm" onClick={() => setProblemOppId(null)}>
+                              Close
+                            </Button>
+                          </div>
+
+                          <div className="grid gap-2 sm:grid-cols-2">
+                            {allowedChoices.map(opt => (
+                              <button
+                                key={opt.choice}
+                                type="button"
+                                onClick={() => setProblemChoice(opt.choice)}
+                                className={`rounded-[var(--radius-sm)] border p-2.5 text-left text-[13px] transition-colors cursor-pointer ${
+                                  problemChoice === opt.choice
+                                    ? 'border-[var(--primary)] bg-[var(--surface-container-lowest)] font-semibold'
+                                    : 'border-[var(--border-subtle)] bg-[var(--surface-container-low)]'
+                                }`}
+                              >
+                                <span className="block text-[var(--ink-primary)]">{opt.label}</span>
+                                <span className="mt-0.5 block text-[12px] font-normal text-[var(--ink-secondary)]">
+                                  {opt.description}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+
+                          <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] p-3 text-[12.5px] text-[var(--ink-secondary)]">
+                            <p className="font-semibold text-[var(--ink-primary)]">Next step</p>
+                            <p className="mt-0.5">{selectedOpt.nextStep}</p>
+                            {closedPlan && (
+                              <p className="mt-1.5 text-[12px] text-[var(--primary)]">
+                                Coordinator assessment: {closedPlan.plainSummary}
+                              </p>
+                            )}
+                          </div>
+
+                          {selectedOpt.requiresReason && (
+                            <input
+                              type="text"
+                              required
+                              value={problemNote}
+                              onChange={e => setProblemNote(e.target.value)}
+                              placeholder="Add concise details (reason, gate status, or updated ETA)..."
+                              className="w-full min-h-[40px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-[13.5px]"
+                            />
+                          )}
+
+                          <div className="flex justify-end gap-2">
+                            <Button
+                              type="submit"
+                              variant={problemChoice === 'delay' ? 'primary' : 'danger'}
+                              size="sm"
+                            >
+                              {problemChoice === 'cancel_before_pickup'
+                                ? 'Release before pickup'
+                                : problemChoice === 'delay'
+                                  ? 'Send ETA update'
+                                  : 'Confirm exception & keep custody'}
+                            </Button>
+                          </div>
+                        </form>
+                      )
+                    })()}
 
                     {delayOppId === trip.id && (
                       <form onSubmit={submitDelay} className="mt-4 flex flex-wrap gap-2 rounded-[var(--radius-sm)] bg-[var(--tint-amber)] p-3">
@@ -640,11 +896,11 @@ export function VolunteerDashboard() {
                             required
                             value={issueText}
                             onChange={e => setIssueText(e.target.value)}
-                            placeholder="e.g. Shelter gate closed — returning bundle to hub"
+                            placeholder="e.g. Recipient unavailable — retaining custody to return to hub"
                             className="flex-1 min-w-[200px] min-h-[40px] rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface-container-lowest)] px-3 text-[13.5px]"
                           />
                           <Button type="submit" variant="danger" size="sm">
-                            Report failed handoff
+                            Confirm return to hub
                           </Button>
                           <Button variant="ghost" size="sm" onClick={() => setIssueOppId(null)}>
                             Cancel
@@ -678,146 +934,188 @@ export function VolunteerDashboard() {
 
                   <CardFooter>
                     <div className="flex flex-wrap gap-2">
+                      {(trip.status === 'accepted' || trip.status === 'picked_up') && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            setProblemChoice(trip.status === 'accepted' ? 'delay' : 'closed_shelter')
+                            setProblemNote('')
+                            setProblemOppId(trip.id)
+                          }}
+                          leftIcon={<AlertTriangle className="h-3.5 w-3.5" />}
+                        >
+                          Report a problem
+                        </Button>
+                      )}
                       {trip.status === 'accepted' && (
                         <Button variant="ghost" size="sm" onClick={() => cancelVolunteerTrip(trip.id, userId)}>
-                          Cancel trip
+                          Release trip
                         </Button>
                       )}
                       <Button variant="secondary" size="sm" onClick={() => setDelayOppId(trip.id)}>
                         Report delay
                       </Button>
                       {trip.status === 'picked_up' && (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => setIssueOppId(trip.id)}
-                          leftIcon={<AlertTriangle className="h-3.5 w-3.5" />}
-                        >
-                          Report failed handoff
-                        </Button>
+                        <>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => {
+                              setIssueText('Unavailable recipient — preserving custody for return')
+                              setIssueOppId(trip.id)
+                            }}
+                            leftIcon={<AlertTriangle className="h-3.5 w-3.5" />}
+                          >
+                            Unavailable recipient
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setIssueText('Requesting coordinator assistance on active trip')
+                              setIssueOppId(trip.id)
+                            }}
+                          >
+                            Coordinator assistance
+                          </Button>
+                        </>
                       )}
                     </div>
 
-                    {trip.status === 'accepted' ? (
-                      <Button variant="primary" size="sm" onClick={() => handlePickup(trip.id)}>
-                        Confirm pickup
-                      </Button>
-                    ) : (
+                    {trip.status !== 'return_pending' && (
                       <Button
                         variant="primary"
                         size="sm"
-                        onClick={() => handleCompleteHandover(trip)}
+                        onClick={primaryAction}
                         leftIcon={<CheckCircle2 className="h-3.5 w-3.5" />}
                       >
-                        Complete handover
+                        {primaryLabel}
                       </Button>
                     )}
                   </CardFooter>
                 </Card>
-              ))}
-            </div>
-          )}
-
-          <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="type-h3 text-[var(--ink-primary)]">Available NGO transport requests</h2>
-                <p className="text-[13.5px] text-[var(--ink-secondary)]">
-                  Live allocations created by NGO coordinators appear here automatically.
-                </p>
-              </div>
-              <label className="inline-flex min-h-[40px] items-center gap-2 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3.5 text-[13px] font-medium cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={noVehicleOnly}
-                  onChange={e => setNoVehicleOnly(e.target.checked)}
-                  className="h-4 w-4 accent-[var(--primary)]"
-                />
-                <span>No vehicle needed only</span>
-              </label>
-            </div>
-
-            {openOpportunities.map(opp => {
-              const reviewing = reviewingOppId === opp.id
-              return (
-                <Card key={opp.id}>
-                  <CardHeader>
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <StatusBadge tone={opp.noVehicleFriendly ? 'verified' : 'active'}>
-                          {opp.noVehicleFriendly ? 'No vehicle needed' : opp.vehicleRequirement}
-                        </StatusBadge>
-                        <span className="font-mono text-[12px] text-[var(--ink-tertiary)]">~{opp.distanceKm} km</span>
-                      </div>
-                      <h3 className="mt-2 text-[17.5px] font-semibold text-[var(--ink-primary)]">
-                        {opp.quantity} × {opp.itemTitle}
-                      </h3>
-                      <p className="mt-0.5 text-[13.5px] text-[var(--ink-secondary)]">
-                        <strong className="text-[var(--ink-primary)]">Pickup:</strong> {opp.ngoName} ({opp.pickupLocation}) →{' '}
-                        <strong className="text-[var(--ink-primary)]">Destination:</strong> {opp.shelterName} ({opp.shelterArea})
-                      </p>
-                    </div>
-                  </CardHeader>
-
-                  <CardBody className="space-y-2 text-[13.5px] text-[var(--ink-secondary)]">
-                    <p className="inline-flex items-center gap-2">
-                      <Clock className="h-4 w-4 text-[var(--ink-tertiary)]" />
-                      <span>{opp.expectedWindow}</span>
-                    </p>
-                    <p>
-                      <strong className="text-[var(--ink-primary)]">Reimbursement:</strong> {opp.reimbursementInfo}
-                    </p>
-
-                    {reviewing && (
-                      <div className="mt-3 rounded-[var(--radius-md)] border border-[var(--primary)]/25 bg-[var(--tint-sky)] p-4 space-y-2">
-                        <p className="font-semibold text-[var(--ink-primary)]">Full journey preview</p>
-                        <p>
-                          <strong>1. Pickup:</strong> {opp.pickupInstructions}
-                        </p>
-                        <p>
-                          <strong>2. Handover:</strong> {opp.handoverInstructions}
-                        </p>
-                        <div className="pt-2 flex flex-wrap justify-end gap-2">
-                          <Button variant="ghost" size="sm" onClick={() => setReviewingOppId(null)}>
-                            Close preview
-                          </Button>
-                          <Button variant="primary" size="sm" onClick={() => handleAccept(opp.id)}>
-                            Accept delivery responsibility
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                  </CardBody>
-
-                  {!reviewing && (
-                    <CardFooter>
-                      <span className="inline-flex items-center gap-1 text-[12.5px] text-[var(--ink-tertiary)]">
-                        <MapPin className="h-3.5 w-3.5" />
-                        {opp.vehicleRequirement}
-                      </span>
-                      <Button variant="primary" size="sm" onClick={() => setReviewingOppId(opp.id)}>
-                        Review full journey
-                      </Button>
-                    </CardFooter>
-                  )}
-                </Card>
               )
-            })}
-          </div>
+            })
+          )}
         </div>
       )}
 
-      {/* CONTRIBUTION HISTORY */}
+      {/* FIND DELIVERIES (Full disclosures BEFORE acceptance, alternative routes preserved) */}
+      {activeTab === 'opportunities' && (
+        <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="type-h3 text-[var(--ink-primary)]">Available NGO transport requests</h2>
+              <p className="text-[13.5px] text-[var(--ink-secondary)]">
+                Volunteering transport is optional. Review distance, duration, volume, vehicle need, and reimbursement
+                disclosures before accepting.
+              </p>
+            </div>
+            <label className="inline-flex min-h-[40px] items-center gap-2 rounded-[var(--radius-pill)] border border-[var(--border-subtle)] bg-[var(--surface-container-lowest)] px-3.5 text-[13px] font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={noVehicleOnly}
+                onChange={e => setNoVehicleOnly(e.target.checked)}
+                className="h-4 w-4 accent-[var(--primary)]"
+              />
+              <span>No vehicle needed only</span>
+            </label>
+          </div>
+
+          <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] px-4 py-3 text-[13px] text-[var(--ink-secondary)] flex flex-wrap items-center justify-between gap-2">
+            <span>Do not have transport available right now? You can still contribute by donating directly or dropping items at an NGO hub.</span>
+            <div className="flex flex-wrap gap-2">
+              <Button to={ROUTES.explore} variant="outline" size="sm">Direct needs</Button>
+              <Button to={ROUTES.ngos} variant="outline" size="sm">NGO drop-offs</Button>
+            </div>
+          </div>
+
+          {openOpportunities.map(opp => {
+            const reviewing = reviewingOppId === opp.id
+            const durationText = opp.durationEstimate ?? `Approx. ${Math.max(15, Math.round(opp.distanceKm * 6))} min`
+            const volumeText = opp.volumeEstimate ?? `${Math.max(1, Math.ceil(opp.quantity / 5))} bundle(s)`
+            return (
+              <Card key={opp.id}>
+                <CardHeader>
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusBadge tone={opp.noVehicleFriendly ? 'verified' : 'active'}>
+                        {opp.noVehicleFriendly ? 'No vehicle needed' : opp.vehicleRequirement}
+                      </StatusBadge>
+                      <span className="font-mono text-[12px] text-[var(--ink-tertiary)]">
+                        ~{opp.distanceKm} km · {durationText}
+                      </span>
+                    </div>
+                    <h3 className="mt-2 text-[17.5px] font-semibold text-[var(--ink-primary)]">
+                      {opp.quantity} × {opp.itemTitle} ({volumeText})
+                    </h3>
+                    <p className="mt-0.5 text-[13.5px] text-[var(--ink-secondary)]">
+                      <strong className="text-[var(--ink-primary)]">Pickup:</strong> {opp.ngoName} ({opp.pickupLocation}) →{' '}
+                      <strong className="text-[var(--ink-primary)]">Destination:</strong> {opp.shelterName} ({opp.shelterArea})
+                    </p>
+                  </div>
+                </CardHeader>
+
+                <CardBody className="space-y-2 text-[13.5px] text-[var(--ink-secondary)]">
+                  <p className="inline-flex items-center gap-2">
+                    <Clock className="h-4 w-4 text-[var(--ink-tertiary)]" />
+                    <span>Time window: {opp.expectedWindow}</span>
+                  </p>
+                  <p>
+                    <strong className="text-[var(--ink-primary)]">Compensation &amp; reimbursement:</strong>{' '}
+                    {opp.reimbursementInfo}
+                  </p>
+
+                  {reviewing && (
+                    <div className="mt-3 rounded-[var(--radius-md)] border border-[var(--primary)]/25 bg-[var(--tint-sky)] p-4 space-y-2">
+                      <p className="font-semibold text-[var(--ink-primary)]">Full journey preview (45m conditional reservation on accept)</p>
+                      <p>
+                        <strong>1. Pickup:</strong> {opp.pickupInstructions}
+                      </p>
+                      <p>
+                        <strong>2. Handover:</strong> {opp.handoverInstructions}
+                      </p>
+                      <div className="pt-2 flex flex-wrap justify-end gap-2">
+                        <Button variant="ghost" size="sm" onClick={() => setReviewingOppId(null)}>
+                          Close preview
+                        </Button>
+                        <Button variant="primary" size="sm" onClick={() => handleAccept(opp.id)}>
+                          Reserve &amp; accept trip
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </CardBody>
+
+                {!reviewing && (
+                  <CardFooter>
+                    <span className="inline-flex items-center gap-1 text-[12.5px] text-[var(--ink-tertiary)]">
+                      <MapPin className="h-3.5 w-3.5" />
+                      {opp.vehicleRequirement} · {volumeText}
+                    </span>
+                    <Button variant="primary" size="sm" onClick={() => setReviewingOppId(opp.id)}>
+                      Review full journey
+                    </Button>
+                  </CardFooter>
+                )}
+              </Card>
+            )
+          })}
+        </div>
+      )}
+
+      {/* VERIFIED IMPACT HISTORY (Confirmed completions only, no gamification) */}
       {activeTab === 'history' && (
         <Card>
           <CardHeader>
             <div>
               <h2 className="type-h3 text-[var(--ink-primary)]">Your verified contribution history</h2>
               <p className="text-[13.5px] text-[var(--ink-secondary)]">
-                A quiet record of confirmed supplies donated and deliveries completed.
+                Verified completed supplies donated and delivery handovers confirmed (open pledges are excluded).
               </p>
             </div>
-            <StatusBadge tone="verified">{verifiedImpact.length} verified actions</StatusBadge>
+            <StatusBadge tone="verified">{verifiedImpact.length + verifiedDonationsOnly.length} verified</StatusBadge>
           </CardHeader>
           <CardBody className="divide-y divide-[var(--border-subtle)]">
             {verifiedImpact.map(item => (

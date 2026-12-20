@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, Building2, Clock, LayoutGrid, Map as MapIcon, MapPin } from 'lucide-react'
+import { computeOriginDistance, formatDistanceLabel, projectCoordinatesToMap } from '@raahat/workflow'
 import {
   NEARBY_COLLECTION_CENTRES,
   NEED_CATEGORIES,
@@ -7,25 +8,39 @@ import {
   type NeedCategory,
 } from '../lib/public-data.ts'
 import { useI18n } from '../lib/i18n.tsx'
+import { usePlatform } from '../lib/platform-store.tsx'
 import { Link, ROUTES, useRouter } from '../lib/router.tsx'
 import { Button } from '../components/ui/Button.tsx'
 import { Card, CardBody, CardFooter, CardHeader } from '../components/ui/Card.tsx'
 import { FilterChips, type FilterOption } from '../components/ui/FilterChips.tsx'
 import { SearchInput } from '../components/ui/SearchInput.tsx'
 import { VerificationBadge } from '../components/ui/VerificationBadge.tsx'
+import { OriginSelectorBar } from '../components/explore/OriginSelectorBar.tsx'
 
 type NgoCategoryFilter = 'All' | NeedCategory
 
 export function FindNgosPage() {
   const { searchParams } = useRouter()
   const { t } = useI18n()
+  const { origin } = usePlatform()
   const [query, setQuery] = useState(() => searchParams.get('q') ?? '')
   const [category, setCategory] = useState<NgoCategoryFilter>('All')
   const [mobileView, setMobileView] = useState<'list' | 'map'>('list')
 
+  const centresWithDistance = useMemo(() => {
+    return NEARBY_COLLECTION_CENTRES.map(ngo => {
+      const { distanceKm, distanceKind } = computeOriginDistance(
+        origin?.coords ?? null,
+        ngo.publicCoordinates ?? null,
+        'public',
+      )
+      return { ...ngo, distanceKm, distanceKind }
+    })
+  }, [origin?.coords])
+
   const matchingByQuery = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return NEARBY_COLLECTION_CENTRES.filter(ngo => {
+    return centresWithDistance.filter(ngo => {
       if (!q) return true
       const hay = [
         ngo.name,
@@ -38,7 +53,7 @@ export function FindNgosPage() {
         .toLowerCase()
       return hay.includes(q)
     })
-  }, [query])
+  }, [centresWithDistance, query])
 
   const categoryOptions: Array<FilterOption<NgoCategoryFilter>> = useMemo(() => {
     return [
@@ -56,7 +71,11 @@ export function FindNgosPage() {
       category === 'All'
         ? matchingByQuery
         : matchingByQuery.filter(ngo => ngo.acceptedCategories.includes(category))
-    return [...list].sort((a, b) => a.distanceKm - b.distanceKm)
+    return [...list].sort((a, b) => {
+      const da = typeof a.distanceKm === 'number' ? a.distanceKm : Number.POSITIVE_INFINITY
+      const db = typeof b.distanceKm === 'number' ? b.distanceKm : Number.POSITIVE_INFINITY
+      return da - db || a.name.localeCompare(b.name)
+    })
   }, [matchingByQuery, category])
 
   const [selectedId, setSelectedId] = useState<string>(() => visibleNgos[0]?.id ?? '')
@@ -68,6 +87,14 @@ export function FindNgosPage() {
   }, [visibleNgos, selectedId])
 
   const selectedNgo = visibleNgos.find(n => n.id === selectedId) ?? visibleNgos[0]
+  const projectedNgos = useMemo(
+    () =>
+      projectCoordinatesToMap(
+        visibleNgos.map(n => ({ id: n.id, coords: n.publicCoordinates })),
+        origin?.coords ?? null,
+      ),
+    [visibleNgos, origin?.coords],
+  )
 
   return (
     <div className="container-stage py-10 sm:py-12">
@@ -81,43 +108,44 @@ export function FindNgosPage() {
           </p>
         </div>
 
-        {/* Mobile List / Map Toggle */}
+        {/* Full-Width Mobile List / Map Toggle */}
         <div
           role="group"
           aria-label="Mobile view mode"
-          className="inline-flex rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-0.5 lg:hidden"
+          className="grid w-full grid-cols-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-0.5 lg:hidden"
         >
           <button
             type="button"
             onClick={() => setMobileView('list')}
             aria-pressed={mobileView === 'list'}
-            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-[var(--radius-xs)] px-3 text-[13px] font-medium cursor-pointer ${
+            className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[var(--radius-xs)] px-3 text-[13px] font-medium cursor-pointer ${
               mobileView === 'list'
                 ? 'bg-[var(--surface-container-lowest)] text-[var(--ink-primary)] shadow-xs'
                 : 'text-[var(--ink-secondary)]'
             }`}
           >
             <LayoutGrid className="h-3.5 w-3.5" />
-            List
+            <span>List</span>
           </button>
           <button
             type="button"
             onClick={() => setMobileView('map')}
             aria-pressed={mobileView === 'map'}
-            className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-[var(--radius-xs)] px-3 text-[13px] font-medium cursor-pointer ${
+            className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-[var(--radius-xs)] px-3 text-[13px] font-medium cursor-pointer ${
               mobileView === 'map'
                 ? 'bg-[var(--surface-container-lowest)] text-[var(--ink-primary)] shadow-xs'
                 : 'text-[var(--ink-secondary)]'
             }`}
           >
             <MapIcon className="h-3.5 w-3.5" />
-            Map
+            <span>Map</span>
           </button>
         </div>
       </div>
 
-      {/* Search by items accepted + Category chips */}
-      <div className="mt-7 space-y-3.5">
+      {/* Origin + Search by items accepted + Category chips */}
+      <div className="mt-6 space-y-4">
+        <OriginSelectorBar />
         <SearchInput
           value={query}
           onChange={setQuery}
@@ -198,6 +226,7 @@ export function FindNgosPage() {
 
                 {visibleNgos.map(ngo => {
                   const active = selectedNgo?.id === ngo.id
+                  const pos = projectedNgos[ngo.id] ?? ngo.mapPosition
                   return (
                     <button
                       key={ngo.id}
@@ -205,7 +234,7 @@ export function FindNgosPage() {
                       onClick={() => setSelectedId(ngo.id)}
                       aria-label={`Select ${ngo.name}`}
                       aria-pressed={active}
-                      style={{ left: `${ngo.mapPosition.x}%`, top: `${ngo.mapPosition.y}%` }}
+                      style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
                       className={`absolute -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-1 rounded-[var(--radius-pill)] px-2.5 py-1 text-[12px] font-semibold shadow-md transition-transform cursor-pointer ${
                         active
                           ? 'z-20 scale-110 bg-[var(--primary)] text-[var(--on-primary)] ring-3 ring-[var(--surface-container-lowest)]'
@@ -228,7 +257,10 @@ export function FindNgosPage() {
                     />
                   </div>
                   <p className="mt-1 text-[13.5px] text-[var(--ink-secondary)]">
-                    {selectedNgo.dropOffAddress} · ~{selectedNgo.distanceKm.toFixed(1)} km
+                    {selectedNgo.dropOffAddress}
+                    {typeof selectedNgo.distanceKm === 'number'
+                      ? ` · ${formatDistanceLabel(selectedNgo.distanceKm, selectedNgo.distanceKind ?? 'straight_line_estimate')}`
+                      : ''}
                   </p>
                   <p className="mt-1 text-[13px] text-[var(--ink-tertiary)]">{selectedNgo.hours}</p>
 
@@ -288,7 +320,10 @@ function NgoListCard({
               </h2>
               <p className="mt-0.5 inline-flex items-center gap-1 text-[13px] text-[var(--ink-secondary)]">
                 <MapPin className="h-3.5 w-3.5 text-[var(--primary)]" />
-                {ngo.area} · ~{ngo.distanceKm.toFixed(1)} km
+                {ngo.area}
+                {typeof ngo.distanceKm === 'number'
+                  ? ` · ${formatDistanceLabel(ngo.distanceKm, ngo.distanceKind ?? 'straight_line_estimate')}`
+                  : ''}
               </p>
             </div>
             <VerificationBadge

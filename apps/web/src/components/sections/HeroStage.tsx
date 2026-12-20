@@ -52,80 +52,26 @@ import {
   YardRepackForm,
 } from './DispatchPlanControls.tsx'
 
-type StageTab = 'Live Dispatch' | 'Field Ledger' | 'Custody Rules'
-type WorkspaceRole = 'Collection point' | 'Shelter' | 'Volunteer'
+import {
+  ITEM_OPTIONS,
+  INVARIANTS,
+  QUANTITY_OPTIONS,
+  SUPPLY_CATEGORIES,
+  URGENCY_CHOICES,
+  WORKSPACE_ROLES,
+  formatSyncAge,
+  itemCategoryName,
+  itemShortName,
+  timeFormat,
+  type StageTab,
+  type WorkspaceRole,
+} from '../../features/dispatch/dispatch-meta.ts'
 
 const STAGE_TABS: Array<{ id: StageTab; icon: typeof Package; badge?: string }> = [
   { id: 'Live Dispatch', icon: Package, badge: 'LIVE' },
   { id: 'Field Ledger', icon: Terminal },
   { id: 'Custody Rules', icon: ShieldCheck },
 ]
-
-const WORKSPACE_ROLES: Array<{ role: WorkspaceRole; step: string; hint: string }> = [
-  { role: 'Collection point', step: '01', hint: 'Register stock' },
-  { role: 'Shelter', step: '02', hint: 'Request & receive' },
-  { role: 'Volunteer', step: '03', hint: 'Claim & carry' },
-]
-
-const SUPPLY_CATEGORIES: Array<{ id: 'All' | SupplyCategory; label: string }> = [
-  { id: 'All', label: 'All supplies' },
-  { id: 'Warmth & Bedding', label: 'Warmth' },
-  { id: 'Food & Water', label: 'Food' },
-  { id: 'Winter Apparel', label: 'Apparel' },
-  { id: 'Medical & Aid', label: 'Medical' },
-]
-
-const ITEM_OPTIONS = ITEM_CATALOG
-
-const QUANTITY_OPTIONS = [10, 20, 25, 30] as const
-const URGENCY_CHOICES: Array<{ value: Urgency; label: string }> = [
-  { value: 'NORMAL', label: 'Normal' },
-  { value: 'HIGH', label: 'High' },
-  { value: 'CRITICAL', label: 'Critical' },
-]
-
-function itemShortName(item: Item | undefined) {
-  return itemShortLabel(item)
-}
-
-function itemCategoryName(item: Item | undefined) {
-  return ITEM_OPTIONS.find(opt => opt.value === item)?.category ?? 'Relief Supplies'
-}
-
-const INVARIANTS = [
-  {
-    title: 'Unit conservation',
-    desc: 'Every unit sits in exactly one bucket: available, reserved, in transit, or received.',
-  },
-  {
-    title: 'Item and capacity match',
-    desc: 'Claims succeed only when the bundle item matches the shelter request and fits remaining need.',
-  },
-  {
-    title: 'Reversible reservations',
-    desc: 'Volunteers can release a reservation before pickup, returning the bundle to available stock.',
-  },
-  {
-    title: 'Idempotent cloud commits',
-    desc: 'AWS commands include a ledger version and operationId UUID so retries never double-write.',
-  },
-]
-
-const timeFormat = new Intl.DateTimeFormat('en-IN', {
-  hour: 'numeric',
-  minute: '2-digit',
-  second: '2-digit',
-  timeZone: 'Asia/Kolkata',
-})
-
-function formatSyncAge(savedAt: number | null | undefined, nowMs: number) {
-  if (!savedAt) return 'Not synced yet'
-  const diffSec = Math.max(0, Math.floor((nowMs - savedAt) / 1000))
-  if (diffSec < 15) return 'Last synced just now'
-  if (diffSec < 60) return `Last synced ${diffSec}s ago`
-  const mins = Math.floor(diffSec / 60)
-  return `Last synced ${mins}m ago`
-}
 
 interface HeroStageProps {
   userId?: string

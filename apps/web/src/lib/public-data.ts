@@ -63,6 +63,8 @@ export interface ShelterSummary {
   verified: boolean
   verificationStatus?: VerificationState
   verificationNote?: string
+  operationalStatus?: 'open' | 'closed'
+  closureReason?: string
   intro: string
   aboutDetails: string
   servingSummary: string
@@ -93,6 +95,8 @@ export interface CollectionCentreSummary {
   hours: string
   acceptedCategories: NeedCategory[]
   capacityStatus: string
+  capacityFull?: boolean
+  serviceAreas?: string
   partnerSheltersCount: number
   about: string
   dropOffAddress: string
@@ -278,6 +282,8 @@ export const SHELTER_SUMMARIES: Record<string, ShelterSummary> = {
     verified: false,
     verificationStatus: 'pending_verification',
     verificationNote: 'Municipal winter camp permit review in progress.',
+    operationalStatus: 'closed',
+    closureReason: 'Closed temporarily for municipal safety inspection until next week. Please donate via partner NGO Hamdard Care Point.',
     intro:
       'Seasonal winter relief shelter operated by neighbourhood volunteers providing warm mats, tarps, and hot tea.',
     aboutDetails:
@@ -675,6 +681,7 @@ export const NEARBY_COLLECTION_CENTRES: CollectionCentreSummary[] = [
     hours: 'Mon – Sat · 9:00 AM – 6:30 PM',
     acceptedCategories: ['Blankets', 'Clothing', 'Food', 'Medicines'],
     capacityStatus: 'Accepting hill-winter drop-offs',
+    serviceAreas: 'Hamirpur Town, Nadaun Road, Sujanpur block',
     partnerSheltersCount: 1,
     about:
       'Hamirpur district collection centre receiving blankets, woollens, and dry food for hill-region shelters across Hamirpur.',
@@ -687,5 +694,33 @@ export const NEARBY_COLLECTION_CENTRES: CollectionCentreSummary[] = [
     imageAlt: 'Blankets sorted neatly at Beas Valley Relief Point in Hamirpur',
     mapPosition: { x: 32, y: 20 },
     searchKeywords: ['hamirpur', '177001', 'blankets', 'winter clothes', 'himachal'],
+  },
+  {
+    id: 'ngo-karol-full',
+    name: 'Karol Bagh Overflow Relief Hub',
+    area: 'Karol Bagh, Central Delhi',
+    distanceKm: null,
+    publicCoordinates: { lat: 28.6514, lng: 77.1907 },
+    verified: true,
+    hours: 'Mon – Sun · 9:00 AM – 7:00 PM',
+    acceptedCategories: ['Blankets', 'Clothing'],
+    capacityStatus: 'Currently at full capacity — drop-offs paused',
+    capacityFull: true,
+    serviceAreas: 'Karol Bagh, Patel Nagar, Rajendra Place',
+    partnerSheltersCount: 2,
+    about:
+      'Central Delhi sorting bay that temporarily pauses new intake whenever shelves reach full fire-safety capacity.',
+    dropOffAddress: 'Block 4 Civic Hall Yard, Karol Bagh, Central Delhi',
+    directions: 'Opposite Karol Bagh Metro Gate 1. Please choose an open nearby hub while sorting clears.',
+    custodyNote:
+      'When space reopens, accepted items transfer into managed NGO inventory for dispatch to partner shelters.',
+    partnerShelters: [
+      { id: 'shelter-basera', name: 'Basera Night Shelter', area: 'Kashmere Gate, North Delhi' },
+      { id: 'shelter-navjyoti', name: 'Navjyoti Care Residence', area: 'Sarai Rohilla, Central Delhi' },
+    ],
+    imageUrl: '/images/shelter-blankets-warmth.jpg',
+    imageAlt: 'Full shelves of sorted blankets inside Karol Bagh Overflow Relief Hub',
+    mapPosition: { x: 36, y: 42 },
+    searchKeywords: ['karol bagh', 'full', 'blankets', 'jackets'],
   },
 ]

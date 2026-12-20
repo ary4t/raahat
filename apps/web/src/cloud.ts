@@ -1460,6 +1460,170 @@ function configureCloud(config: Parameters<typeof Amplify.configure>[0]) {
       }
       return result.data.getOpsReliabilitySummary
     },
+    async listMyNotifications(limit = 40): Promise<{
+      ok: boolean
+      code: string
+      message: string
+      itemsJson: string
+      unreadCount: number
+    }> {
+      const result = await client.graphql<{
+        listMyNotifications: { ok: boolean; code: string; message: string; itemsJson: string; unreadCount: number }
+      }>({
+        query: `query ListMyNotifications($limit: Int) {
+          listMyNotifications(limit: $limit) { ok code message itemsJson unreadCount }
+        }`,
+        variables: { limit },
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.listMyNotifications) {
+        throw new Error('Notifications response missing')
+      }
+      return result.data.listMyNotifications
+    },
+    async markNotificationRead(notificationId: string): Promise<{
+      ok: boolean
+      code: string
+      message: string
+      id?: string | null
+      read?: boolean | null
+      readAtIso?: string | null
+      version?: number | null
+    }> {
+      const result = await client.graphql<{
+        markNotificationRead: {
+          ok: boolean
+          code: string
+          message: string
+          id?: string | null
+          read?: boolean | null
+          readAtIso?: string | null
+          version?: number | null
+        }
+      }>({
+        query: `mutation MarkNotificationRead($notificationId: String!) {
+          markNotificationRead(notificationId: $notificationId) {
+            ok code message id read readAtIso version
+          }
+        }`,
+        variables: { notificationId },
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.markNotificationRead) {
+        throw new Error('Mark notification response missing')
+      }
+      return result.data.markNotificationRead
+    },
+    async markAllNotificationsRead(): Promise<{
+      ok: boolean
+      code: string
+      message: string
+      updatedCount: number
+    }> {
+      const result = await client.graphql<{
+        markAllNotificationsRead: { ok: boolean; code: string; message: string; updatedCount: number }
+      }>({
+        query: `mutation MarkAllNotificationsRead {
+          markAllNotificationsRead { ok code message updatedCount }
+        }`,
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.markAllNotificationsRead) {
+        throw new Error('Mark all notifications response missing')
+      }
+      return result.data.markAllNotificationsRead
+    },
+    subscribePrivateNotifications(
+      recipientSub: string,
+      onEvent: (item: import('./services/aws-platform.ts').PrivateNotificationDTO) => void,
+    ): { unsubscribe: () => void } {
+      try {
+        const observable = client.graphql({
+          query: `subscription OnPrivateNotification($recipientSub: String!) {
+            onPrivateNotification(recipientSub: $recipientSub) {
+              id eventId recipientSub kind category referenceNumber title body createdAtIso read readAtIso destinationPath version
+            }
+          }`,
+          variables: { recipientSub },
+          authMode: 'userPool',
+        }) as unknown as {
+          subscribe?: (observer: {
+            next?: (msg: { data?: { onPrivateNotification?: import('./services/aws-platform.ts').PrivateNotificationDTO | null } }) => void
+            error?: () => void
+          }) => { unsubscribe: () => void }
+        }
+        if (typeof observable?.subscribe === 'function') {
+          const sub = observable.subscribe({
+            next: msg => {
+              const payload = msg?.data?.onPrivateNotification
+              if (payload?.id && payload.recipientSub === recipientSub) {
+                onEvent(payload)
+              }
+            },
+            error: () => {
+              // Ignore disconnected live subscription when schema is un-deployed or offline.
+            },
+          })
+          return { unsubscribe: () => sub.unsubscribe() }
+        }
+      } catch {
+        // Subscription setup is optional when offline.
+      }
+      return { unsubscribe: () => {} }
+    },
+    async reportOperationalRecovery(input: {
+      operationId: string
+      action: string
+      batchId?: string
+      expectedVersion?: number
+      reason?: string
+      usableQuantity?: number
+      damagedQuantity?: number
+      reopensAtIso?: string
+      departureCutoffIso?: string
+      reportId?: string
+      orgId?: string
+      targetName?: string
+      referenceId?: string
+    }): Promise<{
+      ok: boolean
+      code: string
+      message: string
+      batchJson: string | null
+      requirementJson: string | null
+      recoveryPlanJson: string | null
+      reportJson: string | null
+    }> {
+      const result = await client.graphql<{
+        reportOperationalRecovery: {
+          ok: boolean
+          code: string
+          message: string
+          batchJson: string | null
+          requirementJson: string | null
+          recoveryPlanJson: string | null
+          reportJson: string | null
+        }
+      }>({
+        query: `mutation ReportOperationalRecovery(
+          $operationId: String!, $action: String!, $batchId: String, $expectedVersion: Int,
+          $reason: String, $usableQuantity: Int, $damagedQuantity: Int, $reopensAtIso: String,
+          $departureCutoffIso: String, $reportId: String, $orgId: String, $targetName: String, $referenceId: String
+        ) {
+          reportOperationalRecovery(
+            operationId: $operationId, action: $action, batchId: $batchId, expectedVersion: $expectedVersion,
+            reason: $reason, usableQuantity: $usableQuantity, damagedQuantity: $damagedQuantity, reopensAtIso: $reopensAtIso,
+            departureCutoffIso: $departureCutoffIso, reportId: $reportId, orgId: $orgId, targetName: $targetName, referenceId: $referenceId
+          ) { ok code message batchJson requirementJson recoveryPlanJson reportJson }
+        }`,
+        variables: input,
+        authMode: 'userPool',
+      })
+      if (!('data' in result) || !result.data.reportOperationalRecovery) {
+        throw new Error('Operational recovery response missing')
+      }
+      return result.data.reportOperationalRecovery
+    },
     async read(orgId?: string, shiftId?: string, eventOffset?: number, eventLimit?: number): Promise<Snapshot> {
       const result = await client.graphql<{ getRun: WireResult }>({
         query: `query GetRun($orgId: String, $shiftId: String, $eventOffset: Int, $eventLimit: Int) {

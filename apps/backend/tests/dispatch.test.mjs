@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mock, test } from 'node:test'
 import { DynamoDBDocumentClient, GetCommand, TransactWriteCommand } from '@aws-sdk/lib-dynamodb'
 import { getRun, handler, runCommand } from '../amplify/data/handler.ts'
-import { applyCommand, dispatchSnapshot, emptyLedger, normalizeLedger } from '../src/dispatch-ledger.ts'
+import { applyCommand, dispatchSnapshot, emptyLedger, exportShiftCloseout, normalizeLedger, reconcileShiftFromEvents } from '../src/dispatch-ledger.ts'
 import { applyAction, initialState } from '@raahat/workflow'
 
 const coordinator = { sub: 'coordinator', groups: ['Coordinator'] }
@@ -1926,4 +1926,69 @@ test('M16 enforces explicit shift handover acceptance, unverified phone reports 
   const expPayload = JSON.parse(export2.json)
   assert.equal(expPayload.eventRebuiltTotals.delivered, 15)
   assert.equal(expPayload.linkedResolution, resolvedSnap2.handover.resolutionSummary)
+})
+
+test('M36 characterisation locks representative dispatch event histories, snapshot reconciliation, and shift export equivalence', () => {
+  const stepAt = '2026-12-20T11:00:00.000Z'
+  const target = { bundleId: 'BR-001', shelterId: 'A' }
+  const seq = [
+    { caller: coordinator, action: 'register', extra: { item: 'BLANKET', quantity: 20 } },
+    { caller: managerA, action: 'request', requestedTotal: 25, extra: { item: 'BLANKET', requestedTotal: 25, urgency: 'CRITICAL' } },
+    { caller: volunteer1, action: 'claim' },
+    { caller: volunteer1, action: 'pickup' },
+    { caller: volunteer1, action: 'reportFailedHandoff', returnReason: 'Shelter closed' },
+    { caller: coordinator, action: 'verifyReturn', returnedQuantity: 17 },
+    { caller: volunteer2, action: 'claim' },
+    { caller: volunteer2, action: 'pickup' },
+    { caller: managerA, action: 'receive' },
+  ]
+
+  let ledger = emptyLedger
+  for (const step of seq) {
+    const res = applyCommand(
+      ledger,
+      step.caller,
+      step.action,
+      target,
+      stepAt,
+      step.requestedTotal ?? null,
+      undefined,
+      step.returnReason ?? null,
+      step.returnedQuantity ?? null,
+      step.extra,
+    )
+    assert.equal(res.ok, true, `${step.action} failed: ${res.message ?? res.code}`)
+    ledger = res.ledger
+  }
+
+  assert.equal(ledger.version, seq.length)
+  assert.equal(ledger.events.length, seq.length)
+  const eventActors = ledger.events.map(e => e.event.actor)
+  assert.deepEqual(eventActors, [
+    'Coordinator',
+    'Shelter manager',
+    'Volunteer',
+    'Volunteer',
+    'Volunteer',
+    'Coordinator',
+    'Volunteer',
+    'Volunteer',
+    'Shelter manager',
+  ])
+  const snap = dispatchSnapshot(ledger, coordinator, stepAt)
+  assert.equal(snap.state.bundle.status, 'delivered')
+  assert.equal(snap.state.bundle.quantity, 17)
+  assert.equal(snap.damagedTotal, 3)
+
+  const rebuilt = reconcileShiftFromEvents(ledger)
+  assert.equal(rebuilt.delivered, 17)
+  assert.equal(rebuilt.damaged, 3)
+  assert.equal(rebuilt.totalAccounted, 20)
+
+  const exported = exportShiftCloseout(ledger, coordinator, stepAt)
+  assert.equal(exported.ok, true)
+  const parsedExport = JSON.parse(exported.json)
+  assert.equal(parsedExport.version, seq.length)
+  assert.equal(parsedExport.eventRebuiltTotals.delivered, 17)
+  assert.equal(parsedExport.eventRebuiltTotals.damaged, 3)
 })

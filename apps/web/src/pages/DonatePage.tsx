@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { evaluateDestinationSchedule, type DestinationAvailabilityResult } from '@raahat/workflow'
 import { useAuth } from '../lib/auth.tsx'
+import { useI18nOptional } from '../lib/i18n.tsx'
 import {
   clearDonationDraft,
   loadDonationDraft,
@@ -34,6 +35,7 @@ import {
   type NeedCategory,
 } from '../lib/public-data.ts'
 import { buildAuthRedirect, Link, ROUTES, useRouter } from '../lib/router.tsx'
+import { Alert } from '../components/ui/Alert.tsx'
 import { Button } from '../components/ui/Button.tsx'
 import { Card, CardBody, CardFooter, CardHeader } from '../components/ui/Card.tsx'
 import { HandoffQrBadge } from '../components/ui/HandoffQrBadge.tsx'
@@ -50,6 +52,7 @@ const STEP_TITLES = [
 export function DonatePage() {
   const { status, user, onboardingProfile } = useAuth()
   const { searchParams, navigate } = useRouter()
+  const { t } = useI18nOptional()
   const {
     dataMode,
     liveRequirementsState,
@@ -335,12 +338,12 @@ export function DonatePage() {
                 <CheckCircle2 className="h-6 w-6" />
               </span>
               <div>
-                <StatusBadge tone="verified">Live contribution · promised</StatusBadge>
-                <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">Contribution confirmed</h1>
+                <StatusBadge tone="verified">Live contribution · {t('status.promised')}</StatusBadge>
+                <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">{t('donate.confirmedTitle')}</h1>
               </div>
             </div>
             <div className="rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-1.5 text-right">
-              <p className="text-[11px] uppercase tracking-wider text-[var(--ink-tertiary)]">Reference</p>
+              <p className="text-[11px] uppercase tracking-wider text-[var(--ink-tertiary)]">{t('donate.reference')}</p>
               <p className="font-mono text-[15px] font-bold text-[var(--primary)]">{liveConfirmed.referenceNumber}</p>
             </div>
           </CardHeader>
@@ -354,7 +357,7 @@ export function DonatePage() {
             </p>
 
             <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 space-y-2">
-              <p className="text-[13px] font-semibold text-[var(--ink-primary)]">Next step &amp; appointment</p>
+              <p className="text-[13px] font-semibold text-[var(--ink-primary)]">{t('donate.nextStepAppointment')}</p>
               <p className="inline-flex items-start gap-2 text-[13.5px]">
                 <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
                 <span>{liveConfirmed.directions}</span>
@@ -370,7 +373,7 @@ export function DonatePage() {
 
           <CardFooter>
             <Button to={ROUTES.explore} variant="secondary">
-              Back to Explore Needs
+              {t('donate.backToExplore')}
             </Button>
             {liveConfirmed.status === 'promised' && (
               <Button
@@ -408,11 +411,11 @@ export function DonatePage() {
               </span>
               <div>
                 <StatusBadge tone="pending">Practice donation · saved on this device</StatusBadge>
-                <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">Practice receipt saved</h1>
+                <h1 className="type-h2 mt-1 text-[var(--ink-primary)]">{t('donate.practiceTitle')}</h1>
               </div>
             </div>
             <div className="rounded-[var(--radius-sm)] bg-[var(--surface-container-low)] px-3 py-1.5 text-right">
-              <p className="text-[11px] uppercase tracking-wider text-[var(--ink-tertiary)]">Reference</p>
+              <p className="text-[11px] uppercase tracking-wider text-[var(--ink-tertiary)]">{t('donate.reference')}</p>
               <p className="font-mono text-[15px] font-bold text-[var(--primary)]">{confirmed.referenceNumber}</p>
             </div>
           </CardHeader>
@@ -428,7 +431,7 @@ export function DonatePage() {
             </p>
 
             <div className="rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--surface-container-low)] p-4 space-y-2">
-              <p className="text-[13px] font-semibold text-[var(--ink-primary)]">Drop-off directions &amp; schedule</p>
+              <p className="text-[13px] font-semibold text-[var(--ink-primary)]">{t('donate.dropoffDirections')}</p>
               <p className="inline-flex items-start gap-2 text-[13.5px]">
                 <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
                 <span>{confirmed.directions}</span>
@@ -450,10 +453,10 @@ export function DonatePage() {
 
           <CardFooter>
             <Button to={ROUTES.explore} variant="secondary">
-              Explore more needs
+              {t('donate.backToExplore')}
             </Button>
             <Button to={ROUTES.volunteerDashboard} variant="primary" rightIcon={<ArrowRight className="h-4 w-4" />}>
-              Track in my dashboard
+              {t('donate.viewDashboard')}
             </Button>
           </CardFooter>
         </Card>
@@ -665,6 +668,35 @@ export function DonatePage() {
                       showLegend
                     />
 
+                    {remainingOpen <= 0 && (
+                      <Alert
+                        tone="warning"
+                        className="mt-3"
+                        title="This requirement was just fulfilled while you were browsing"
+                        action={
+                          <div className="flex flex-wrap gap-2">
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => setGeneralNgoDonation(true)}
+                            >
+                              Donate to NGO hub
+                            </Button>
+                            <Button
+                              to={`${ROUTES.explore}?q=${encodeURIComponent(selectedNeed.category)}`}
+                              variant="outline"
+                              size="sm"
+                            >
+                              Find similar {selectedNeed.category.toLowerCase()} needs
+                            </Button>
+                          </div>
+                        }
+                      >
+                        0 open units remain for {selectedNeed.itemTitle}. Choose another active shelter below or donate
+                        to a partner NGO collection centre.
+                      </Alert>
+                    )}
+
                     <label className="mt-3 block text-[12.5px] text-[var(--ink-secondary)]">
                       Switch requirement
                       <select
@@ -814,7 +846,7 @@ export function DonatePage() {
                     <div className="flex items-center justify-between gap-2">
                       <Building2 className="h-5 w-5 text-[var(--primary)]" />
                       <span className="font-mono text-[12px] text-[var(--ink-tertiary)]">
-                        ~{shelter.distanceKm.toFixed(1)} km
+                        {typeof shelter.distanceKm === 'number' ? `~${shelter.distanceKm.toFixed(1)} km` : 'Direct delivery'}
                       </span>
                     </div>
                     <h2 className="mt-3 text-[16.5px] font-semibold text-[var(--ink-primary)]">
@@ -840,7 +872,7 @@ export function DonatePage() {
                     <div className="flex items-center justify-between gap-2">
                       <HeartHandshake className="h-5 w-5 text-[var(--accent-mint)]" />
                       <span className="font-mono text-[12px] text-[var(--ink-tertiary)]">
-                        ~{selectedNgo.distanceKm.toFixed(1)} km
+                        {typeof selectedNgo.distanceKm === 'number' ? `~${selectedNgo.distanceKm.toFixed(1)} km` : 'Partner hub'}
                       </span>
                     </div>
                     <h2 className="mt-3 text-[16.5px] font-semibold text-[var(--ink-primary)]">
@@ -866,7 +898,7 @@ export function DonatePage() {
                       >
                         {partnerNgos.map(ngo => (
                           <option key={ngo.id} value={ngo.id}>
-                            {ngo.name} — {ngo.area} (~{ngo.distanceKm.toFixed(1)} km · {ngo.hours})
+                            {ngo.name} — {ngo.area} ({typeof ngo.distanceKm === 'number' ? `~${ngo.distanceKm.toFixed(1)} km · ` : ''}{ngo.hours})
                           </option>
                         ))}
                       </select>
